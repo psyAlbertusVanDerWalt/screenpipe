@@ -222,6 +222,32 @@ class IngestOutageTest {
         when(grouper.group(any())).thenReturn(episodes(0, count));
     }
 
+    @Test
+    @DisplayName("an episode that landed is confirmed however many older ones the group holds")
+    void confirmsInALargeGroup() {
+        IntStream.range(0, 500).forEach(i -> graphiti.graph.add(new EpisodeSnapshot("old " + i, "old body " + i)));
+        when(grouper.group(any())).thenReturn(episodes(0, 1));
+
+        assertThat(service.ingestAll().verified()).isEqualTo(1);
+        service.ingestAll();
+
+        assertThat(graphiti.posts).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("a different episode with the same title and opening is not taken for this one")
+    void doesNotConfirmALookalike() {
+        String opening = "Conversation in the same window, with the same participants as before. ";
+        Episode wanted = new Episode(
+                "key-new", "Same title", opening + "Today's content.", SemanticKind.CONVERSATION,
+                ActivityDomain.WORK, Instant.parse("2026-12-06T08:00:00Z"), List.of(1L));
+        graphiti.graph.add(new EpisodeSnapshot("Same title", opening + "Yesterday's content."));
+        graphiti.modelUp = false;
+        when(grouper.group(any())).thenReturn(List.of(wanted));
+
+        assertThat(service.ingestAll().verified()).isZero();
+    }
+
     private List<Episode> episodes(int from, int count) {
         return IntStream.range(from, from + count)
                 .mapToObj(i -> new Episode(
@@ -272,7 +298,9 @@ class IngestOutageTest {
                 graphUp = false;
             }
             requireGraph();
-            return List.copyOf(graph);
+            // Like get_episodes: the limit applies in uuid order, so it keeps an arbitrary
+            // subset, not the newest. Oldest-first is the worst case for a new episode.
+            return graph.stream().limit(maxEpisodes).toList();
         }
 
         @Override

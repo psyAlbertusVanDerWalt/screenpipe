@@ -35,26 +35,25 @@ import za.co.albertusvdw.graphiti.ingester.core.data.ingest.IngestedEpisode;
 public class DefaultIngestService implements IngestService {
 
     /**
-     * How many recent episodes to scan when verifying.
+     * How many episodes to scan when verifying: in practice, the whole group.
      *
-     * <p>Wide enough that a just-posted episode is still inside the window after the other
-     * episodes in the same batch have landed on top of it.
+     * <p>{@code get_episodes} applies its limit in uuid order and only then sorts by time, so
+     * any limit below the size of the group returns a random subset, not the newest. A limit
+     * of 100 missed two out of three landed episodes in a group of 324, and each miss posted
+     * the episode again: 75 duplicates before it was noticed.
      */
-    private static final int VERIFY_WINDOW = 100;
+    private static final int VERIFY_WINDOW = 10_000;
 
     /**
      * How many leading characters of the body must agree for two episodes to be treated as the
      * same one.
      *
      * <p>Episode names are window titles ("Email - [PERSON_x] - Outlook") and recur constantly
-     * across genuinely distinct episodes, so name equality alone is not enough to confirm a
-     * specific episode landed — see {@link EpisodeSnapshot}. Kept at
-     * {@code minEpisodeBodyChars}'s default (40) so every episode that reaches this check has
-     * enough body to compare, on both sides: ours because the thin-episode filter already
-     * guarantees it, graphiti's because truncation in {@code get_episodes} responses, when it
-     * happens, has only ever been observed well past this length.
+     * across genuinely distinct episodes, and so do the opening words of a conversation. In the
+     * live graph, 40 characters confused 52 distinct episodes with another one; 200 confused
+     * none. The margin above that costs nothing.
      */
-    private static final int CONTENT_MATCH_CHARS = 40;
+    private static final int CONTENT_MATCH_CHARS = 1_000;
 
     private final ExportReader exportReader;
     private final EpisodeGrouper episodeGrouper;
