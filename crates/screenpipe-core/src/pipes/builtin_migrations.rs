@@ -848,6 +848,10 @@ fn migrate_staged_workflow_prompt(name: &str, original: &str) -> Option<String> 
 /// caller can skip the disk write. Idempotent: running it on already-fixed
 /// content is a no-op.
 pub(super) fn migrate_builtin_pipe_text(name: &str, original: &str) -> Option<String> {
+    // Everything below matches LF text. A copy installed by a build from a CRLF
+    // checkout, or saved by a Windows editor, is the same prompt with CRLF.
+    let original = original.replace("\r\n", "\n");
+    let original = original.as_str();
     if let Some(updated) = migrate_staged_workflow_prompt(name, original) {
         return Some(updated);
     }
@@ -1217,6 +1221,38 @@ replace `<EXISTING_NOTE>` with the meeting's current `note` field (empty string 
         let (config, _) = parse_frontmatter(&fixed).expect("migrated Pipe should parse");
         assert_eq!(config.preset, ["screenpipe-cloud", "*"]);
         assert!(migrate_builtin_pipe_text("meeting-summary", &fixed).is_none());
+    }
+
+    #[test]
+    fn bundled_prompts_are_compiled_in_with_lf() {
+        for (name, content) in BUNDLED_BUILTIN_PIPES {
+            assert!(
+                !content.contains('\r'),
+                "{name} has CRLF; is the eol=lf rule in .gitattributes gone?"
+            );
+        }
+    }
+
+    #[test]
+    fn prompts_installed_with_crlf_migrate_like_any_other() {
+        let crlf = |text: &str| text.replace('\n', "\r\n");
+        let current = bundled("meeting-summary");
+        let stale = current.replace(
+            meeting_summary_preset_chain().expect("bundled Pipe carries a preset chain"),
+            PRESET_CHAIN_ANCHOR,
+        );
+
+        let fixed = migrate_builtin_pipe_text("meeting-summary", &stale);
+        assert!(fixed.is_some());
+        assert_eq!(
+            migrate_builtin_pipe_text("meeting-summary", &crlf(&stale)),
+            fixed
+        );
+        // Line endings alone are no reason to rewrite an installed file.
+        assert_eq!(
+            migrate_builtin_pipe_text("meeting-summary", &crlf(current)),
+            None
+        );
     }
 
     #[test]
