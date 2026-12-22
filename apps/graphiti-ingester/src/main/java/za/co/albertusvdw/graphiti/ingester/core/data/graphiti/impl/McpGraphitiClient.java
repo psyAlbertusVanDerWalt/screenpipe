@@ -74,9 +74,7 @@ public class McpGraphitiClient implements GraphitiClient {
                 DateTimeFormatter.ISO_INSTANT.format(episode.occurredAt()));
 
         JsonNode result = callTool("add_memory", arguments);
-        if (isToolError(result)) {
-            throw new GraphitiException("add_memory reported an error: " + textOf(result), true);
-        }
+        throwOnToolError(result, "add_memory");
         log.debug("queued episode '{}' into group {}", episode.name(), groupId);
     }
 
@@ -84,9 +82,7 @@ public class McpGraphitiClient implements GraphitiClient {
     public List<EpisodeSnapshot> recentEpisodes(String groupId, int maxEpisodes) {
         JsonNode result = callTool(
                 "get_episodes", Map.of("group_ids", List.of(groupId), "max_episodes", maxEpisodes));
-        if (isToolError(result)) {
-            throw new GraphitiException("get_episodes reported an error: " + textOf(result), true);
-        }
+        throwOnToolError(result, "get_episodes");
         return extractEpisodeSnapshots(result);
     }
 
@@ -94,7 +90,13 @@ public class McpGraphitiClient implements GraphitiClient {
     public boolean isHealthy() {
         try {
             JsonNode result = callTool("get_status", Map.of());
-            return !isToolError(result);
+            throwOnToolError(result, "get_status");
+            JsonNode status = payloadOf(result);
+            if ("error".equals(status.path("status").asText())) {
+                log.warn("graphiti is up but unhealthy: {}", status.path("message").asText());
+                return false;
+            }
+            return true;
         } catch (GraphitiException exception) {
             log.warn("graphiti health check failed: {}", exception.getMessage());
             return false;
@@ -339,8 +341,29 @@ public class McpGraphitiClient implements GraphitiClient {
         return response.path("result");
     }
 
-    private boolean isToolError(JsonNode result) {
-        return result.path("isError").asBoolean(false);
+    /**
+     * Raises a tool failure however the server chose to report it.
+     *
+     * <p>graphiti-mcp catches its own exceptions and returns {@code {"error": "..."}} as an
+     * ordinary result, without setting {@code isError}. Checking only the flag reads a rejected
+     * post as queued, and a failed lookup as proof that the episode is absent.
+     */
+    private void throwOnToolError(JsonNode result, String toolName) {
+        String payloadError = payloadOf(result).path("error").asText("");
+        if (!payloadError.isBlank() || result.path("isError").asBoolean(false)) {
+            throw new GraphitiException(
+                    toolName + " reported an error: " + (payloadError.isBlank() ? textOf(result) : payloadError),
+                    true);
+        }
+    }
+
+    /** The tool's own answer, from structured or text content, without the {@code result} wrapper. */
+    private JsonNode payloadOf(JsonNode result) {
+        JsonNode payload = result.path("structuredContent");
+        if (payload.isMissingNode() || payload.isNull()) {
+            payload = parseTextContent(result);
+        }
+        return payload.path("result").isObject() ? payload.path("result") : payload;
     }
 
     private String textOf(JsonNode result) {
