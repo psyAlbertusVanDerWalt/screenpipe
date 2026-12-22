@@ -3879,8 +3879,9 @@ includedWindows: string[];
  */
 ignoredUrls?: UrlRule[];
 /**
- * Strict browser hostname allowlist. Browser windows without a positively
- * detected matching URL are skipped; native apps follow app/window rules.
+ * Browser hostname allowlist. Confirmed browser URLs on non-matching
+ * hostnames are skipped; native apps and unconfirmed browser tabs remain
+ * unaffected.
  */
 includedUrls?: DomainRule[];
 /**
@@ -3983,7 +3984,7 @@ asyncImagePiiRedaction?: boolean;
  * construction — pixels and text never leave the box. Slower,
  * especially on weak hardware (~1-3 s per text row, ~60-180 ms
  * per frame).
- * - `"tinfoil"`: legacy cloud setting. Uses an attested AWS Nitro connection.
+ * - `"tinfoil"`: legacy cloud setting. Uses an attested Google Confidential Space connection.
  */
 piiBackend?: string;
 /**
