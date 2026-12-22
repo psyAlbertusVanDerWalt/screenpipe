@@ -8,7 +8,7 @@
 
 use screenpipe_core::agents::pi::{
     apply_custom_provider_compat, screenpipe_cloud_models, PI_AI_PACKAGE, PI_NAMESPACE_DIR,
-    PI_PACKAGE, SCREENPIPE_API_URL,
+    PI_PACKAGE, REQUIRED_PI_EXTENSION_PACKAGE, SCREENPIPE_API_URL, TINFOIL_SDK_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +19,34 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use tauri::Manager;
 use tokio::sync::oneshot;
+
+#[derive(Clone, Debug)]
+pub(crate) struct InternalAgentEvent {
+    pub session_id: String,
+    pub event: Value,
+}
+
+static INTERNAL_AGENT_EVENTS: std::sync::OnceLock<
+    tokio::sync::broadcast::Sender<InternalAgentEvent>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn subscribe_internal_agent_events(
+) -> tokio::sync::broadcast::Receiver<InternalAgentEvent> {
+    INTERNAL_AGENT_EVENTS
+        .get_or_init(|| tokio::sync::broadcast::channel(256).0)
+        .subscribe()
+}
+
+fn broadcast_internal_agent_event(session_id: &str, event: Value) {
+    let internal_events =
+        INTERNAL_AGENT_EVENTS.get_or_init(|| tokio::sync::broadcast::channel(256).0);
+    if internal_events.receiver_count() > 0 {
+        let _ = internal_events.send(InternalAgentEvent {
+            session_id: session_id.to_string(),
+            event,
+        });
+    }
+}
 
 /// Read lines from a byte stream using lossy UTF-8 conversion.
 /// Unlike `BufReader::lines()`, this never fails on invalid UTF-8 —
@@ -52,9 +80,55 @@ const TEXT_DELTA_EMIT_BATCH_CHARS: usize = 1_200;
 /// text-delta batching so titles stream visibly token-by-token.
 /// Keep in sync with TypeScript: lib/utils/internal-session.ts → INTERNAL_TITLE_PREFIX
 const TITLE_SESSION_PREFIX: &str = "__title:";
-const REQUIRED_PI_EXTENSION_PACKAGE: &str = "npm:pi-subagents";
+const AI_SEARCH_SESSION_PREFIX: &str = "__title:search-";
+/// Reserved namespace for temporary side chats. Keep in sync with
+/// `lib/chat/ephemeral-side-conversation.ts`.
+const EPHEMERAL_SIDE_CONVERSATION_PREFIX: &str = "temporary-side-chat-";
 const CONVERSATION_HISTORY_OPEN: &str = "<conversation_history>";
 const CONVERSATION_HISTORY_CLOSE: &str = "</conversation_history>";
+const PI_INSTALL_ARGS: [&str; 2] = ["install", "--ignore-scripts"];
+const NPM_INSTALL_ARGS: [&str; 4] = ["install", "--ignore-scripts", "--no-audit", "--no-fund"];
+
+fn is_ephemeral_side_conversation_id(session_id: &str) -> bool {
+    let normalized_id = session_id.to_ascii_lowercase();
+    let Some(candidate) = normalized_id.strip_prefix(EPHEMERAL_SIDE_CONVERSATION_PREFIX) else {
+        return false;
+    };
+    let bytes = candidate.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    matches!(bytes[14], b'1'..=b'5')
+        && matches!(bytes[19].to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b')
+}
+
+fn apply_pi_session_persistence(command: &mut Command, session_id: &str) {
+    if is_ephemeral_side_conversation_id(session_id) || session_id.starts_with(AI_SEARCH_SESSION_PREFIX) {
+        command.arg("--no-session");
+    }
+}
+
+fn ensure_ephemeral_side_chat_backend_supported(
+    session_id: &str,
+    uses_acp: bool,
+) -> Result<(), String> {
+    if is_ephemeral_side_conversation_id(session_id) && uses_acp {
+        return Err(
+            "Temporary side chats do not support coding-agent presets because ACP cannot guarantee ephemeral history"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PiConversationSyncState {
@@ -106,6 +180,27 @@ fn assistant_text_delta(event: &Value) -> Option<&str> {
     assistant_event.get("delta").and_then(|d| d.as_str())
 }
 
+fn agent_end_has_assistant_text(event: &Value) -> bool {
+    event
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+        .filter_map(|message| message.get("content"))
+        .any(|content| match content {
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Array(parts) => parts.iter().any(|part| {
+                part.get("type").and_then(Value::as_str) == Some("text")
+                    && part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+            }),
+            _ => false,
+        })
+}
+
 fn set_assistant_text_delta(event: &mut Value, delta: String) {
     if let Some(assistant_event) = event
         .get_mut("assistantMessageEvent")
@@ -120,6 +215,7 @@ fn emit_agent_event(
     session_id: &str,
     event: Value,
 ) -> Result<(), tauri::Error> {
+    broadcast_internal_agent_event(session_id, event.clone());
     app.emit(
         "agent_event",
         json!({
@@ -154,17 +250,25 @@ use tracing::{debug, error, info, warn};
 
 /// Signals that the background Pi install has finished (success or failure).
 static PI_INSTALL_DONE: AtomicBool = AtomicBool::new(false);
+static MANAGED_PI_REPAIR: ManagedPiRepair = ManagedPiRepair {
+    failure: std::sync::Mutex::new(None),
+};
 static REQUIRED_PI_PACKAGE_INSTALL_LOCK: std::sync::OnceLock<Mutex<()>> =
     std::sync::OnceLock::new();
 static PI_EXTENSION_SAFE_MODE_PROJECTS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::OnceLock::new();
 
-const MANAGED_PI_EXTENSION_FILES: [&str; 5] = [
+const MANAGED_PI_EXTENSION_FILES: [&str; 10] = [
+    "answer-recovery.ts",
     "web-search.ts",
     "mcp-bridge.ts",
     "save-artifact.ts",
     "live-views.ts",
     "connection-gate.ts",
+    "context-pruning.ts",
+    "tinfoil.ts",
+    "work-context.ts",
+    "workflow-feedback.ts",
 ];
 
 fn extension_safe_mode_projects() -> &'static std::sync::Mutex<HashSet<String>> {
@@ -200,11 +304,72 @@ fn managed_pi_extension_paths(project_dir: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn ai_search_extension_path(project_dir: &str) -> PathBuf {
+    Path::new(project_dir).join("search-captures.ts")
+}
+
+fn apply_ai_search_resources(command: &mut Command, project_dir: &str) {
+    command.args([
+        "--no-extensions",
+        "--no-skills",
+        "--no-context-files",
+        "--no-prompt-templates",
+        "--extension",
+    ]);
+    command.arg(ai_search_extension_path(project_dir));
+}
+
 fn apply_pi_extension_safe_mode(command: &mut Command, project_dir: &str) {
     command.arg("--no-extensions");
     for path in managed_pi_extension_paths(project_dir) {
         command.arg("--extension").arg(path);
     }
+}
+
+/// Load Screenpipe-managed Pi resources explicitly when cwd is a user
+/// worktree. Never `--approve` that checkout — its `.pi` tree is untrusted.
+fn coding_workspace_resource_args(project_dir: &Path) -> Result<Vec<String>, String> {
+    let mut args = vec!["--no-approve".to_string()];
+    let extensions_dir = project_dir.join(".pi").join("extensions");
+    let mut extension_names = MANAGED_PI_EXTENSION_FILES
+        .iter()
+        .copied()
+        .chain([
+            "self-improvement.ts",
+            "chat-control.ts",
+            "context-usage.ts",
+        ])
+        .collect::<Vec<_>>();
+    extension_names.sort();
+    extension_names.dedup();
+    for name in extension_names {
+        let path = extensions_dir.join(name);
+        if path.is_file() {
+            args.push("--extension".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
+    }
+
+    let skills_dir = project_dir.join(".pi").join("skills");
+    let mut skill_files = std::fs::read_dir(&skills_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path().join("SKILL.md"))
+                .filter(|path| path.is_file())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    skill_files.sort();
+    for path in skill_files {
+        args.push("--skill".to_string());
+        args.push(path.to_string_lossy().into_owned());
+    }
+
+    if args.len() == 1 {
+        return Err("Screenpipe coding resources were not installed".to_string());
+    }
+    Ok(args)
 }
 
 /// Captures the last bun-install error so `pi_start` can surface it to the UI
@@ -246,7 +411,11 @@ fn truncate_stderr(stderr: &str) -> String {
 #[cfg(windows)]
 fn build_command_for_path(path: &str) -> Command {
     if path.ends_with(".cmd") || path.ends_with(".bat") {
-        let mut cmd = Command::new("cmd.exe");
+        // No-window here rather than relying on the caller: both of today's
+        // callers do set the flag, but only after ~2500 lines of indirection,
+        // and a third caller that forgets would flash a terminal. Setting it
+        // twice is harmless.
+        let mut cmd = screenpipe_core::no_window_command("cmd.exe");
         cmd.args(["/C", path]);
         cmd
     } else if path.ends_with(".exe") {
@@ -261,17 +430,19 @@ fn build_command_for_path(path: &str) -> Command {
                 cmd.arg(js);
                 return cmd;
             }
-            // Not a bun shim or resolution failed — run .exe directly
-            Command::new(path)
+            // Not a bun shim or resolution failed — run .exe directly. Still a
+            // console program, so it gets the same treatment as the bun path
+            // above rather than being the one branch that flashes.
+            screenpipe_core::no_window_command(path)
         } else {
-            Command::new(path)
+            screenpipe_core::no_window_command(path)
         }
     } else if let Some(bun) = find_bun_executable() {
         let mut cmd = bun_command(&bun);
         cmd.arg(path);
         cmd
     } else {
-        Command::new(path)
+        screenpipe_core::no_window_command(path)
     }
 }
 
@@ -284,7 +455,9 @@ fn build_command_for_path(path: &str) -> Command {
         cmd.arg(path);
         cmd
     } else {
-        Command::new(path)
+        // A no-op off Windows, kept in the same shape as the windows arm so
+        // both read as "every command this factory returns is guarded".
+        screenpipe_core::no_window_command(path)
     }
 }
 
@@ -407,18 +580,27 @@ pub struct PiState(pub Arc<Mutex<PiPool>>);
 #[serde(rename_all = "camelCase")]
 pub struct PiInfo {
     pub running: bool,
+    /// True while this session is still initializing, or has a prompt, queued
+    /// follow-up, or pending RPC response. Destructive settings use it to
+    /// avoid clearing live context.
+    pub busy: bool,
     pub project_dir: Option<String>,
     pub pid: Option<u32>,
     pub session_id: Option<String>,
+    /// A non-fatal startup outcome, such as the user declining an ACP login.
+    /// Genuine process/configuration failures still use the command error.
+    pub startup_error: Option<String>,
 }
 
 impl Default for PiInfo {
     fn default() -> Self {
         Self {
             running: false,
+            busy: false,
             project_dir: None,
             pid: None,
             session_id: None,
+            startup_error: None,
         }
     }
 }
@@ -437,6 +619,9 @@ pub struct PiExtensionPackage {
     pub scope: String,
     pub filtered: bool,
     pub installed: bool,
+    /// True only after Screenpipe validates the installed package's portable
+    /// ACP MCP manifest and its entrypoint stays inside the package directory.
+    pub acp_compatible: bool,
 }
 
 /// RPC Response from Pi
@@ -465,6 +650,28 @@ fn pi_session_has_in_flight_work(
         .map(|pending| !pending.is_empty())
         .unwrap_or(true);
     pending_rpc || queue_state.map(|state| state.is_busy()).unwrap_or(false)
+}
+
+fn pi_session_is_busy(
+    starting: bool,
+    queue_state: Option<&Arc<crate::pi_command_queue::PiQueueState>>,
+    pending_responses: &PendingResponses,
+) -> bool {
+    starting || pi_session_has_in_flight_work(queue_state, pending_responses)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleStopDecision {
+    Keep,
+    Stop,
+}
+
+fn idle_stop_decision(starting: bool, has_in_flight_work: bool) -> IdleStopDecision {
+    if starting || has_in_flight_work {
+        IdleStopDecision::Keep
+    } else {
+        IdleStopDecision::Stop
+    }
 }
 
 fn event_tool_call_ids(event: &Value) -> Vec<String> {
@@ -612,6 +819,17 @@ fn sync_queue_state_from_event(
             }
             queue_state.signal_done_if_idle();
         }
+        Some("acp_native_steer_resolved") => {
+            // ACP-native steering injects into the already-open assistant
+            // message, so there is no second message_start to clear the
+            // immediate-command guard. This private runtime acknowledgement
+            // closes that gap without changing raw Pi's steer lifecycle.
+            if event.get("accepted").and_then(Value::as_bool) == Some(true) {
+                queue_state.mark_agent_active();
+            }
+            queue_state.clear_steer_in_flight();
+            queue_state.signal_done_if_idle();
+        }
         Some("response") => {
             // Correlate lifecycle replies by request id, not a shared wakeup.
             if let Some(id) = event.get("id").and_then(|id| id.as_str()) {
@@ -690,12 +908,16 @@ impl PiConversationLease {
 pub struct PiManager {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    /// ACP is a supervised process tree. Give its Rust runtime a brief chance to
+    /// close the adapter and terminal descendants before the hard kill.
+    is_acp: bool,
     project_dir: Option<String>,
     /// Hash of the spawn-time inputs. Multiple WebViews can request the same
     /// session concurrently; identical starts must reuse the live child.
     launch_fingerprint: Option<u64>,
     app_handle: AppHandle,
     last_activity: std::time::Instant,
+    managed_package: Option<std::fs::File>,
     /// Guard: ensures only one `pi_terminated` event is emitted per session.
     terminated_emitted: Arc<AtomicBool>,
     /// Channels waiting for RPC responses, keyed by request ID.
@@ -708,6 +930,45 @@ pub struct PiManager {
     /// Join handle for the queue drain task (for cleanup).
     queue_task: Option<tokio::task::JoinHandle<()>>,
     conversation_sync: PiConversationSync,
+    /// True from process spawn until ACP/Pi reports ready. Chat switches call
+    /// `pi_stop_if_idle` during this window; treating it as idle kills Cursor
+    /// ACP mid-init (`ACP runtime exited before initialization completed`).
+    starting: bool,
+    /// Set when a panel releases the session while `starting` is still true.
+    /// After ready, a deferred idle reap runs so a start-only session does not
+    /// leak, while `pi_start_and_prompt` still has time to queue the first turn.
+    release_when_idle: bool,
+}
+
+/// Terminate the process group rooted at the hidden ACP runtime. The runtime
+/// normally shuts its adapter and terminals down on stdin EOF; this is the
+/// final safety net for wedged or unexpectedly terminated harnesses.
+fn terminate_acp_process_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        let process_group = -(pid as i32);
+        // SAFETY: `pid` is the child we spawned with `process_group(0)`. A
+        // negative pid targets only that process group, never Screenpipe's.
+        unsafe {
+            let _ = libc::kill(process_group, libc::SIGTERM);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        unsafe {
+            let _ = libc::kill(process_group, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 impl PiManager {
@@ -715,16 +976,20 @@ impl PiManager {
         Self {
             child: None,
             stdin: None,
+            is_acp: false,
             project_dir: None,
             launch_fingerprint: None,
             app_handle,
             last_activity: std::time::Instant::now(),
+            managed_package: None,
             terminated_emitted: Arc::new(AtomicBool::new(false)),
             pending_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
             queue_handle: None,
             queue_state: None,
             queue_task: None,
             conversation_sync: PiConversationSync::new(),
+            starting: false,
+            release_when_idle: false,
         }
     }
 
@@ -743,6 +1008,7 @@ impl PiManager {
                     );
                     self.child = None;
                     self.stdin = None;
+                    self.managed_package = None;
                     false
                 }
                 Ok(None) => true, // Still running
@@ -752,23 +1018,27 @@ impl PiManager {
                 }
             }
         } else {
+            self.managed_package = None;
             false
         }
     }
 
     pub fn snapshot(&mut self, session_id: &str) -> PiInfo {
         let running = self.check_alive();
+        let busy = running && self.has_in_flight_work();
         let pid = self.child.as_ref().map(|c| c.id());
 
         PiInfo {
             running,
+            busy,
             project_dir: self.project_dir.clone(),
             pid,
             session_id: Some(session_id.to_string()),
+            startup_error: None,
         }
     }
 
-    pub fn stop(&mut self) {
+    pub async fn stop(&mut self) {
         // Signal queue to stop accepting commands
         if let Some(state) = self.queue_state.take() {
             state.signal_terminated();
@@ -776,25 +1046,67 @@ impl PiManager {
         // Abort the queue drain task
         if let Some(task) = self.queue_task.take() {
             task.abort();
+            // Await cancellation so the queue-owned stdin Arc is definitely
+            // dropped before ACP's graceful-shutdown window begins.
+            let _ = task.await;
         }
         self.queue_handle = None;
 
         if let Some(mut child) = self.child.take() {
+            let mut acp_tree_owned = self.is_acp;
             // Send abort command before killing
             if let Some(ref mut stdin) = self.stdin {
                 let _ = writeln!(stdin, r#"{{"type":"abort"}}"#);
             }
 
-            // Kill the process
-            if let Err(e) = child.kill() {
-                error!("Failed to kill pi child process: {}", e);
+            if self.is_acp {
+                // The queue owns stdin. Aborting its task and yielding drops
+                // that pipe, which tells the ACP runtime to shut down its full
+                // process tree. Bound the grace period so Stop stays prompt
+                // even when a third-party harness is wedged.
+                tokio::task::yield_now().await;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            // `try_wait` reaped the runtime. Its internal Unix
+                            // group guards / Windows root Job own descendant
+                            // cleanup; a numeric PID is no longer ours to use.
+                            acp_tree_owned = false;
+                            break;
+                        }
+                        Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                        Err(error) => {
+                            warn!("Failed to check ACP runtime during shutdown: {}", error);
+                            acp_tree_owned = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if acp_tree_owned {
+                // No other task owns or waits on this Child. If it exits after
+                // the last `None`, it remains our unreaped zombie and pins the
+                // PID/PGID until this identity-safe group kill completes.
+                terminate_acp_process_tree(child.id());
+            }
+
+            if child.try_wait().ok().flatten().is_none() {
+                if let Err(e) = child.kill() {
+                    error!("Failed to kill pi child process: {}", e);
+                }
             }
             let _ = child.wait();
         }
+        self.managed_package = None;
         self.stdin = None;
+        self.is_acp = false;
         self.project_dir = None;
         self.conversation_sync = PiConversationSync::new();
         self.launch_fingerprint = None;
+        self.starting = false;
+        self.release_when_idle = false;
         // Drop all pending response channels so waiting callers get an error
         self.pending_responses.lock().unwrap().clear();
     }
@@ -804,7 +1116,11 @@ impl PiManager {
     }
 
     fn has_in_flight_work(&self) -> bool {
-        pi_session_has_in_flight_work(self.queue_state.as_ref(), &self.pending_responses)
+        pi_session_is_busy(
+            self.starting,
+            self.queue_state.as_ref(),
+            &self.pending_responses,
+        )
     }
 }
 
@@ -932,6 +1248,7 @@ fn seed_pi_package_json(install_dir: &std::path::Path) {
     // main app exits with code 255. macOS Enterprise v2.4.244 hit this on
     // every upgrade from 243.
     let expected_sdk = json!("^0.91.1");
+    let expected_tinfoil = json!(TINFOIL_SDK_VERSION);
     let expected_pi_version = json!(PI_PACKAGE.rsplit('@').next().unwrap_or(""));
     let expected_pi_ai_version = json!(PI_AI_PACKAGE.rsplit('@').next().unwrap_or(""));
     let expected_cross_spawn = json!("^7.0.6");
@@ -986,6 +1303,10 @@ fn seed_pi_package_json(install_dir: &std::path::Path) {
                             );
                             changed = true;
                         }
+                        if deps_obj.get("tinfoil") != Some(&expected_tinfoil) {
+                            deps_obj.insert("tinfoil".to_string(), expected_tinfoil.clone());
+                            changed = true;
+                        }
                         if deps_obj.get("cross-spawn") != Some(&expected_cross_spawn) {
                             deps_obj
                                 .insert("cross-spawn".to_string(), expected_cross_spawn.clone());
@@ -1027,6 +1348,7 @@ fn seed_pi_package_json(install_dir: &std::path::Path) {
     let pkg_json = json!({
         "dependencies": {
             "@anthropic-ai/sdk": expected_sdk,
+            "tinfoil": expected_tinfoil,
             "@earendil-works/pi-coding-agent": expected_pi_version,
             "@earendil-works/pi-ai": expected_pi_ai_version,
             "cross-spawn": expected_cross_spawn,
@@ -1105,11 +1427,31 @@ fn local_pi_install_integrity_error(install_dir: &Path) -> Option<String> {
     if !cli_js.exists() {
         return Some(format!("missing Pi entrypoint at {}", cli_js.display()));
     }
+    let agent_session_runtime = pi_dir
+        .join("dist")
+        .join("core")
+        .join("agent-session-runtime.js");
+    if !agent_session_runtime.is_file() {
+        return Some(format!(
+            "missing Pi runtime artifact at {}",
+            agent_session_runtime.display()
+        ));
+    }
 
     if !is_local_pi_version_current(install_dir) {
         return Some(format!("Pi package version is not {}", PI_PACKAGE));
     }
 
+    let tinfoil_dir = node_module_package_dir(install_dir, "tinfoil");
+    let tinfoil_version = std::fs::read_to_string(tinfoil_dir.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["version"].as_str().map(str::to_owned));
+    if tinfoil_version.as_deref() != Some(TINFOIL_SDK_VERSION)
+        || !tinfoil_dir.join("dist/index.js").is_file()
+    {
+        return Some("missing or outdated Tinfoil SDK".to_string());
+    }
     let resolve_start = pi_dir.join("dist");
     for package_name in ["@earendil-works/pi-ai", "@anthropic-ai/sdk", "cross-spawn"] {
         if resolve_node_module_package_from(&resolve_start, install_dir, package_name).is_none() {
@@ -1124,24 +1466,38 @@ fn local_pi_install_integrity_error(install_dir: &Path) -> Option<String> {
     None
 }
 
-fn clear_pi_install_artifacts(install_dir: &Path) {
-    let _ = std::fs::remove_dir_all(install_dir.join("node_modules"));
-    let _ = std::fs::remove_file(install_dir.join("bun.lock"));
-    let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
-    let _ = std::fs::remove_file(install_dir.join("package-lock.json"));
-}
-
-fn apply_no_window(_cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        _cmd.creation_flags(CREATE_NO_WINDOW);
+fn remove_pi_artifact(result: std::io::Result<()>, name: &str) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove managed Pi {name}: {error}")),
     }
 }
 
+fn clear_pi_install_artifacts(install_dir: &Path) -> Result<(), String> {
+    remove_pi_artifact(
+        std::fs::remove_dir_all(install_dir.join("node_modules")),
+        "node_modules",
+    )?;
+    for name in ["bun.lock", "bun.lockb", "package-lock.json"] {
+        remove_pi_artifact(std::fs::remove_file(install_dir.join(name)), name)?;
+    }
+    Ok(())
+}
+
+/// Local alias so the many call sites below stay unchanged while there is only
+/// one implementation of the flag, in `screenpipe_core::no_window`.
+fn apply_no_window(cmd: &mut Command) {
+    screenpipe_core::apply_no_window(cmd);
+}
+
 fn bun_command(bun: &str) -> Command {
-    let mut cmd = Command::new(bun);
+    // No-window at construction, not left to `run_command_output`: bun is a
+    // console program and not every caller runs it through that helper. The
+    // screenpipe-mcp prewarm spawns this directly at every launch and waits up
+    // to two minutes for it, so the missing flag was a terminal sitting on the
+    // user's desktop for the whole startup.
+    let mut cmd = screenpipe_core::no_window_command(bun);
     // Single source of truth in screenpipe-core: on Linux, bun subprocesses
     // must not inherit the app's LD_LIBRARY_PATH, or bundled runtimes like
     // AppImage can make bun crash before it prints diagnostics.
@@ -1177,18 +1533,33 @@ fn format_install_failure(tool: &str, output: &Output) -> String {
 
 fn should_retry_install_with_npm(stderr: &str) -> bool {
     let lower = stderr.to_lowercase();
-    lower.contains("eperm")
-        && (lower.contains("ntsetinformationfile")
-            || lower.contains("cache dir")
-            || lower.contains("extracting tarball")
-            || lower.contains("moving"))
+    let locked_file_context = lower.contains("ntsetinformationfile")
+        || lower.contains("cache dir")
+        || lower.contains("extracting tarball")
+        || lower.contains("moving")
+        || lower.contains("copying files from cache");
+    // EPERM and EBUSY are the same class of Windows failure: another handle
+    // (Defender, Search indexer, a previous bun) holds a file bun is copying
+    // out of its cache. Only EPERM was matched before, so an EBUSY install
+    // failed hard and left node_modules half-populated.
+    let locked_file_failure =
+        (lower.contains("eperm") || lower.contains("ebusy")) && locked_file_context;
+    let crash_failure = lower.contains("segmentation fault")
+        || lower.contains("bun has crashed")
+        || lower.contains("panic")
+        || lower.contains("avx support");
+    locked_file_failure || crash_failure
 }
 
 fn npm_install_command(install_dir: &Path) -> Command {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", "npm", "install", "--no-audit", "--no-fund"])
+        // Guarded at construction, not left to `run_command_output`: an npm
+        // fallback install can run for minutes, so a missed flag here is a
+        // terminal sitting on the user's desktop, not a blink.
+        let mut cmd = screenpipe_core::no_window_command("cmd.exe");
+        cmd.args(["/C", "npm"])
+            .args(NPM_INSTALL_ARGS)
             .current_dir(install_dir);
         cmd
     }
@@ -1196,8 +1567,7 @@ fn npm_install_command(install_dir: &Path) -> Command {
     #[cfg(not(windows))]
     {
         let mut cmd = Command::new("npm");
-        cmd.args(["install", "--no-audit", "--no-fund"])
-            .current_dir(install_dir);
+        cmd.args(NPM_INSTALL_ARGS).current_dir(install_dir);
         cmd
     }
 }
@@ -1208,7 +1578,9 @@ fn verify_pi_package_install(install_dir: &Path) -> Result<(), String> {
             "Pi install completed but dependency verification failed: {}",
             error
         )),
-        None => Ok(()),
+        None => screenpipe_core::agents::pi_compaction::ensure(install_dir).map_err(|error| {
+            format!("Pi install completed but dependency verification failed: compaction: {error}")
+        }),
     }
 }
 
@@ -1220,10 +1592,31 @@ fn verify_pi_package_install(install_dir: &Path) -> Result<(), String> {
 /// permanent until node_modules is cleared. Never ask the user to delete
 /// directories: retry once with node_modules+lockfiles cleared, then once
 /// more with the bun cache wiped too, before reporting failure.
+/// Whether a failed install left a tree that only clearing node_modules can fix.
+///
+/// A verification failure says so explicitly. But a Windows file-lock abort
+/// (EPERM/EBUSY, typically Defender or the Search indexer holding a file bun is
+/// copying out of its cache) fails the install *before* verification runs, and
+/// leaves node_modules half-populated. The next `bun install` then trusts
+/// bun.lock ("no changes") and never re-copies the missing files, so Pi fails at
+/// runtime with `Cannot find package '<dep>'` until node_modules is cleared.
+/// Both cases need the same self-heal, so treat them the same.
+fn install_failure_is_self_healable(install_dir: &Path, error: &str) -> bool {
+    if error.contains("dependency verification failed") {
+        return true;
+    }
+    let lower = error.to_lowercase();
+    let locked_file_failure = lower.contains("eperm")
+        || lower.contains("ebusy")
+        || lower.contains("enotempty")
+        || lower.contains("copying files from cache");
+    locked_file_failure && local_pi_install_integrity_error(install_dir).is_some()
+}
+
 fn run_pi_package_install(install_dir: &Path, bun: &str) -> Result<(), String> {
     let first = run_pi_package_install_once(install_dir, bun);
     let Err(e) = first else { return Ok(()) };
-    if !e.contains("dependency verification failed") {
+    if !install_failure_is_self_healable(install_dir, &e) {
         return Err(e);
     }
 
@@ -1231,14 +1624,14 @@ fn run_pi_package_install(install_dir: &Path, bun: &str) -> Result<(), String> {
         "Pi install verification failed; self-healing (clearing node_modules + lockfiles): {}",
         e
     );
-    clear_pi_install_artifacts(install_dir);
+    clear_pi_install_artifacts(install_dir)?;
     seed_pi_package_json(install_dir);
     let second = run_pi_package_install_once(install_dir, bun);
     let Err(e) = second else {
         info!("Pi install self-heal succeeded after clearing node_modules");
         return Ok(());
     };
-    if !e.contains("dependency verification failed") {
+    if !install_failure_is_self_healable(install_dir, &e) {
         return Err(e);
     }
 
@@ -1246,8 +1639,11 @@ fn run_pi_package_install(install_dir: &Path, bun: &str) -> Result<(), String> {
         "Pi install still failing verification; self-healing (wiping bun cache too): {}",
         e
     );
-    clear_pi_install_artifacts(install_dir);
-    let _ = std::fs::remove_dir_all(install_dir.join(".bun-cache"));
+    clear_pi_install_artifacts(install_dir)?;
+    remove_pi_artifact(
+        std::fs::remove_dir_all(install_dir.join(".bun-cache")),
+        ".bun-cache",
+    )?;
     seed_pi_package_json(install_dir);
     match run_pi_package_install_once(install_dir, bun) {
         Ok(()) => {
@@ -1266,8 +1662,9 @@ fn run_pi_package_install_once(install_dir: &Path, bun: &str) -> Result<(), Stri
     // from the log alone; a bun that can't even execute (e.g. SIGILL on an
     // unsupported CPU) shows up right here as the version probe failing.
     info!(
-        "Running Pi dependency install: {} install (cwd: {}, bun version: {})",
+        "Running Pi dependency install: {} {} (cwd: {}, bun version: {})",
         bun,
+        PI_INSTALL_ARGS.join(" "),
         install_dir.display(),
         screenpipe_core::agents::pi::bun_version_string(bun),
     );
@@ -1276,7 +1673,10 @@ fn run_pi_package_install_once(install_dir: &Path, bun: &str) -> Result<(), Stri
     bun_cmd
         .current_dir(install_dir)
         .env("BUN_INSTALL_CACHE_DIR", &cache_dir)
-        .args(["install"]);
+        // CREATE_NO_WINDOW only applies to this Bun process. Lifecycle scripts
+        // can launch fresh console processes, so disable them for ScreenPipe's
+        // app-managed dependency set as well.
+        .args(PI_INSTALL_ARGS);
 
     match run_command_output(bun_cmd) {
         Ok(output) if output.status.success() => verify_pi_package_install(install_dir),
@@ -1287,7 +1687,7 @@ fn run_pi_package_install_once(install_dir: &Path, bun: &str) -> Result<(), Stri
             let bun_failure = format_install_failure("bun", &output);
             if should_retry_install_with_npm(&combined_output) {
                 warn!(
-                    "Pi bun install hit cache/EPERM failure; retrying with npm: {}",
+                    "Pi bun install hit EPERM or crash/hardware-incompatibility failure; retrying with npm: {}",
                     bun_failure
                 );
                 match run_command_output(npm_install_command(install_dir)) {
@@ -1314,9 +1714,121 @@ fn run_pi_package_install_once(install_dir: &Path, bun: &str) -> Result<(), Stri
 
 fn repair_local_pi_install(install_dir: &Path, bun: &str, reason: &str) -> Result<(), String> {
     warn!("Repairing local pi-agent install: {}", reason);
-    clear_pi_install_artifacts(install_dir);
+    clear_pi_install_artifacts(install_dir)?;
     seed_pi_package_json(install_dir);
     run_pi_package_install(install_dir, bun)
+}
+
+#[derive(Default)]
+struct ManagedPiRepair {
+    failure: std::sync::Mutex<Option<(String, String)>>,
+}
+
+fn managed_package_lease(install_dir: &Path, exclusive: bool) -> Result<std::fs::File, String> {
+    screenpipe_core::agents::pi::try_lock_managed_pi_package(install_dir, exclusive)
+        .map_err(|error| format!("Could not lock the managed Pi package: {error}"))?
+        .ok_or_else(|| {
+            "The managed Pi package is in use by another agent or installer. Pi repair is deferred."
+                .to_string()
+        })
+}
+
+impl ManagedPiRepair {
+    fn ensure(
+        &self,
+        install_dir: &Path,
+        retry_failed: bool,
+        repair: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::sync::TryLockError;
+        let (mut failure, retry_failed) = match self.failure.try_lock() {
+            Ok(failure) => (failure, retry_failed),
+            Err(TryLockError::WouldBlock) => (
+                self.failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+                false,
+            ),
+            Err(TryLockError::Poisoned(error)) => (error.into_inner(), retry_failed),
+        };
+        {
+            let _lease = managed_package_lease(install_dir, false)?;
+            if local_pi_install_integrity_error(install_dir).is_none() {
+                *failure = None;
+                return Ok(());
+            }
+        }
+
+        let _lease = managed_package_lease(install_dir, true)?;
+        let Some(reason) = local_pi_install_integrity_error(install_dir) else {
+            *failure = None;
+            return Ok(());
+        };
+        // An automatic caller may be a timer. Preserve the failed attempt
+        // until the install is observed healthy or Install Pi is requested
+        // again, instead of re-running the package manager on each tick.
+        if !retry_failed {
+            if let Some((failed_reason, error)) = failure.as_ref() {
+                if *failed_reason == reason {
+                    return Err(error.clone());
+                }
+            }
+        }
+
+        info!(%reason, "Managed Pi repair started");
+        match repair(&reason)
+            .and_then(|()| local_pi_install_integrity_error(install_dir).map_or(Ok(()), Err))
+        {
+            Ok(()) => {
+                *failure = None;
+                warn!(%reason, outcome = "repaired", "Managed Pi integrity failure recovered");
+                Ok(())
+            }
+            Err(error) => {
+                let error = format!("Managed Pi repair failed ({reason}): {error}");
+                warn!("{error}");
+                *failure = Some((reason, error.clone()));
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn prepare_managed_pi_for_start(state: &PiState, retry_failed: bool) -> Result<(), String> {
+    // Preserve the existing startup wait, without holding the session pool.
+    if !PI_INSTALL_DONE.load(Ordering::SeqCst) && find_pi_executable().is_none() {
+        info!("Pi not found yet, waiting for background install to finish...");
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if PI_INSTALL_DONE.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    }
+    let Some(install_dir) = pi_local_install_dir().filter(|dir| dir.join("package.json").exists())
+    else {
+        return Ok(());
+    };
+    if local_pi_install_integrity_error(&install_dir).is_some() {
+        reap_exited_managed_pi_sessions(state).await;
+    }
+    tokio::task::spawn_blocking(move || {
+        MANAGED_PI_REPAIR.ensure(&install_dir, retry_failed, |reason| {
+            let bun = find_bun_executable().ok_or("Bundled Bun was not found")?;
+            repair_local_pi_install(&install_dir, &bun, reason)
+        })
+    })
+    .await
+    .map_err(|error| format!("Managed Pi repair worker failed: {error}"))?
+}
+
+async fn reap_exited_managed_pi_sessions(state: &PiState) {
+    let mut pool = state.0.lock().await;
+    for manager in pool.sessions.values_mut() {
+        if manager.managed_package.is_some() {
+            manager.is_running();
+        }
+    }
 }
 
 /// Find the JS entrypoint for the locally-installed pi package.
@@ -1421,6 +1933,121 @@ fn ensure_screenpipe_skill(project_dir: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to install screenpipe skills: {}", e))
 }
 
+/// Install the profile + skill tools used by native Pi and pi-acp. Other ACP
+/// agents receive the same contract from the bundled screenpipe-tools MCP.
+fn ensure_self_improvement_extension(project_dir: &str) -> Result<(), String> {
+    use screenpipe_core::agents::pi::PiExecutor;
+    PiExecutor::ensure_self_improvement_extension(std::path::Path::new(project_dir))
+        .map_err(|e| format!("Failed to install self-improvement extension: {}", e))
+}
+
+/// Install exact-target chat search/send tools for interactive Pi chats.
+/// Kept separate from self-improvement so background Pipe agents never gain
+/// cross-chat delivery authority.
+fn ensure_chat_control_extension(project_dir: &str) -> Result<(), String> {
+    use screenpipe_core::agents::pi::PiExecutor;
+    PiExecutor::ensure_chat_control_extension(std::path::Path::new(project_dir))
+        .map_err(|e| format!("Failed to install chat-control extension: {}", e))
+}
+
+/// Emit privacy-safe context-usage counts from Pi's exact model payload.
+/// Other ACP agents own their prompt assembly and do not load Pi extensions.
+fn ensure_context_usage_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir)
+        .join(".pi")
+        .join("extensions");
+    std::fs::create_dir_all(&ext_dir)
+        .map_err(|e| format!("Failed to create Pi extensions directory: {}", e))?;
+    let ext_content = include_str!("../assets/extensions/context-usage.ts");
+    std::fs::write(ext_dir.join("context-usage.ts"), ext_content)
+        .map_err(|e| format!("Failed to install context-usage extension: {}", e))
+}
+
+/// Install Screenpipe's context guard so native Pi chat and pi-acp use the
+/// same bounded pruning and provider-overflow recovery as background pipes.
+fn ensure_context_pruning_extension(project_dir: &str) -> Result<(), String> {
+    use screenpipe_core::agents::pi::PiExecutor;
+    PiExecutor::ensure_context_pruning_extension(std::path::Path::new(project_dir))
+        .map_err(|e| format!("Failed to install context-pruning extension: {}", e))
+}
+
+/// Every extension both Pi harnesses must load. Native Pi and pi-acp run the
+/// SAME pi binary against the same project dir, so an extension seeded on one
+/// path and not the other is always a bug — and the two lists drifted once
+/// already: pi-acp shipped without `context-usage.ts` and silently lost its
+/// context breakdown while native Pi had it. Seeding from one list is what
+/// makes that class of drift impossible; only the deliberately different
+/// web-search variant stays per-branch.
+fn ensure_shared_pi_extensions(project_dir: &str) -> Result<(), String> {
+    let ext_dir = Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        ext_dir.join("answer-recovery.ts"),
+        include_str!("../assets/extensions/answer-recovery.ts"),
+    )
+    .map_err(|e| format!("Failed to install answer-recovery extension: {}", e))?;
+    ensure_self_improvement_extension(project_dir)?;
+    ensure_chat_control_extension(project_dir)?;
+    ensure_context_usage_extension(project_dir)?;
+    ensure_context_pruning_extension(project_dir)?;
+    screenpipe_core::agents::pi::PiExecutor::ensure_tinfoil_extension(Path::new(project_dir))
+        .map_err(|e| e.to_string())?;
+    // MCP bridge: lets the agent reach user-registered MCP servers.
+    ensure_mcp_bridge_extension(project_dir)?;
+    // Save artifact: lets the agent register deliverables in the Artifacts library.
+    ensure_save_artifact_extension(project_dir)?;
+    // Live Views: lazy read/edit access for normal chat and focused composers.
+    // pi-acp is pi but can't consume the bundled MCP server, so it needs the
+    // extension for the same reason native pi does.
+    ensure_live_views_extension(project_dir)?;
+    // Connection gate: lets Pi block on inline app authorization before
+    // continuing app-dependent tasks.
+    ensure_connection_gate_extension(project_dir)?;
+    Ok(())
+}
+
+/// The files [`ensure_shared_pi_extensions`] writes, for the parity assertion.
+#[cfg(test)]
+const SHARED_PI_EXTENSION_FILES: &[&str] = &[
+    "answer-recovery.ts",
+    "self-improvement.ts",
+    "chat-control.ts",
+    "context-usage.ts",
+    "context-pruning.ts",
+    "tinfoil.ts",
+    "mcp-bridge.ts",
+    "save-artifact.ts",
+    "live-views.ts",
+    "connection-gate.ts",
+];
+
+fn ensure_workflow_feedback_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("workflow-feedback.ts"),
+        include_str!("../../../../packages/workflows-ui/src/feedback-tool.ts"))
+        .map_err(|e| format!("Failed to install feedback tool: {}", e))
+}
+
+fn ensure_workflow_video_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    let skill_dir = std::path::Path::new(project_dir).join(".pi/skills/video-sop");
+    std::fs::create_dir_all(&skill_dir).map_err(|e| e.to_string())?;
+    std::fs::write(skill_dir.join("SKILL.md"), include_str!("../../../../packages/workflows-ui/skills/video-sop/SKILL.md")).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("workflow-video.ts"),
+        include_str!("../../../../packages/workflows-ui/src/video-tool.ts"))
+        .map_err(|e| format!("Failed to install video editing tool: {}", e))
+}
+
+fn ensure_work_context_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("work-context.ts"),
+        include_str!("../../../../packages/workflows-ui/src/context-tool.ts"))
+        .map_err(|e| format!("Failed to install context tool: {}", e))
+}
+
 /// Stage the Enterprise-only team skill outside Pi's auto-discovery tree.
 /// Consumer builds return `None` without touching this path; the Enterprise
 /// app passes the returned file explicitly with `--skill` for this process.
@@ -1473,6 +2100,24 @@ fn ensure_web_search_extension(
         );
     }
 
+    Ok(())
+}
+
+/// Install the local-proxy web-search extension for pi-acp. Writes the same
+/// `web-search.ts` slot as the cloud variant but with a body that hits the
+/// local engine's `/v1/web-search` proxy (which holds the cloud JWT) using only
+/// the local API key, so "Pi over ACP" keeps web search without the cloud JWT.
+fn ensure_web_search_local_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir)
+        .join(".pi")
+        .join("extensions");
+    std::fs::create_dir_all(&ext_dir)
+        .map_err(|e| format!("Failed to create extensions dir: {}", e))?;
+    let ext_path = ext_dir.join("web-search.ts");
+    let ext_content = include_str!("../assets/extensions/web-search-local.ts");
+    std::fs::write(&ext_path, ext_content)
+        .map_err(|e| format!("Failed to write local web-search extension: {}", e))?;
+    debug!("Local web search extension installed at {:?}", ext_path);
     Ok(())
 }
 
@@ -1531,6 +2176,40 @@ fn ensure_live_views_extension(project_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Grant pi "project trust" for `project_dir` by adding it to pi's trust.json.
+/// pi 0.80 gates project `.pi/extensions` and `.pi/skills` behind a trust
+/// prompt that rpc mode can't answer; native pi passes `--approve`, but the
+/// pi-acp adapter spawns pi with fixed args and no `--approve`, so without this
+/// its project extensions/skills silently never load. The dir is created and
+/// populated exclusively by screenpipe, so it is trusted by definition. Keyed
+/// by the canonical absolute path, matching pi's own trust-store lookup.
+fn seed_pi_project_trust(project_dir: &str) -> Result<(), String> {
+    let trust_path = get_pi_config_dir()?.join("trust.json");
+    let key = std::fs::canonicalize(project_dir)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| project_dir.to_string());
+
+    let mut map: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&trust_path)
+        .ok()
+        .and_then(|contents| serde_json::from_str(&contents).ok())
+        .unwrap_or_default();
+    if map.get(&key).and_then(|value| value.as_bool()) == Some(true) {
+        return Ok(());
+    }
+    map.insert(key, serde_json::Value::Bool(true));
+
+    if let Some(parent) = trust_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create pi config dir: {}", e))?;
+    }
+    let body = serde_json::to_string_pretty(&map)
+        .map_err(|e| format!("Failed to serialize trust.json: {}", e))?;
+    std::fs::write(&trust_path, body)
+        .map_err(|e| format!("Failed to write trust.json: {}", e))?;
+    debug!("seeded pi project trust for {:?}", trust_path);
+    Ok(())
+}
+
 fn ensure_connection_gate_extension(project_dir: &str) -> Result<(), String> {
     let ext_dir = Path::new(project_dir).join(".pi").join("extensions");
     std::fs::create_dir_all(&ext_dir)
@@ -1543,43 +2222,60 @@ fn ensure_connection_gate_extension(project_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Which transport backend Pi uses. Absent means the native Pi RPC agent;
-/// `acp` runs an external Agent Client Protocol adapter through the hidden
-/// runtime (see acp_runtime.rs).
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentConfig {
+    /// Registry id (for example `codex-acp`) or `custom`.
+    pub id: String,
+    /// Optional executable. Built-in registry adapters resolve by id when absent.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Arguments passed verbatim without a shell.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Environment passed only to the supervised adapter process.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Optional ACP authentication method id.
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    /// Default session config option values (option id -> value id), applied
+    /// after every session/new.
+    #[serde(default)]
+    pub config: HashMap<String, String>,
+    /// Default session mode id, applied after every session/new.
+    #[serde(default)]
+    pub mode_id: Option<String>,
+    /// Screenpipe-owned permission response policy. `allow-all` approves each
+    /// adapter request; omitted or `ask` keeps the normal approval cards.
+    #[serde(default)]
+    pub approval_mode: Option<String>,
+    /// Send the agent's model calls through Screenpipe Cloud instead of the
+    /// user's own provider account. Only honoured for agents whose catalog
+    /// entry declares `cloudRouting`; a closed agent (Cursor, Copilot) talks to
+    /// its own service and ignores this. `None` means the preset predates the
+    /// choice, which keeps the agent on its own account.
+    #[serde(default)]
+    pub use_screenpipe_cloud: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 pub enum PiBackend {
     Acp,
 }
 
-/// The external ACP adapter to launch when `backend` is `acp`.
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpAgentConfig {
-    /// Catalog id (for example `claude-acp`) or `custom`.
-    pub id: String,
-    /// Executable for a custom adapter; built-in ids resolve by id when absent.
-    #[serde(default)]
-    pub command: Option<String>,
-    /// Arguments passed to the adapter verbatim, without a shell.
-    #[serde(default)]
-    pub args: Vec<String>,
-    /// Environment passed only to the supervised adapter process.
-    #[serde(default)]
-    pub env: HashMap<String, String>,
-}
-
 /// Configuration for which AI provider Pi should use.
-/// Not `Hash`: the ACP agent config carries an `env` map, so the launch
-/// fingerprint hashes a canonical serialization instead.
+/// Not `Hash` (it carries an `env: HashMap` via the ACP agent config); the
+/// launch fingerprint hashes a canonical serialization instead.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PiProviderConfig {
-    /// Transport backend. Absent keeps the native Pi RPC agent; `acp` runs an
-    /// external adapter through the hidden ACP runtime.
+    /// Transport backend. Omitted keeps the native Pi RPC implementation;
+    /// `acp` runs a registry-compatible adapter through the official Rust SDK.
     #[serde(default)]
     pub backend: Option<PiBackend>,
-    /// Adapter configuration, required when `backend` is `acp`.
+    /// ACP adapter configuration when `backend` is `acp`.
     #[serde(default)]
     pub acp_agent: Option<AcpAgentConfig>,
     /// Provider type: "openai", "native-ollama", "custom", "screenpipe-cloud"
@@ -1600,6 +2296,28 @@ pub struct PiProviderConfig {
     /// Optional system prompt from AI preset (appended to Pi's built-in system prompt)
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Optional exact Pi tool allowlist for bounded agent surfaces. `None`
+    /// preserves the normal Chat tool surface; an empty list disables tools.
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    /// A prior ACP session id to reattach to instead of creating a fresh
+    /// session, set only when reopening a conversation whose agent process
+    /// is gone. Ignored by the native Pi backend.
+    #[serde(default)]
+    pub resume_session_id: Option<String>,
+    /// Headless surfaces (activity generation) have no approval card to show,
+    /// so their ACP sessions run unattended: the runtime takes the adapter's
+    /// allow option instead of stranding the run on a prompt nobody can see,
+    /// and chat control is disabled. Ignored by the native Pi backend.
+    #[serde(default)]
+    pub unattended: bool,
+}
+
+fn uses_acp_backend(config: Option<&PiProviderConfig>) -> bool {
+    matches!(
+        config.and_then(|value| value.backend.as_ref()),
+        Some(PiBackend::Acp)
+    )
 }
 
 fn default_max_tokens() -> i32 {
@@ -1610,14 +2328,6 @@ fn context_window_tokens(max_context_chars: Option<i32>) -> Option<i32> {
     max_context_chars
         .filter(|value| *value > 0)
         .map(|value| value.saturating_add(3) / 4)
-}
-
-/// True when the preset selects the ACP transport backend.
-fn uses_acp_backend(config: Option<&PiProviderConfig>) -> bool {
-    matches!(
-        config.and_then(|value| value.backend.as_ref()),
-        Some(PiBackend::Acp)
-    )
 }
 
 fn pi_launch_fingerprint(
@@ -1641,13 +2351,14 @@ fn pi_launch_fingerprint(
                 .collect::<Vec<_>>()
                 .join("\n")
         });
-        // PiProviderConfig is not Hash (the ACP env map), so hash a canonical
-        // serialization. Cloned configs serialize identically, so concurrent
-        // identical launches still share a fingerprint.
         let normalized = PiProviderConfig {
             system_prompt: normalized_system_prompt,
             ..config.clone()
         };
+        // PiProviderConfig isn't `Hash` (its ACP agent config carries an
+        // `env: HashMap`). Hash a canonical serialization instead: two
+        // concurrent identical spawn requests clone the same config, which
+        // serializes identically, so they still share a fingerprint.
         serde_json::to_string(&normalized)
             .unwrap_or_default()
             .hash(&mut hasher);
@@ -1655,6 +2366,35 @@ fn pi_launch_fingerprint(
         Option::<u8>::None.hash(&mut hasher);
     }
     hasher.finish()
+}
+
+fn apply_local_api_context(command: &mut Command, api: &crate::recording::LocalApiContext) {
+    command.env("SCREENPIPE_LOCAL_API_PORT", api.port.to_string());
+    command.env("SCREENPIPE_LOCAL_API_URL", api.url(""));
+    // Older published screenpipe-mcp versions only read this legacy URL
+    // name. Keep it pointed at this app instance too, otherwise a dev or
+    // fallback-port Chat silently talks to another app on port 3030.
+    command.env("SCREENPIPE_API_URL", api.url(""));
+    if let Some(ref key) = api.api_key {
+        command.env("SCREENPIPE_LOCAL_API_KEY", key);
+    }
+}
+
+fn apply_pi_tool_allowlist(command: &mut Command, provider_config: Option<&PiProviderConfig>) {
+    let Some(allowed_tools) = provider_config.and_then(|config| config.allowed_tools.as_ref())
+    else {
+        return;
+    };
+    let allowed_tools = allowed_tools
+        .iter()
+        .map(|tool| tool.trim())
+        .filter(|tool| !tool.is_empty())
+        .collect::<Vec<_>>();
+    if allowed_tools.is_empty() {
+        command.arg("--no-tools");
+    } else {
+        command.arg("--tools").arg(allowed_tools.join(","));
+    }
 }
 
 fn model_supports_reasoning(provider: &str, model: &str) -> bool {
@@ -1984,13 +2724,91 @@ pub async fn pi_stop(
 
     let mut pool = state.0.lock().await;
     if let Some(m) = pool.sessions.get_mut(&sid) {
-        m.stop();
+        m.stop().await;
     }
 
     match pool.sessions.get_mut(&sid) {
         Some(m) => Ok(m.snapshot(&sid)),
         None => Ok(PiInfo::default()),
     }
+}
+
+/// After a released session finishes initializing, wait this long before
+/// reaping so `pi_start_and_prompt` can queue the first prompt.
+const STARTUP_IDLE_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Stop and forget an idle Pi session without interrupting in-flight work.
+///
+/// Chat panels call this when they give up foreground ownership. Keeping every
+/// completed ACP conversation resident leaves a full Bun/Node/agent process
+/// tree behind for each chat. The busy check and removal happen under the pool
+/// lock, so a prompt cannot race between the check and teardown. Sessions that
+/// are still initializing are kept until they report ready; if the panel
+/// already released them, a deferred reap runs after the first prompt can land.
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_stop_if_idle(
+    state: State<'_, PiState>,
+    session_id: Option<String>,
+) -> Result<PiInfo, String> {
+    let sid = session_id.unwrap_or_else(|| "chat".to_string());
+    Ok(stop_session_if_idle(&state, &sid).await)
+}
+
+async fn stop_session_if_idle(state: &PiState, sid: &str) -> PiInfo {
+    let manager = {
+        let mut pool = state.0.lock().await;
+        let Some(manager) = pool.sessions.get_mut(sid) else {
+            return PiInfo::default();
+        };
+        if idle_stop_decision(
+            manager.starting,
+            pi_session_has_in_flight_work(
+                manager.queue_state.as_ref(),
+                &manager.pending_responses,
+            ),
+        ) == IdleStopDecision::Keep
+        {
+            if manager.starting {
+                manager.release_when_idle = true;
+                debug!(
+                    "Keeping starting Pi session '{}' alive until initialization completes",
+                    sid
+                );
+            } else {
+                debug!("Keeping busy Pi session '{}' alive in background", sid);
+            }
+            return manager.snapshot(sid);
+        }
+        pool.sessions.remove(sid)
+    };
+
+    let Some(mut manager) = manager else {
+        return PiInfo::default();
+    };
+    info!("Stopping idle Pi sidecar for released session: {}", sid);
+    manager.stop().await;
+    manager.snapshot(sid)
+}
+
+fn schedule_startup_ready_release(state: &PiState, sid: &str) {
+    let state = state.clone();
+    let sid = sid.to_string();
+    tokio::spawn(async move {
+        let release_when_idle = {
+            let mut pool = state.0.lock().await;
+            let Some(manager) = pool.sessions.get_mut(&sid) else {
+                return;
+            };
+            manager.starting = false;
+            manager.release_when_idle
+        };
+        if !release_when_idle {
+            return;
+        }
+        tokio::time::sleep(STARTUP_IDLE_RELEASE_GRACE).await;
+        let _ = stop_session_if_idle(&state, &sid).await;
+    });
 }
 
 /// Start the Pi sidecar in RPC mode (Tauri command wrapper)
@@ -2005,7 +2823,17 @@ pub async fn pi_start(
     provider_config: Option<PiProviderConfig>,
 ) -> Result<PiInfo, String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
-    pi_start_inner(app, &state, &sid, project_dir, user_token, provider_config).await
+    let coding_workspace = crate::coding_workspace::launch_for_session(&sid)?;
+    pi_start_inner(
+        app,
+        &state,
+        &sid,
+        project_dir,
+        user_token,
+        provider_config,
+        coding_workspace,
+    )
+    .await
 }
 
 /// Start a private Pi session and submit its first prompt as one operation.
@@ -2022,6 +2850,11 @@ pub async fn pi_start_and_prompt(
     provider_config: Option<PiProviderConfig>,
     message: String,
 ) -> Result<String, String> {
+    info!(
+        "pi_start_and_prompt stage=requested session='{}'",
+        session_id
+    );
+    let coding_workspace = crate::coding_workspace::launch_for_session(&session_id)?;
     let started = pi_start_inner(
         app.clone(),
         state.inner(),
@@ -2029,12 +2862,19 @@ pub async fn pi_start_and_prompt(
         project_dir,
         user_token,
         provider_config,
+        coding_workspace,
     )
     .await?;
     if !started.running {
         return Err("Pi did not start".to_string());
     }
-    pi_prompt_inner(&app, state.inner(), &session_id, message, None, None).await
+    let request_id =
+        pi_prompt_inner(&app, state.inner(), &session_id, message, None, None).await?;
+    info!(
+        "pi_start_and_prompt stage=prompt_accepted session='{}' request_id='{}'",
+        session_id, request_id
+    );
+    Ok(request_id)
 }
 
 /// Kill orphan Pi RPC processes left over from a previous app crash.
@@ -2042,6 +2882,16 @@ pub async fn pi_start_and_prompt(
 fn kill_orphan_pi_processes(managed_alive: bool) {
     if managed_alive {
         debug!("Managed Pi child is alive, skipping orphan cleanup");
+        return;
+    }
+
+    // The pattern below matches every `pi --mode rpc` on the machine, including
+    // the ones owned by an installed production app. Ports and data dirs are
+    // isolated in dev, but this is process-wide, so an isolated build skips it
+    // rather than reaching into another instance. Cost is a stale dev Pi child
+    // surviving a dev crash; killing production's agent mid-turn is worse.
+    if crate::dev_isolation::is_active() {
+        debug!("dev isolation active, skipping machine-wide Pi orphan cleanup");
         return;
     }
 
@@ -2094,6 +2944,34 @@ fn kill_orphan_pi_processes(managed_alive: bool) {
 /// spawn (the old 2s delay was needed for bun 1.2's readline pipe bug), so
 /// 200ms is enough to detect immediate-exit crashes without delaying first chat.
 const PI_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// What a caller sees when an `acp` preset reaches a raw-Pi spawn path.
+pub(crate) const ACP_PRESET_WITHOUT_BACKEND: &str =
+    "This coding-agent preset is missing its agent configuration. Re-select the agent in Settings → AI presets.";
+
+/// Map a preset provider onto Pi's internal registry name.
+///
+/// An `acp` preset has no Pi provider at all: its model calls belong to the
+/// coding agent, not to a Pi provider. Reaching this mapping with `acp` means
+/// the ACP backend was dropped between the preset and the spawn, and the
+/// catch-all used to answer that with "screenpipe" — which sent the *agent id*
+/// ("codex-acp") to the cloud gateway as a model name. The gateway rejected it
+/// as `model_not_allowed`, and the desktop rendered that as "upgrade to
+/// Screenpipe Business": a billing dead end for what is really a broken preset,
+/// on an account that already had the plan. Fail loudly instead of silently
+/// spending someone's hosted allowance on a model id that cannot exist.
+fn pi_registry_provider(provider: &str, url: &str) -> Result<&'static str, String> {
+    Ok(match provider {
+        "openai" => "openai-byok",
+        "openai-chatgpt" => "openai-chatgpt",
+        "native-ollama" => "ollama",
+        "anthropic" => "anthropic-byok",
+        // "custom" requires a valid URL; fall back to screenpipe cloud if missing
+        "custom" if !url.is_empty() => "custom",
+        "acp" => return Err(ACP_PRESET_WITHOUT_BACKEND.to_string()),
+        "screenpipe-cloud" | "pi" | _ => "screenpipe",
+    })
+}
 
 /// Resolve a model name for the screenpipe provider.
 ///
@@ -2171,18 +3049,34 @@ pub async fn pi_start_inner(
     project_dir: String,
     user_token: Option<String>,
     provider_config: Option<PiProviderConfig>,
+    coding_workspace: Option<crate::coding_workspace::CodingWorkspaceLaunch>,
 ) -> Result<PiInfo, String> {
+    info!("pi_start stage=requested session='{}'", session_id);
+    if crate::search_only::is_active() {
+        return Err("Open Screenpipe before starting an agent.".into());
+    }
+    let assistant_context = if session_id.starts_with("__title:workflow-assistant-") {
+        Some(crate::workflows_runtime::assistant_agent_context(&app).await?)
+    } else { None };
+    let user_token = assistant_context.as_ref().map(|(_, token)| token.clone()).or(user_token);
+    let workflow_api = if session_id.starts_with("__title:workflows-") {
+        Some(crate::workflows_runtime::workflow_recorder_context(&app).await?)
+    } else { None };
     let project_dir = project_dir.trim().to_string();
     if project_dir.is_empty() {
         return Err("Project directory is required".to_string());
     }
+    let launch_dir = coding_workspace
+        .as_ref()
+        .map(|workspace| workspace.path().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(&project_dir));
+    let launch_dir_key = screenpipe_core::agents::worktree::portable_path(&launch_dir);
     let launch_fingerprint = pi_launch_fingerprint(
-        &project_dir,
+        &launch_dir_key,
         user_token.as_deref(),
         provider_config.as_ref(),
     );
-    let extension_safe_mode = pi_extension_safe_mode_enabled(&project_dir);
-    let use_acp = uses_acp_backend(provider_config.as_ref());
+    let mut extension_safe_mode = pi_extension_safe_mode_enabled(&project_dir);
     let sid = session_id.to_string();
 
     // Fast path before provider discovery/config writes. Home and standalone
@@ -2205,44 +3099,207 @@ pub async fn pi_start_inner(
     std::fs::create_dir_all(&project_dir)
         .map_err(|e| format!("Failed to create project directory: {}", e))?;
 
-    // Ensure screenpipe skills exist in project
-    ensure_screenpipe_skill(&project_dir)?;
-    let enterprise_team_skill = ensure_enterprise_team_skill(&project_dir)?;
+    let use_acp = uses_acp_backend(provider_config.as_ref());
+    let ai_search = session_id.starts_with(AI_SEARCH_SESSION_PREFIX);
+    ensure_ephemeral_side_chat_backend_supported(session_id, use_acp)?;
+    if ai_search
+        && (use_acp || !provider_config.as_ref().is_some_and(|config| {
+            config.provider == "screenpipe-cloud"
+                && config.model == "auto"
+                && config.allowed_tools.as_deref().is_some_and(|tools| {
+                    tools.len() == 1 && tools[0] == "search_captures"
+                })
+        }))
+    {
+        return Err("AI Search requires Screenpipe Auto and the capture search tool".into());
+    }
 
-    if !use_acp {
-        // These extensions and package/config checks belong to the native Pi
-        // runtime. ACP adapters have their own tool surface and must not wait
-        // for an unrelated Pi install or gateway model discovery.
+    if use_acp {
+        let acp = provider_config
+            .as_ref()
+            .and_then(|config| config.acp_agent.as_ref())
+            .ok_or("ACP backend requires an acpAgent configuration")?;
+        if acp.id.trim().is_empty() {
+            return Err("ACP agent id is required".to_string());
+        }
+        let has_custom_command = acp
+            .command
+            .as_deref()
+            .is_some_and(|command| !command.trim().is_empty());
+        if acp.id == "custom" && !has_custom_command {
+            return Err("Custom ACP agents require a command".to_string());
+        }
+        if acp.id != "custom"
+            && !screenpipe_core::agents::acp::is_known_agent(&acp.id)
+            && !has_custom_command
+        {
+            return Err(format!(
+                "Unknown ACP agent '{}'. Select a built-in agent or configure a custom command.",
+                acp.id
+            ));
+        }
+        if find_bun_executable().is_none() {
+            return Err("ACP requires the bundled Bun runtime, but it was not found".to_string());
+        }
+    }
+
+    let enterprise_team_skill = if ai_search {
+        None
+    } else {
+        ensure_screenpipe_skill(&project_dir)?;
+        ensure_enterprise_team_skill(&project_dir)?
+    };
+
+    // The pi-acp ACP agent wraps the SAME @earendil-works/pi-coding-agent we run
+    // natively, in the same project dir and PI_CODING_AGENT_DIR — but it drops
+    // the ACP mcpServers we send and spawns pi with fixed args (no `--approve`).
+    // So it gets our tools the native way instead of over MCP: seed pi's
+    // extensions and grant project trust (below).
+    let is_pi_acp = use_acp
+        && provider_config
+            .as_ref()
+            .and_then(|config| config.acp_agent.as_ref())
+            .map(|agent| agent.id.as_str())
+            == Some("pi-acp");
+
+    if !use_acp || is_pi_acp {
+        // Private background turns (first-run summaries, Activity and
+        // workflow generation) may retry on a timer. Interactive starts
+        // may try again after an earlier repair fails.
+        prepare_managed_pi_for_start(state, !session_id.starts_with("__title:")).await?;
+    }
+
+    if !ai_search && (!use_acp || is_pi_acp) {
+        if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "refine_workflow")) {
+            ensure_workflow_feedback_extension(&project_dir)?;
+        }
+        if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "edit_video_sop")) {
+            ensure_workflow_video_extension(&project_dir)?;
+        }
+        // The form tool has a receiver only in explicitly scoped Context runs.
+        if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "fill_work_context")) {
+            ensure_work_context_extension(&project_dir)?;
+        }
+        screenpipe_core::agents::pi::PiExecutor::ensure_context_pruning_extension(
+            std::path::Path::new(&project_dir),
+        )
+        .map_err(|e| format!("Failed to install context guard: {}", e))?;
+    }
+
+    // ACP agents receive Screenpipe via MCP during session/new. Pi-only
+    // extensions and packages must not be installed or required there — except
+    // pi-acp, which is pi and can't consume the MCP servers.
+    if ai_search {
+        std::fs::write(
+            ai_search_extension_path(&project_dir),
+            include_str!("../assets/extensions/search-captures.ts"),
+        )
+        .map_err(|error| format!("Failed to install capture search: {error}"))?;
+        ensure_pi_config(user_token.as_deref(), provider_config.as_ref()).await?;
+    } else if !use_acp {
+        ensure_shared_pi_extensions(&project_dir)?;
+
+        // Install web-search extension only for screenpipe-cloud presets
         ensure_web_search_extension(&project_dir, provider_config.as_ref())?;
-        ensure_mcp_bridge_extension(&project_dir)?;
-        ensure_save_artifact_extension(&project_dir)?;
-        ensure_live_views_extension(&project_dir)?;
-        ensure_connection_gate_extension(&project_dir)?;
+
+        // Ensure Pi is configured with the user's provider
+        ensure_pi_config(user_token.as_deref(), provider_config.as_ref()).await?;
+        if !extension_safe_mode {
+            if let Err(error) = ensure_required_pi_extension_package().await {
+                // The baseline subagent package improves capability, but a
+                // fresh profile must still be able to chat when the registry
+                // or internet is unavailable. Safe mode disables third-party
+                // packages while explicitly retaining Screenpipe-managed
+                // extensions; a process restart retries the installation.
+                warn!(
+                    "Could not install required Pi extension package; starting '{}' in managed-extension safe mode: {}",
+                    project_dir, error
+                );
+                enable_pi_extension_safe_mode(&project_dir);
+                extension_safe_mode = true;
+            }
+        }
+    } else if is_pi_acp {
+        // Same pi as native, so the same shared extension set.
+        ensure_shared_pi_extensions(&project_dir)?;
+
+        // web-search is the one deliberate difference: pi-acp uses the
+        // LOCAL-proxy variant because the cloud extension needs the
+        // screenpipe-cloud JWT (which ACP sessions never receive), while the
+        // local engine proxy at /v1/web-search injects the JWT server-side, so
+        // pi-acp keeps web search with only the local API key.
+        ensure_web_search_local_extension(&project_dir)?;
+
+        // pi-acp can't pass pi's `--approve`, so rpc-mode pi would silently skip
+        // the project's .pi/extensions and .pi/skills (untrusted-by-default).
+        // Grant trust on disk — the on-disk equivalent of --approve.
+        if let Err(e) = seed_pi_project_trust(&project_dir) {
+            warn!("failed to seed pi project trust for pi-acp: {}", e);
+        }
+
+        // pi-acp uses the SAME isolated PI_CODING_AGENT_DIR as native pi, so it
+        // must get Screenpipe's provider setup and the required pi-subagents
+        // install exactly like native — a fresh profile would otherwise start
+        // without them.
+        // These are ACP-safe: ensure_pi_config only merges into models.json /
+        // auth.json (additive, never clobbering what the ACP session config
+        // supplies) and registers the subagents setting; the package call then
+        // repairs the physical install. Kept fatal (`?`) to match native pi's
+        // guarantee — a fresh pi-acp user gets the baseline or fails loudly,
+        // rather than silently degraded.
         ensure_pi_config(user_token.as_deref(), provider_config.as_ref()).await?;
         if !extension_safe_mode {
             ensure_required_pi_extension_package().await?;
         }
     }
 
+    info!("pi_start stage=config_ready session='{}'", sid);
+
     // Determine which Pi provider and model to use
     let (pi_provider, pi_model) = match &provider_config {
+        // An ACP session's model calls belong to the adapter, so there is no Pi
+        // provider to resolve — these values are only used for logging below.
+        Some(config) if use_acp => ("acp".to_string(), config.model.clone()),
         Some(config) => {
-            let provider_name = match config.provider.as_str() {
-                "openai" => "openai-byok",
-                "openai-chatgpt" => "openai-chatgpt",
-                "native-ollama" => "ollama",
-                "anthropic" => "anthropic-byok",
-                // "custom" requires a valid URL; fall back to screenpipe cloud if missing
-                "custom" if !config.url.is_empty() => "custom",
-                "screenpipe-cloud" | "pi" | _ => "screenpipe",
-            };
+            let provider_name = pi_registry_provider(&config.provider, &config.url)?;
             let model = resolve_pi_model(&config.model, provider_name);
             (provider_name.to_string(), model)
         }
         None => ("screenpipe".to_string(), "auto".to_string()),
     };
 
+    // Hold a shared lease from executable resolution through the child’s
+    // lifetime so installer work never replaces modules under a running Pi.
+    let managed_package = if !use_acp || is_pi_acp {
+        pi_local_install_dir()
+            .filter(|dir| dir.join("package.json").exists())
+            .map(|dir| managed_package_lease(&dir, false))
+            .transpose()?
+    } else {
+        None
+    };
+    let pi_path = if use_acp {
+        String::new()
+    } else {
+        find_pi_executable().ok_or_else(|| {
+            if find_bun_executable().is_none() {
+                return "Pi could not start because bundled Bun was not found.".to_string();
+            }
+            take_pi_install_error()
+                .map(|error| format!("Pi could not start. Install error: {error}"))
+                .unwrap_or_else(|| "Pi could not start because the installation is missing.".to_string())
+        })?
+    };
+
+    info!("pi_start stage=waiting_for_pool session='{}'", sid);
     let mut pool = state.0.lock().await;
+    if crate::search_only::is_active() {
+        return Err("Open Screenpipe before starting an agent.".into());
+    }
+    info!("pi_start stage=pool_acquired session='{}'", sid);
 
     // Stop existing instance for this session if running
     let mut any_alive = false;
@@ -2270,7 +3327,7 @@ pub async fn pi_start_inner(
                 "Stopping existing pi instance (pid {:?}) for session '{}' to start new one",
                 old_pid, sid
             );
-            m.stop();
+            m.stop().await;
         }
     }
 
@@ -2287,9 +3344,9 @@ pub async fn pi_start_inner(
 
     // Evict least-recently-active idle session if at capacity. Two safety
     // properties beyond the prior LRU-only scheme:
-    //   1. Skip sessions with in-flight RPC responses — those are mid-turn
-    //      (streaming a reply, running a tool). Killing them mid-stream is
-    //      a worse UX than refusing to open a new session.
+    //   1. Skip sessions that are still initializing or have in-flight work —
+    //      killing Cursor ACP mid-init or a streaming turn is worse than
+    //      refusing to open a new session.
     //   2. Emit `pi_session_evicted` so the UI can reflect the loss instead
     //      of the chat tab silently going dark. Frontend listens, marks the
     //      tab as closed and explains why.
@@ -2300,12 +3357,7 @@ pub async fn pi_start_inner(
             .sessions
             .iter()
             .filter(|(k, m)| {
-                k.as_str() != "chat"
-                    && k.as_str() != sid.as_str()
-                    && m.pending_responses
-                        .lock()
-                        .map(|r| r.is_empty())
-                        .unwrap_or(true)
+                k.as_str() != "chat" && k.as_str() != sid.as_str() && !m.has_in_flight_work()
             })
             .min_by_key(|(_, m)| m.last_activity)
             .map(|(k, _)| k.clone());
@@ -2315,7 +3367,7 @@ pub async fn pi_start_inner(
                 key, sid
             );
             if let Some(mut m) = pool.sessions.remove(&key) {
-                m.stop();
+                m.stop().await;
             }
             // Stage 5: legacy `pi_session_evicted` topic dropped.
             // Consumers read from `agent_session_evicted` via the bus.
@@ -2342,84 +3394,54 @@ pub async fn pi_start_inner(
     pool.sessions
         .insert(sid.clone(), PiManager::new(app.clone()));
 
-    // ACP re-enters this executable directly; only the native backend needs a
-    // Pi install and must wait for its background installer.
-    let pi_path = if use_acp {
-        None
-    } else {
-        Some(match find_pi_executable() {
-            Some(p) => p,
-            None => {
-                if !PI_INSTALL_DONE.load(Ordering::SeqCst) {
-                    info!("Pi not found yet, waiting for background install to finish...");
-                    for _ in 0..60 {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        if PI_INSTALL_DONE.load(Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                }
-                find_pi_executable()
-                    .ok_or_else(|| {
-                        let bun_found = find_bun_executable().is_some();
-                        if bun_found {
-                            let install_err = take_pi_install_error()
-                                .map(|e| format!(" Install error: {}", e))
-                                .unwrap_or_default();
-                            format!("Pi not found after install attempt.{} Try restarting the app or delete ~/.screenpipe/pi-agent and restart.", install_err)
-                        } else {
-                            format!("Pi not found: bun is not installed. Screenpipe needs bun to run the AI assistant. Expected bundled bun next to the app executable.")
-                        }
-                    })?
-            }
-        })
-    };
-
+    screenpipe_core::agents::pi_compaction::ensure_for_entrypoint(Path::new(&pi_path))
+        .map_err(|error| format!("Failed to prepare Pi compaction: {error}"))?;
     let bun_path = find_bun_executable().unwrap_or_else(|| "NOT FOUND".to_string());
-    if use_acp {
-        info!("Starting ACP runtime in dir: {}", project_dir);
-    } else {
-        info!(
-            "Starting pi from {} in dir: {} with provider: {} model: {} bun: {}",
-            pi_path.as_deref().unwrap_or("NOT FOUND"), project_dir, pi_provider, pi_model, bun_path
-        );
-    }
+    info!(
+        "Starting {} from {} in dir: {} with provider: {} model: {} bun: {}",
+        if use_acp { "ACP agent" } else { "pi" },
+        if use_acp {
+            "Rust ACP runtime"
+        } else {
+            &pi_path
+        },
+        launch_dir.display(),
+        pi_provider,
+        pi_model,
+        bun_path
+    );
 
-    // Build command — use cmd.exe /C wrapper for .cmd files on Windows (Rust 1.77+ CVE fix)
-    // ACP re-enters this same executable in the hidden runtime mode, which
-    // supervises the selected external adapter and speaks the same stdin
-    // commands / stdout JSON events the native Pi RPC agent does, so the reader
-    // and command queue below drive both without change. Native Pi stays direct.
+    // Build command. ACP re-enters this executable in a hidden Rust SDK mode,
+    // which supervises the selected registry adapter. Raw Pi stays direct.
     let mut cmd = if use_acp {
         if bun_path == "NOT FOUND" {
             return Err("ACP requires the bundled Bun runtime, but it was not found".to_string());
         }
         let executable = std::env::current_exe()
-            .map_err(|error| format!("Failed to locate the screenpipe ACP runtime: {error}"))?;
-        // This is the native Screenpipe executable, not a Pi JavaScript shim.
-        // Running it through `build_command_for_path` on Unix would prepend Bun
-        // and make Bun try to parse the Mach-O/ELF binary as JavaScript.
+            .map_err(|error| format!("Failed to locate Screenpipe ACP runtime: {error}"))?;
         let mut command = Command::new(executable);
-        command.arg(crate::acp_runtime::RUNTIME_ARG);
-        command.current_dir(&project_dir);
+        command.arg(screenpipe_core::agents::acp::RUNTIME_ARG);
         command
     } else {
-        let mut command = build_command_for_path(
-            pi_path.as_deref().ok_or("Pi executable unavailable")?,
-        );
-        command.current_dir(&project_dir).args([
-            "--mode",
-            "rpc",
+        let mut command = build_command_for_path(&pi_path);
+        command.args(["--mode", "rpc"]);
+        apply_pi_session_persistence(&mut command, session_id);
+        if ai_search {
+            apply_ai_search_resources(&mut command, &project_dir);
+        } else if coding_workspace.is_some() {
+            // Never trust executable .pi resources from the selected repository.
+            // Screenpipe-managed resources live in the separate runtime directory
+            // and are loaded explicitly so changing cwd cannot change this trust
+            // decision.
+            command.args(coding_workspace_resource_args(Path::new(&project_dir))?);
+        } else {
             // pi 0.80 gates project-dir .pi/extensions behind a trust prompt that
             // rpc mode can never answer — without --approve, mcp-bridge and
             // connection-gate silently don't load. The project dir is created and
             // populated exclusively by screenpipe, so it is trusted by definition.
-            "--approve",
-            "--provider",
-            &pi_provider,
-            "--model",
-            &pi_model,
-        ]);
+            command.arg("--approve");
+        }
+        command.args(["--provider", &pi_provider, "--model", &pi_model]);
         if let Some(skill_path) = enterprise_team_skill.as_ref() {
             command.arg("--skill").arg(skill_path);
             info!(
@@ -2427,51 +3449,54 @@ pub async fn pi_start_inner(
                 skill_path
             );
         }
-        if extension_safe_mode {
+        if extension_safe_mode && !ai_search {
             warn!(
                 "Starting Pi in extension safe mode for '{}'; third-party extension packages are disabled",
                 project_dir
             );
             apply_pi_extension_safe_mode(&mut command, &project_dir);
         }
+        apply_pi_tool_allowlist(&mut command, provider_config.as_ref());
         command
     };
+    if let Some(workspace) = &coding_workspace {
+        workspace.revalidate()?;
+    }
+    cmd.current_dir(&launch_dir);
+    if !use_acp && extension_safe_mode && !ai_search {
+        warn!(
+            "Starting Pi in extension safe mode for '{}'; third-party extension packages are disabled",
+            project_dir
+        );
+        apply_pi_extension_safe_mode(&mut cmd, &project_dir);
+    }
+    if let Some(skill_path) = enterprise_team_skill.as_ref() {
+        cmd.arg("--skill").arg(skill_path);
+        info!(
+            "Injected Enterprise team skill for native Pi session from {:?}",
+            skill_path
+        );
+    }
 
-    // Isolate the hidden runtime into its own process group so a crash cleans up
-    // the adapter it supervises without touching the desktop process group.
+    // Isolate the hidden runtime from the desktop process group. The runtime
+    // supervises its adapter and terminals in their own groups and reports
+    // those PIDs back to this reader as an additional crash-cleanup backstop.
     #[cfg(unix)]
     if use_acp {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
 
-    // Tell the runtime which adapter to launch and with what environment. Only
-    // the launch inputs are passed here; the runtime resolves the rest. Secret
-    // runtime-only vars are stripped from the adapter's environment by the
-    // runtime itself before it spawns the adapter.
     if use_acp {
-        // The built-in Claude adapter is API-key-only. Do not let a token from
-        // the desktop's inherited environment silently select subscription
-        // authentication inside the hidden runtime.
-        cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-        for name in [
-            "SCREENPIPE_API_KEY",
-            "SCREENPIPE_LOCAL_API_KEY",
-            "SCREENPIPE_LOCAL_API_PORT",
-            "SCREENPIPE_LOCAL_API_URL",
-            "SCREENPIPE_API_AUTH_KEY",
-            "BASH_ENV",
-        ] {
-            cmd.env_remove(name);
-        }
         let acp = provider_config
             .as_ref()
             .and_then(|config| config.acp_agent.as_ref())
             .ok_or("ACP backend requires an acpAgent configuration")?;
+        let agent_id = acp.id.trim();
         let mut resolved_env = acp
             .env
             .iter()
-            .filter(|(name, _)| !crate::acp_runtime::is_forbidden_acp_env(name))
+            .filter(|(name, _)| !screenpipe_core::agents::acp::is_forbidden_acp_env(name))
             .filter_map(|(name, value)| {
                 let resolved = if value.is_empty() {
                     std::env::var(name).ok()?
@@ -2481,17 +3506,63 @@ pub async fn pi_start_inner(
                 Some((name.clone(), resolved))
             })
             .collect::<HashMap<_, _>>();
-        if acp.id.trim() == "claude-acp" {
-            let api_key = provider_config
-                .as_ref()
-                .and_then(|config| config.api_key.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("Claude Code ACP requires an Anthropic API key")?;
-            resolved_env.insert("ANTHROPIC_API_KEY".into(), api_key.to_owned());
+        // Codex drops client-supplied MCP servers whose name collides with an
+        // entry in the user's ~/.codex config unless this is set, which would
+        // silently strip screenpipe's tools for a user who has a `screenpipe`
+        // config entry. Default it on; a user's explicit value still wins.
+        if agent_id == "codex-acp" {
+            resolved_env
+                .entry("DISABLE_MCP_CONFIG_FILTERING".to_string())
+                .or_insert_with(|| "true".to_string());
         }
-        cmd.env("SCREENPIPE_ACP_ID", acp.id.trim())
-            .env("SCREENPIPE_ACP_CWD", &project_dir)
+        // Route the agent's model calls through Screenpipe Cloud when the
+        // preset asks for it and the catalog says this agent can be pointed at
+        // a provider base URL. The agent still owns its own sign-in; this only
+        // changes which endpoint answers its model calls, so the user does not
+        // need a separate provider account to use a coding agent at all.
+        //
+        // The bearer is the signed-in user's cloud token. It reaches the
+        // adapter as the provider token for that base URL only, and nothing
+        // else here forwards it (the ACP runtime scrubs `SCREENPIPE_API_KEY`
+        // from the child env precisely so it cannot leak as a general
+        // credential).
+        let routing = acp
+            .use_screenpipe_cloud
+            .unwrap_or(false)
+            .then(|| screenpipe_core::agents::acp::agent_cloud_routing(agent_id))
+            .flatten();
+        let mut routed_to_cloud = false;
+        if let Some(routing) = routing {
+            let gateway = crate::config::screenpipe_ai_gateway_url().unwrap_or_default();
+            let (set, clear) = screenpipe_core::agents::acp::cloud_routing_env(
+                &routing,
+                &gateway,
+                user_token.as_deref().unwrap_or_default(),
+            );
+            // Empty means something required was missing (signed out, bad
+            // gateway URL). Fall through to the agent's own account rather than
+            // starting it half-configured.
+            if !set.is_empty() {
+                for name in clear {
+                    resolved_env.remove(&name);
+                }
+                for (name, value) in set {
+                    resolved_env.insert(name, value);
+                }
+                routed_to_cloud = true;
+            }
+        }
+        // Claude on its own account: force ANTHROPIC_API_KEY empty so the Claude
+        // Agent SDK ignores any ambient API key and resolves the login it wrote
+        // itself. We never read or parse Claude Code's credential store — the
+        // agent owns its credentials (this is the Zed approach), so nothing here
+        // can break when that store's format changes. Skipped when routed to
+        // cloud, where an empty key would fight the base-URL token.
+        if agent_id == "claude-acp" && !routed_to_cloud {
+            resolved_env.insert("ANTHROPIC_API_KEY".to_string(), String::new());
+        }
+        cmd.env("SCREENPIPE_ACP_ID", agent_id)
+            .env("SCREENPIPE_ACP_CWD", &launch_dir)
             .env("SCREENPIPE_BUN_PATH", &bun_path)
             .env(
                 "SCREENPIPE_ACP_ARGS_JSON",
@@ -2500,16 +3571,29 @@ pub async fn pi_start_inner(
             .env(
                 "SCREENPIPE_ACP_ENV_JSON",
                 serde_json::to_string(&resolved_env).map_err(|e| e.to_string())?,
-            );
-        if let Some(system_prompt) = provider_config
+            )
+            .env(
+                "SCREENPIPE_ACP_SESSION_CONFIG_JSON",
+                serde_json::to_string(&serde_json::json!({
+                    "options": acp.config,
+                    "modeId": acp.mode_id,
+                    "approvalMode": acp.approval_mode,
+                }))
+                .map_err(|e| e.to_string())?,
+            )
+            .env_remove("SCREENPIPE_ACP_COMMAND")
+            .env_remove("SCREENPIPE_ACP_AUTH_METHOD")
+            .env_remove("SCREENPIPE_ACP_SYSTEM_PROMPT")
+            .env_remove("SCREENPIPE_ACP_UNATTENDED");
+        // A headless run (activity generation) has no approval card. Unattended
+        // mode makes the runtime answer permission requests itself, the same
+        // way a scheduled task does, so the turn cannot hang on a prompt that
+        // will never be shown.
+        if provider_config
             .as_ref()
-            .and_then(|config| config.system_prompt.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .is_some_and(|config| config.unattended)
         {
-            cmd.env("SCREENPIPE_ACP_SYSTEM_PROMPT", system_prompt);
-        } else {
-            cmd.env_remove("SCREENPIPE_ACP_SYSTEM_PROMPT");
+            cmd.env("SCREENPIPE_ACP_UNATTENDED", "1");
         }
         if let Some(command) = acp
             .command
@@ -2517,8 +3601,63 @@ pub async fn pi_start_inner(
             .filter(|value| !value.trim().is_empty())
         {
             cmd.env("SCREENPIPE_ACP_COMMAND", command);
-        } else {
-            cmd.env_remove("SCREENPIPE_ACP_COMMAND");
+        }
+        if let Some(auth_method) = acp
+            .auth_method
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            cmd.env("SCREENPIPE_ACP_AUTH_METHOD", auth_method);
+        }
+        if let Some(system_prompt) = provider_config
+            .as_ref()
+            .and_then(|config| config.system_prompt.as_deref())
+            .filter(|value| !value.is_empty())
+        {
+            cmd.env("SCREENPIPE_ACP_SYSTEM_PROMPT", system_prompt);
+        }
+        // A private surface (meeting chat) passes the exact read-only tools it
+        // needs. Raw Pi gets this as `--tools`; the ACP runtime uses it to scope
+        // the session — no third-party MCP servers, no shared agent context, and
+        // an out-of-contract tool refused instead of stranded on an approval
+        // card the surface cannot show.
+        cmd.env_remove(screenpipe_core::agents::acp::TOOL_ALLOWLIST_ENV);
+        let scoped_tools = provider_config
+            .as_ref()
+            .and_then(|config| config.allowed_tools.as_ref())
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| tool.trim())
+                    .filter(|tool| !tool.is_empty())
+                    .collect::<Vec<_>>()
+            });
+        if let Some(tools) = scoped_tools.as_ref() {
+            cmd.env(
+                screenpipe_core::agents::acp::TOOL_ALLOWLIST_ENV,
+                serde_json::to_string(tools).map_err(|e| e.to_string())?,
+            );
+        }
+        // Forward the user's own MCP servers so the harness gets the same
+        // tool surface raw Pi gets from the mcp-bridge extension. A scoped
+        // session never gets them (the runtime drops them too; not sending the
+        // resolved secret headers at all is the stronger boundary).
+        cmd.env_remove("SCREENPIPE_ACP_USER_MCP_JSON");
+        if scoped_tools.is_none() {
+            if let Some(user_mcp) = resolve_user_mcp_servers_json().await {
+                cmd.env("SCREENPIPE_ACP_USER_MCP_JSON", user_mcp);
+            }
+        }
+        // Reopen after the process was gone: reattach to the prior ACP
+        // session instead of starting fresh with a glued transcript.
+        cmd.env_remove("SCREENPIPE_ACP_RESUME_SESSION_ID");
+        if let Some(resume_id) = provider_config
+            .as_ref()
+            .and_then(|config| config.resume_session_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            cmd.env("SCREENPIPE_ACP_RESUME_SESSION_ID", resume_id);
         }
     }
 
@@ -2611,22 +3750,23 @@ pub async fn pi_start_inner(
         }
     }
 
-    // `--append-system-prompt` is a native Pi RPC flag; the ACP runtime takes
-    // its inputs via env, so these only apply to the native path.
-    if !use_acp {
-        // For local/small models (Ollama, custom), explicitly tell them to read
-        // the screenpipe-api skill file — they often skip reading skills on
-        // their own.
-        let is_local_model = matches!(pi_provider.as_str(), "ollama" | "custom");
-        if is_local_model {
-            let api_hint = "IMPORTANT: You MUST read the screenpipe-api skill file BEFORE making any API calls. It contains authentication instructions, endpoint docs, and examples. Without reading it first, your API calls will fail with 403 unauthorized.";
-            cmd.args(["--append-system-prompt", api_hint]);
-        }
+    // For local/small models (Ollama, custom), explicitly tell them to read the
+    // screenpipe-api skill file — they often skip reading skills on their own.
+    let is_local_model = !use_acp && matches!(pi_provider.as_str(), "ollama" | "custom");
+    if is_local_model {
+        let api_hint = "IMPORTANT: You MUST read the screenpipe-api skill file BEFORE making any API calls. It contains authentication instructions, endpoint docs, and examples. Without reading it first, your API calls will fail with 403 unauthorized.";
+        cmd.args(["--append-system-prompt", api_hint]);
+    }
 
-        // Append the user's AI preset system prompt (enables Anthropic prompt
-        // caching — Pi's built-in system prompt + this text form the cached
-        // prefix, reducing input costs on subsequent messages in the same
-        // conversation).
+    if coding_workspace.is_some() {
+        let workspace_hint = "You are running inside a conversation-owned Git worktree. Make code changes only in the current worktree, keep its existing branch, and do not modify, move, or remove the source checkout or worktree metadata.";
+        cmd.args(["--append-system-prompt", workspace_hint]);
+    }
+
+    // Append the user's AI preset system prompt (enables Anthropic prompt caching —
+    // Pi's built-in system prompt + this text form the cached prefix, reducing
+    // input costs by 90% on subsequent messages in the same conversation)
+    if !use_acp {
         if let Some(ref config) = provider_config {
             if let Some(ref prompt) = config.system_prompt {
                 if !prompt.is_empty() {
@@ -2661,37 +3801,49 @@ pub async fn pi_start_inner(
         if let Some(ref token) = user_token {
             cmd.env("SCREENPIPE_API_KEY", token);
         }
-
-        // Pass local API config so the native Pi agent can authenticate to the runtime local API.
-        {
-            use crate::recording::local_api_context_from_app;
-            let api = local_api_context_from_app(&app);
-            cmd.env("SCREENPIPE_LOCAL_API_PORT", api.port.to_string());
-            cmd.env("SCREENPIPE_LOCAL_API_URL", api.url(""));
-            if let Some(ref key) = api.api_key {
-                cmd.env("SCREENPIPE_LOCAL_API_KEY", key);
-            }
-        }
     }
 
-    // Tag this chat's local API calls with its session id so the owned-browser
-    // sidebar reveals the agent's browser only in the chat that launched it.
-    // `sid` equals the frontend `conversationId`; the bash shim forwards it as
-    // x-screenpipe-session and the navigate handler rides it to the frontend.
-    // If the user switches to another chat mid-run, this agent's later
-    // navigations no longer match the on-screen conversation and stay hidden.
+    // The video skill invokes this binary's headless renderer. Credentials stay
+    // in the inherited account environment, never in a project or model prompt.
+    if provider_config.as_ref().is_some_and(|config| config.allowed_tools.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "render_video_sop"))) {
+        cmd.env("SCREENPIPE_VIDEO_CLI", std::env::current_exe().map_err(|e| e.to_string())?);
+    }
+
+    // Pass local API config so the Pi agent can authenticate to the runtime local API.
+    {
+        use crate::recording::local_api_context_from_app;
+        let api = assistant_context.as_ref().map(|(api, _)| api.clone()).or(workflow_api)
+            .unwrap_or_else(|| local_api_context_from_app(&app));
+        apply_local_api_context(&mut cmd, &api);
+    }
+
     cmd.env("SCREENPIPE_SESSION_ID", &sid);
 
     // Chat session ID for per-session artifact isolation
     cmd.env("SCREENPIPE_CHAT_SESSION_ID", &sid);
 
+    // Chat-to-chat control uses a core-owned, ephemeral authenticated broker.
+    // Pass its capability only to this agent process; there is no fixed app
+    // route or public control-server surface.
+    match crate::chat_control::ensure_broker(&app).await {
+        Ok(endpoint) => {
+            cmd.env(
+                screenpipe_core::agents::chat_control::CHAT_CONTROL_ADDR_ENV,
+                endpoint.addr,
+            );
+            cmd.env(
+                screenpipe_core::agents::chat_control::CHAT_CONTROL_TOKEN_ENV,
+                endpoint.token,
+            );
+        }
+        Err(error) => warn!("chat-control broker unavailable: {error}"),
+    }
+
     // Auto-auth the agent's `curl localhost:3030/...` calls via a bash
     // shim sourced from $BASH_ENV on every subshell. See bash_env.rs in
     // screenpipe-core.
-    if !use_acp {
-        if let Ok(p) = screenpipe_core::agents::bash_env::ensure_wrapper_in_default_dir() {
-            cmd.env("BASH_ENV", p);
-        }
+    if let Ok(p) = screenpipe_core::agents::bash_env::ensure_wrapper_in_default_dir() {
+        cmd.env("BASH_ENV", p);
     }
 
     // Pass the user's API key as env var for non-screenpipe providers
@@ -2735,11 +3887,30 @@ pub async fn pi_start_inner(
     // mcp-bridge.ts can authenticate its GET /mcp-servers calls. Sets the
     // canonical name + the deprecated alias for old pipe.md files on disk.
     // TODO(remove next release): drop SCREENPIPE_API_AUTH_KEY alias.
-    if !use_acp {
-        if let Some(key) = crate::store::resolved_api_auth_key() {
-            cmd.env("SCREENPIPE_LOCAL_API_KEY", &key);
-            cmd.env("SCREENPIPE_API_AUTH_KEY", key); // deprecated alias
-        }
+    if let Some(key) = crate::store::resolved_api_auth_key() {
+        cmd.env("SCREENPIPE_LOCAL_API_KEY", &key);
+        cmd.env("SCREENPIPE_API_AUTH_KEY", key); // deprecated alias
+    }
+
+    // ACP adapters authenticate through their own configured provider env or
+    // login state. Never expose the signed-in user's Screenpipe cloud JWT to a
+    // third-party adapter (or to the hidden runtime it can ask to run tools).
+    if use_acp {
+        cmd.env_remove(screenpipe_core::agents::acp::CLOUD_API_KEY_ENV);
+    }
+
+    // The Business MCP capability is available only to native interactive Chat.
+    cmd.env_remove("SCREENPIPE_DESKTOP_TEAM_KEY");
+    if !use_acp
+        && !session_id.starts_with(TITLE_SESSION_PREFIX)
+        && provider_config
+            .as_ref()
+            .is_none_or(|cfg| cfg.allowed_tools.is_none())
+    {
+        cmd.env(
+            "SCREENPIPE_DESKTOP_TEAM_KEY",
+            screenpipe_engine::routes::data_sync_proxy::desktop_team_key(),
+        );
     }
 
     // Spawn process
@@ -2748,7 +3919,7 @@ pub async fn pi_start_inner(
         .map_err(|e| format!("Failed to spawn pi: {}", e))?;
 
     let pid = child.id();
-    info!("Pi started with PID: {}", pid);
+    info!("pi_start stage=process_spawned session='{}' pid={}", sid, pid);
 
     // Take stdin for writing commands
     let stdin = child
@@ -2779,8 +3950,12 @@ pub async fn pi_start_inner(
         m.queue_task = Some(queue_task);
 
         m.child = Some(child);
+        m.managed_package = managed_package;
         m.stdin = None; // stdin is now owned by the queue
-        m.project_dir = Some(project_dir.clone());
+        m.is_acp = use_acp;
+        m.starting = true;
+        m.release_when_idle = false;
+        m.project_dir = Some(screenpipe_core::agents::worktree::portable_path(&launch_dir));
         m.launch_fingerprint = Some(launch_fingerprint);
         m.last_activity = std::time::Instant::now();
         // Fresh flag for this session — old reader threads keep their own Arc
@@ -2839,6 +4014,9 @@ pub async fn pi_start_inner(
     // so pi_start_inner can return without a blind 1500ms sleep.
     let ready_notify = Arc::new(tokio::sync::Notify::new());
     let ready_notify_reader = ready_notify.clone();
+    let startup_result: Arc<std::sync::Mutex<Option<Result<(), String>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let startup_result_reader = startup_result.clone();
     let first_stderr_line = Arc::new(std::sync::Mutex::new(None::<String>));
 
     // Spawn stdout reader thread — this is the SOLE emitter of `pi_terminated`.
@@ -2872,10 +4050,33 @@ pub async fn pi_start_inner(
                 event_type.as_deref().unwrap_or("non-json")
             );
 
-            // Signal readiness on first successful JSON line
-            if !ready_signalled && parsed.is_some() {
-                ready_notify_reader.notify_one();
-                ready_signalled = true;
+            // Raw Pi is ready on its first JSON line. ACP has a real handshake,
+            // so wait for acp_ready (or fail immediately on acp_fatal) rather
+            // than letting a diagnostic line masquerade as a healthy startup.
+            if !ready_signalled {
+                let readiness = if use_acp {
+                    match event_type.as_deref() {
+                        Some("acp_ready") => Some(Ok(())),
+                        Some("acp_fatal") => Some(Err(parsed
+                            .as_ref()
+                            .and_then(|value| value.get("error"))
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("ACP agent failed during startup")
+                            .to_string())),
+                        _ => None,
+                    }
+                } else if parsed.is_some() {
+                    Some(Ok(()))
+                } else {
+                    None
+                };
+                if let Some(result) = readiness {
+                    if let Ok(mut startup) = startup_result_reader.lock() {
+                        *startup = Some(result);
+                    }
+                    ready_notify_reader.notify_one();
+                    ready_signalled = true;
+                }
             }
 
             // Signal the command queue when the SDK's agent loop finishes.
@@ -2888,13 +4089,37 @@ pub async fn pi_start_inner(
             //                  NOT when it finishes processing it.
             //
             // The "done" type was the original intent but pi-mono never emits it —
-            // it emits "agent_end" instead. Without "agent_end" handling, the queue
-            // was only ever unblocked by the "response" + 500ms path, which fires
-            // ~500ms after command ACK regardless of whether the agent is still
-            // streaming. This caused "Agent is already processing" when a second
-            // prompt was sent while the first was still running.
+            // it emits "agent_end" instead. Prompt completion therefore uses the
+            // durable turn/tool predicate; lifecycle responses are matched by id.
+            // Drive the command queue's turn/tool/lifecycle state machine from
+            // this event. Extracted into one helper so the production reader and
+            // the watchdog e2e test share a single, tested code path.
             if let (Some(qs), Some(event)) = (queue_state_for_reader.as_ref(), parsed.as_ref()) {
                 sync_queue_state_from_event(qs, event);
+            }
+
+            if let Some(event) = parsed.as_ref() {
+                if event_type.as_deref() == Some("error")
+                    && sid_clone.contains("activity-history")
+                {
+                    error!(
+                        "Pi provider error (session {}): {}",
+                        sid_clone,
+                        event
+                            .get("errorMessage")
+                            .or_else(|| event.get("finalError"))
+                            .or_else(|| event.get("message"))
+                            .unwrap_or(event)
+                    );
+                } else if event_type.as_deref() == Some("agent_end")
+                    && sid_clone.contains("activity-history")
+                    && !agent_end_has_assistant_text(event)
+                {
+                    error!(
+                        "Activity generation ended without a final assistant response (session {})",
+                        sid_clone
+                    );
+                }
             }
 
             match parsed {
@@ -2913,7 +4138,17 @@ pub async fn pi_start_inner(
                         }
                     }
 
-                    if let Some(delta) = assistant_text_delta(&event).map(str::to_owned) {
+                    if matches!(
+                        event_type.as_deref(),
+                        Some(
+                            "acp_process_started"
+                                | "acp_process_stopped"
+                                | "acp_native_steer_resolved"
+                        )
+                    ) {
+                        // Internal process-supervision events are consumed by
+                        // this reader and are not part of the webview contract.
+                    } else if let Some(delta) = assistant_text_delta(&event).map(str::to_owned) {
                         // Title sessions bypass batching — they produce ≤50 chars
                         // and must stream token-by-token for visible animation.
                         if sid_clone.starts_with(TITLE_SESSION_PREFIX) {
@@ -2962,7 +4197,12 @@ pub async fn pi_start_inner(
                     warn!("Pi stdout not JSON: (line: {})", &line[..end]);
                 }
             }
-            if !is_stdout_text_delta {
+            let is_internal_acp_process_event = use_acp
+                && matches!(
+                    event_type.as_deref(),
+                    Some("acp_process_started" | "acp_process_stopped")
+                );
+            if !is_stdout_text_delta && !is_internal_acp_process_event {
                 let event_name = format!("pi_output:{}", sid_clone);
                 if let Err(e) = app_handle.emit(&event_name, &line) {
                     error!("Failed to emit pi_output: {}", e);
@@ -2974,6 +4214,14 @@ pub async fn pi_start_inner(
             "Pi stdout reader ended (pid: {}, session: {}), processed {} lines",
             pid, sid_clone, line_count
         );
+        if !ready_signalled {
+            if let Ok(mut startup) = startup_result_reader.lock() {
+                *startup = Some(Err(
+                    "ACP runtime exited before initialization completed".into()
+                ));
+            }
+            ready_notify_reader.notify_one();
+        }
         // Signal the command queue that the process is dead
         if let Some(ref qs) = queue_state_for_reader {
             qs.signal_terminated();
@@ -2983,6 +4231,13 @@ pub async fn pi_start_inner(
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            broadcast_internal_agent_event(
+                &sid_clone,
+                json!({
+                    "type": "agent_terminated",
+                    "pid": pid,
+                }),
+            );
             // Stage 5 cleanup: legacy `pi_terminated` topic removed.
             // Consumers read from `agent_terminated` via the bus.
             let _ = app_handle.emit(
@@ -3057,12 +4312,53 @@ pub async fn pi_start_inner(
 
     // Wait for Pi to signal readiness (first JSON line on stdout) instead of
     // a blind 1500ms sleep. Falls back to process-alive check on timeout.
+    let ready_timeout = if use_acp {
+        // First run can download a registry adapter and an agent-managed auth
+        // method may wait for the user to finish a browser sign-in. The inline
+        // card also offers an immediate cancel path, so keep the interactive
+        // startup alive without making an unattended wait unbounded.
+        std::time::Duration::from_secs(10 * 60)
+    } else {
+        PI_READY_TIMEOUT
+    };
     tokio::select! {
         _ = ready_notify.notified() => {
             info!("Pi readiness signal received (pid: {})", pid);
         }
-        _ = tokio::time::sleep(PI_READY_TIMEOUT) => {
-            debug!("Pi readiness timeout after {:?} (pid: {}), checking if alive", PI_READY_TIMEOUT, pid);
+        _ = tokio::time::sleep(ready_timeout) => {
+            debug!("Pi readiness timeout after {:?} (pid: {}), checking if alive", ready_timeout, pid);
+        }
+    }
+
+    if use_acp {
+        let result = startup_result
+            .lock()
+            .ok()
+            .and_then(|result| result.clone())
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "ACP agent did not finish initialization within {:?}",
+                    ready_timeout
+                ))
+            });
+        if let Err(error) = result {
+            let mut pool = state.0.lock().await;
+            let stopped = if let Some(manager) = pool.sessions.get_mut(&sid) {
+                manager.stop().await;
+                manager.snapshot(&sid)
+            } else {
+                PiInfo::default()
+            };
+            if error
+                .to_ascii_lowercase()
+                .contains("authentication cancelled")
+            {
+                return Ok(PiInfo {
+                    startup_error: Some(error),
+                    ..stopped
+                });
+            }
+            return Err(error);
         }
     }
     // This is a best-effort diagnostic only. The stdout reader can briefly own
@@ -3077,6 +4373,9 @@ pub async fn pi_start_inner(
                         error!("Pi process exited immediately with code {} — check 'Pi stderr:' warnings above for details (bun path: {})", code, bun_path);
                         m.child = None;
                         m.stdin = None;
+                        m.managed_package = None;
+                        m.starting = false;
+                        m.release_when_idle = false;
                         let install_hint = take_pi_install_error()
                             .map(|e| format!(" The Pi install previously failed: {} Restart screenpipe to retry the install automatically.", e))
                             .unwrap_or_default();
@@ -3114,6 +4413,11 @@ pub async fn pi_start_inner(
     // Do NOT send a warmup prompt here — it burns rate limits on free models
     // and can crash Pi with 429 errors.
 
+    // Clear `starting` off the command path so a chat switch during Cursor ACP
+    // init cannot reap the sidecar. If the panel already released the session,
+    // the spawned task reaps it after the first prompt has a chance to land.
+    schedule_startup_ready_release(state, &sid);
+
     Ok(snapshot)
 }
 
@@ -3130,10 +4434,15 @@ pub struct PiImageContent {
 fn build_prompt_command(
     message: String,
     images: Option<Vec<PiImageContent>>,
+    display_preview: &str,
 ) -> Result<Value, String> {
     let mut cmd = json!({
         "type": "prompt",
         "message": message,
+        // The user's display text (before system-context injection). The ACP
+        // runtime echoes it back as a user message_start so a backgrounded
+        // first turn still persists the user's bubble; raw Pi ignores it.
+        "displayPreview": display_preview,
     });
     if let Some(imgs) = images {
         if !imgs.is_empty() {
@@ -3160,12 +4469,57 @@ async fn await_prompt_start(
             );
             let mut pool = state.0.lock().await;
             if let Some(manager) = pool.sessions.get_mut(session_id) {
-                manager.stop();
+                manager.stop().await;
             }
         }
     }
 
     result
+}
+
+/// Resolve the user's enabled MCP servers into the JSON the ACP runtime
+/// forwards to the adapter in session/new. HTTP header secrets are resolved
+/// here (desktop-side) via the SecretStore; the "screenpipe" built-in server
+/// is skipped since the runtime always injects it. Returns None when there is
+/// nothing to forward.
+async fn resolve_user_mcp_servers_json() -> Option<String> {
+    use screenpipe_connect::mcp_servers::{McpServerStore, McpTransport};
+    let data_dir = screenpipe_core::paths::default_screenpipe_data_dir();
+    let secret_store = open_secret_store_for_connection_context()
+        .await
+        .map(std::sync::Arc::new);
+    let store = McpServerStore::new(data_dir, secret_store);
+    let servers = store.list().await.ok()?;
+    let mut out = Vec::new();
+    for cfg in servers {
+        if !cfg.enabled || screenpipe_connect::mcp_servers::is_screenpipe_mcp_config(&cfg) {
+            continue;
+        }
+        let is_stdio = matches!(cfg.transport, McpTransport::Stdio);
+        let headers: Vec<(String, String)> = if is_stdio {
+            Vec::new()
+        } else {
+            store
+                .get_headers(&cfg.id)
+                .await
+                .into_iter()
+                .map(|header| (header.name, header.value))
+                .collect()
+        };
+        out.push(serde_json::json!({
+            "name": cfg.name,
+            "transport": if is_stdio { "stdio" } else { "http" },
+            "url": cfg.url,
+            "headers": headers,
+            "command": cfg.command,
+            "args": cfg.args.unwrap_or_default(),
+            "env": cfg.env.unwrap_or_default(),
+        }));
+    }
+    if out.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&out).ok()
 }
 
 async fn open_secret_store_for_connection_context() -> Option<screenpipe_secrets::SecretStore> {
@@ -3298,7 +4652,7 @@ pub async fn pi_prompt(
     .await
 }
 
-async fn pi_prompt_inner(
+pub(crate) async fn pi_prompt_inner(
     app: &AppHandle,
     state: &PiState,
     sid: &str,
@@ -3313,7 +4667,7 @@ async fn pi_prompt_inner(
     let message = attach_foreground_connections_context(app, sid, message).await;
     #[cfg(feature = "e2e")]
     emit_e2e_pi_wire_prompt(app, sid, "prompt", &message);
-    let cmd = build_prompt_command(message, images)?;
+    let cmd = build_prompt_command(message, images, &preview)?;
     let (queue_id, rx) = conversation
         .queue
         .send_prompt(
@@ -3342,14 +4696,28 @@ pub async fn pi_queue_prompt(
     display_preview: Option<String>,
 ) -> Result<String, String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
-    let mut conversation = acquire_pi_conversation_lease(state.inner(), &sid).await?;
+    pi_queue_prompt_inner(&app, state.inner(), &sid, message, images, display_preview).await
+}
+
+/// Queue a follow-up from a non-Tauri caller such as the core chat-control
+/// broker. This keeps agent-to-agent sends on the same synchronized queue as
+/// the visible composer.
+pub(crate) async fn pi_queue_prompt_inner(
+    app: &AppHandle,
+    state: &PiState,
+    sid: &str,
+    message: String,
+    images: Option<Vec<PiImageContent>>,
+    display_preview: Option<String>,
+) -> Result<String, String> {
+    let mut conversation = acquire_pi_conversation_lease(state, sid).await?;
     let message = conversation.prepare_prompt(message);
 
     let preview = display_preview.unwrap_or_else(|| message.clone());
-    let message = attach_foreground_connections_context(&app, &sid, message).await;
+    let message = attach_foreground_connections_context(app, sid, message).await;
     #[cfg(feature = "e2e")]
-    emit_e2e_pi_wire_prompt(&app, &sid, "queue", &message);
-    let cmd = build_prompt_command(message, images)?;
+    emit_e2e_pi_wire_prompt(app, sid, "queue", &message);
+    let cmd = build_prompt_command(message, images, &preview)?;
     let (queue_id, rx) = conversation
         .queue
         .send_prompt(
@@ -3359,8 +4727,8 @@ pub async fn pi_queue_prompt(
             true,
         )
         .await?;
-    let state_for_watchdog = state.inner().clone();
-    let sid_for_watchdog = sid.clone();
+    let state_for_watchdog = state.clone();
+    let sid_for_watchdog = sid.to_string();
     if conversation.is_synced() {
         // Warm process: the history-wrapper decision is already settled, so
         // holding the lease until this prompt starts would only serialize
@@ -3396,6 +4764,68 @@ pub async fn pi_queue_prompt(
     Ok(queue_id)
 }
 
+/// Queue a prompt and expose a terminal receipt for backend workflows that
+/// must distinguish "accepted" from "finished". The normal composer keeps
+/// using `pi_queue_prompt_inner`, which intentionally returns immediately.
+pub(crate) async fn pi_queue_prompt_tracked_inner(
+    app: &AppHandle,
+    state: &PiState,
+    sid: &str,
+    message: String,
+    display_preview: Option<String>,
+) -> Result<
+    (
+        String,
+        oneshot::Receiver<Result<(), String>>,
+    ),
+    String,
+> {
+    let mut conversation = acquire_pi_conversation_lease(state, sid).await?;
+    let message = conversation.prepare_prompt(message);
+    let preview = display_preview.unwrap_or_else(|| message.clone());
+    let message = attach_foreground_connections_context(app, sid, message).await;
+    #[cfg(feature = "e2e")]
+    emit_e2e_pi_wire_prompt(app, sid, "queue", &message);
+    let cmd = build_prompt_command(message, None, &preview)?;
+    let (queue_id, acceptance_rx, completion_rx) = conversation
+        .queue
+        .send_prompt_tracked(
+            cmd,
+            crate::pi_command_queue::WaitMode::Prompt,
+            preview,
+            true,
+        )
+        .await?;
+
+    let state_for_watchdog = state.clone();
+    let sid_for_watchdog = sid.to_string();
+    if conversation.is_synced() {
+        drop(conversation);
+        tokio::spawn(async move {
+            if let Err(error) =
+                await_prompt_start(&state_for_watchdog, &sid_for_watchdog, acceptance_rx).await
+            {
+                warn!(
+                    "tracked Pi prompt failed before it started for session {}: {}",
+                    sid_for_watchdog, error
+                );
+            }
+        });
+    } else {
+        tokio::spawn(async move {
+            match await_prompt_start(&state_for_watchdog, &sid_for_watchdog, acceptance_rx).await {
+                Ok(()) => conversation.mark_synced(),
+                Err(error) => warn!(
+                    "tracked Pi prompt failed before it started for session {}: {}",
+                    sid_for_watchdog, error
+                ),
+            }
+        });
+    }
+
+    Ok((queue_id, completion_rx))
+}
+
 /// Steer the active Pi reply using Pi's native steering command.
 /// Unlike `pi_prompt`, this is intentionally not added to the follow-up queue:
 /// Pi interrupts the current stream and resumes with the steering instruction.
@@ -3409,9 +4839,19 @@ pub async fn pi_steer(
     images: Option<Vec<PiImageContent>>,
 ) -> Result<(), String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
+    pi_steer_inner(&app, state.inner(), &sid, message, images).await
+}
+
+pub(crate) async fn pi_steer_inner(
+    app: &AppHandle,
+    state: &PiState,
+    sid: &str,
+    message: String,
+    images: Option<Vec<PiImageContent>>,
+) -> Result<(), String> {
     let queue = {
         let mut pool = state.0.lock().await;
-        let m = pool.sessions.get_mut(&sid).ok_or("Pi not initialized")?;
+        let m = pool.sessions.get_mut(sid).ok_or("Pi not initialized")?;
         if !m.is_running() {
             return Err("Pi is not running".to_string());
         }
@@ -3421,7 +4861,7 @@ pub async fn pi_steer(
             .ok_or("Pi command queue not initialized")?
     };
 
-    let message = attach_foreground_connections_context(&app, &sid, message).await;
+    let message = attach_foreground_connections_context(app, sid, message).await;
     let mut cmd = json!({
         "type": "steer",
         "message": message,
@@ -3432,7 +4872,7 @@ pub async fn pi_steer(
         }
     }
 
-    queue.send_immediate(cmd).await
+    queue.send_immediate_awaited("steer", cmd).await
 }
 
 /// Promote a queued follow-up into Pi's native steer path. The prompt is
@@ -3462,7 +4902,7 @@ pub async fn pi_steer_queued(
         return Ok(false);
     };
     let cmd = queued_payload_to_steer_command(payload)?;
-    queue.send_immediate(cmd).await?;
+    queue.send_immediate_awaited("steer", cmd).await?;
     Ok(true)
 }
 
@@ -3477,11 +4917,19 @@ pub async fn pi_cancel_queued(
     prompt_id: String,
 ) -> Result<bool, String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
+    pi_cancel_queued_inner(state.inner(), &sid, prompt_id).await
+}
+
+pub(crate) async fn pi_cancel_queued_inner(
+    state: &PiState,
+    sid: &str,
+    prompt_id: String,
+) -> Result<bool, String> {
     let queue = {
         let pool = state.0.lock().await;
         let m = pool
             .sessions
-            .get(&sid)
+            .get(sid)
             .ok_or("session not found".to_string())?;
         m.queue_handle
             .clone()
@@ -3548,7 +4996,7 @@ pub async fn pi_extension_ui_response(
 }
 
 /// Abort current Pi operation. Priority command — cancels all pending commands
-/// in the queue and sends abort directly. Waits for the SDK's done event.
+/// in the queue and sends abort directly. Waits for its exact SDK response.
 #[tauri::command]
 #[specta::specta]
 pub async fn pi_abort(state: State<'_, PiState>, session_id: Option<String>) -> Result<(), String> {
@@ -3575,9 +5023,13 @@ pub async fn pi_abort_active(
     session_id: Option<String>,
 ) -> Result<(), String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
+    pi_abort_active_inner(state.inner(), &sid).await
+}
+
+pub(crate) async fn pi_abort_active_inner(state: &PiState, sid: &str) -> Result<(), String> {
     let queue = {
         let mut pool = state.0.lock().await;
-        let m = pool.sessions.get_mut(&sid).ok_or("Pi not initialized")?;
+        let m = pool.sessions.get_mut(sid).ok_or("Pi not initialized")?;
         if !m.is_running() {
             return Err("Pi is not running".to_string());
         }
@@ -3591,7 +5043,7 @@ pub async fn pi_abort_active(
 
 /// Start a new Pi session (clears conversation history).
 /// Serialized through the queue — waits for any in-flight work to complete,
-/// then sends new_session and waits for the SDK's done event before returning.
+/// then sends new_session and waits for its exact SDK response before returning.
 #[tauri::command]
 #[specta::specta]
 pub async fn pi_new_session(
@@ -3661,17 +5113,10 @@ pub async fn pi_set_model(
 ) -> Result<(), String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
 
-    // Map frontend provider name → Pi's internal registry name. Must stay in
-    // sync with the mapping in `pi_start_inner` (line ~1045) — a mismatch
-    // means Pi can't find the model and returns "Model not found".
-    let pi_provider = match provider_config.provider.as_str() {
-        "openai" => "openai-byok",
-        "openai-chatgpt" => "openai-chatgpt",
-        "native-ollama" => "ollama",
-        "anthropic" => "anthropic-byok",
-        "custom" if !provider_config.url.is_empty() => "custom",
-        "screenpipe-cloud" | "pi" | _ => "screenpipe",
-    };
+    // Map frontend provider name → Pi's internal registry name. Shared with
+    // `pi_start_inner` so the two can't drift — a mismatch means Pi can't find
+    // the model and returns "Model not found".
+    let pi_provider = pi_registry_provider(&provider_config.provider, &provider_config.url)?;
     let pi_model = resolve_pi_model(&provider_config.model, pi_provider);
 
     let queue = {
@@ -3704,6 +5149,370 @@ pub async fn pi_set_model(
         .map_err(|_| "Pi command queue dropped".to_string())?
 }
 
+/// Change one ACP session configuration option (model, mode, or any other
+/// selector the adapter advertised through `acp_session_config`). Select
+/// options take the value id string; boolean options take "true"/"false".
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_acp_set_config_option(
+    state: State<'_, PiState>,
+    session_id: Option<String>,
+    option_id: String,
+    value: String,
+    is_boolean: Option<bool>,
+) -> Result<(), String> {
+    let sid = session_id.unwrap_or_else(|| "chat".to_string());
+
+    let queue = {
+        let mut pool = state.0.lock().await;
+        let m = pool.sessions.get_mut(&sid).ok_or("Pi not initialized")?;
+        if !m.is_running() {
+            return Err("agent is not running".to_string());
+        }
+        m.last_activity = std::time::Instant::now();
+        m.queue_handle
+            .clone()
+            .ok_or("Pi command queue not initialized")?
+    };
+
+    let value_json = if is_boolean.unwrap_or(false) {
+        json!(value == "true")
+    } else {
+        json!(value)
+    };
+    let cmd = json!({
+        "type": "set_config_option",
+        "optionId": option_id,
+        "value": value_json,
+    });
+
+    // Delivered immediately (not behind the drain loop) so a mid-stream model
+    // or mode change from the composer applies without waiting for the turn.
+    queue.send_immediate_awaited("set_config_option", cmd).await
+}
+
+fn is_acp_preset_setup_progress(event: &Value) -> bool {
+    event.get("type").and_then(Value::as_str) == Some("acp_status")
+        && matches!(
+            event.get("phase").and_then(Value::as_str),
+            Some("downloading" | "starting" | "connecting" | "ready")
+        )
+}
+
+/// Probe an ACP adapter for its advertised model/mode selectors without a
+/// chat: spawn the hidden runtime, let it initialize and create a session,
+/// capture the acp_session_config event, and tear everything down. Returns
+/// the raw event JSON. Fails soft with the adapter's error message (e.g.
+/// sign-in required) so the preset editor can show it as a hint.
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_acp_probe_agent(app: AppHandle, agent: AcpAgentConfig) -> Result<String, String> {
+    let bun_path = find_bun_executable().ok_or("bun executable not found")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let project_dir = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+
+    // `process_group` below is the only mutation, and it is unix-only.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut std_cmd = std::process::Command::new(exe);
+    // Own process group so cleanup group-kills can never target the app.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        std_cmd.process_group(0);
+    }
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.arg(screenpipe_core::agents::acp::RUNTIME_ARG)
+        .env("SCREENPIPE_ACP_ID", &agent.id)
+        .env("SCREENPIPE_BUN_PATH", &bun_path)
+        .env("SCREENPIPE_ACP_CWD", &project_dir)
+        .env(
+            "SCREENPIPE_ACP_ARGS_JSON",
+            serde_json::to_string(&agent.args).map_err(|e| e.to_string())?,
+        )
+        .env(
+            "SCREENPIPE_ACP_ENV_JSON",
+            serde_json::to_string(&agent.env).map_err(|e| e.to_string())?,
+        )
+        .env_remove("SCREENPIPE_ACP_COMMAND")
+        .env_remove("SCREENPIPE_ACP_AUTH_METHOD")
+        .env_remove("SCREENPIPE_ACP_SYSTEM_PROMPT")
+        .env_remove("SCREENPIPE_ACP_SESSION_CONFIG_JSON")
+        .env_remove(screenpipe_core::agents::acp::CLOUD_API_KEY_ENV)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(command) = agent
+        .command
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        cmd.env("SCREENPIPE_ACP_COMMAND", command);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("probe spawn failed: {e}"))?;
+    let stdout = child.stdout.take().ok_or("probe stdout unavailable")?;
+    use tokio::io::AsyncBufReadExt as _;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            // The preset editor is waiting on this command, so the normal chat
+            // event stream is not mounted. Forward only the lifecycle events
+            // its progress surface understands.
+            if is_acp_preset_setup_progress(&event) {
+                if let Err(error) = app.emit("acp_preset_setup_progress", &event) {
+                    debug!("failed to emit ACP preset setup progress: {error}");
+                }
+            }
+            match event.get("type").and_then(|t| t.as_str()) {
+                Some("acp_session_config") => return Ok(line),
+                Some("acp_fatal") => {
+                    return Err(event
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("the agent failed to start")
+                        .to_string())
+                }
+                // External-CLI-login agents (Cursor, Kimi, OpenCode): the
+                // runtime can't complete their sign-in over ACP and emits this
+                // with the CLI command. Surface it (with the command) so the
+                // editor shows a sign-in hint instead of spinning until the
+                // probe times out.
+                Some("acp_external_auth_required") => {
+                    let name = event
+                        .get("agentName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("this agent");
+                    return Err(match event.get("command").and_then(|v| v.as_str()) {
+                        Some(command) => format!(
+                            "{name} needs a one-time sign in — run `{command}` in a terminal, then retry."
+                        ),
+                        None => format!("{name} needs to sign in first, then retry."),
+                    });
+                }
+                // Agent-managed login would block forever without a UI;
+                // report it instead so the editor can hint at signing in.
+                Some("extension_ui_request") => {
+                    return Err("this agent asks to sign in first; start a chat with it once to log in".to_string())
+                }
+                _ => {}
+            }
+        }
+        Err("the agent exited before advertising its options".to_string())
+    })
+    .await
+    .unwrap_or_else(|_| Err("timed out waiting for the agent to start".to_string()));
+
+    // Dropping stdin asks the runtime to shut its process tree down; the
+    // group kill is the safety net for wedged adapters.
+    drop(child.stdin.take());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+    if let Some(pid) = child.id() {
+        terminate_acp_process_tree(pid);
+    }
+    let _ = child.start_kill();
+
+    result
+}
+
+/// Whether a built-in agent's CLI is installed on this computer. Binary agents
+/// (OpenCode, Cursor, Kimi) require the user to install the CLI; npx agents run
+/// via the bundled bun and are always available. The preset editor uses this to
+/// gate saving and to show an install prompt instead of a cryptic spawn error.
+#[derive(Debug, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentInstallStatus {
+    pub requires_install: bool,
+    pub installed: bool,
+    pub command: Option<String>,
+    pub install_url: Option<String>,
+    pub can_install_automatically: bool,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn pi_acp_agent_install_status(agent_id: String) -> AcpAgentInstallStatus {
+    let (requires_install, installed, command, install_url, can_install_automatically) =
+        screenpipe_core::agents::acp::agent_install_status(&agent_id);
+    AcpAgentInstallStatus {
+        requires_install,
+        installed,
+        command,
+        install_url,
+        can_install_automatically,
+    }
+}
+
+/// Install a supported binary ACP agent after the user clicks Install, then
+/// return a fresh status so the UI only unblocks once the CLI is resolvable.
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_acp_agent_install(agent_id: String) -> Result<AcpAgentInstallStatus, String> {
+    screenpipe_core::agents::acp::install_agent(&agent_id).await?;
+    Ok(pi_acp_agent_install_status(agent_id))
+}
+
+/// Launch a built-in agent's own browser login after an explicit user click.
+/// The catalog supplies the argv, the process runs hidden as the desktop user,
+/// and the agent keeps the resulting credential in its own local store.
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_acp_external_login(agent_id: String) -> Result<(), String> {
+    let bun_path = find_bun_executable();
+    screenpipe_core::agents::acp::run_external_auth_login(&agent_id, bun_path.as_deref()).await
+}
+
+/// Whether launching this agent will trigger a first-run package install (a
+/// slow, silent-looking wait). The preset editor uses this to show an
+/// "Installing <agent>…" hint instead of a bare "loading…" label. Cheap cache
+/// stat; false for binary/cached agents.
+#[tauri::command]
+#[specta::specta]
+pub fn pi_acp_agent_download_pending(agent_id: String) -> bool {
+    screenpipe_core::agents::acp::agent_download_pending(&agent_id)
+}
+
+/// Switch the ACP session mode (e.g. a permission mode) advertised through
+/// `acp_session_config`. Allowed while a prompt is streaming.
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_acp_set_mode(
+    state: State<'_, PiState>,
+    session_id: Option<String>,
+    mode_id: String,
+) -> Result<(), String> {
+    let sid = session_id.unwrap_or_else(|| "chat".to_string());
+
+    let queue = {
+        let mut pool = state.0.lock().await;
+        let m = pool.sessions.get_mut(&sid).ok_or("Pi not initialized")?;
+        if !m.is_running() {
+            return Err("agent is not running".to_string());
+        }
+        m.last_activity = std::time::Instant::now();
+        m.queue_handle
+            .clone()
+            .ok_or("Pi command queue not initialized")?
+    };
+
+    let cmd = json!({
+        "type": "set_mode",
+        "modeId": mode_id,
+    });
+
+    // Permission-mode switches apply at any point in a session; deliver
+    // immediately so the composer selector works while a reply streams.
+    queue.send_immediate_awaited("set_mode", cmd).await
+}
+
+/// Change Screenpipe's response policy for ACP permission requests without
+/// pretending it is an adapter-owned session mode.
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_acp_set_approval_mode(
+    state: State<'_, PiState>,
+    session_id: Option<String>,
+    approval_mode: String,
+) -> Result<(), String> {
+    let sid = session_id.unwrap_or_else(|| "chat".to_string());
+    if !matches!(approval_mode.as_str(), "ask" | "allow-all") {
+        return Err("approval mode must be 'ask' or 'allow-all'".to_string());
+    }
+
+    let queue = {
+        let mut pool = state.0.lock().await;
+        let manager = pool.sessions.get_mut(&sid).ok_or("Pi not initialized")?;
+        if !manager.is_running() {
+            return Err("agent is not running".to_string());
+        }
+        manager.last_activity = std::time::Instant::now();
+        manager
+            .queue_handle
+            .clone()
+            .ok_or("Pi command queue not initialized")?
+    };
+
+    let cmd = json!({
+        "type": "set_approval_mode",
+        "approvalMode": approval_mode,
+    });
+    queue.send_immediate_awaited("set_approval_mode", cmd).await
+}
+
+/// Route a provider-owned schedule mutation through the live ACP session that
+/// advertised Screenpipe's schedule extension. The caller resolves the exact
+/// chat session from the process-validated control registry; this function
+/// never falls back to a different agent or to provider file edits.
+pub(crate) async fn pi_acp_manage_provider_schedule(
+    state: &PiState,
+    chat_session_id: &str,
+    task_id: &str,
+    operation: &str,
+    expected_revision: Option<&str>,
+) -> Result<(), String> {
+    let queue = {
+        let mut pool = state.0.lock().await;
+        let manager = pool
+            .sessions
+            .get_mut(chat_session_id)
+            .ok_or("the agent session that owns this schedule is not running")?;
+        if !manager.is_running() || !manager.is_acp {
+            return Err("the agent session that owns this schedule is not running".into());
+        }
+        manager.last_activity = std::time::Instant::now();
+        manager
+            .queue_handle
+            .clone()
+            .ok_or("agent command queue is not initialized")?
+    };
+
+    let cmd = json!({
+        "type": "provider_schedule_mutation",
+        "taskId": task_id,
+        "operation": operation,
+        "expectedRevision": expected_revision,
+    });
+    queue
+        .send_immediate_awaited("provider_schedule_mutation", cmd)
+        .await
+}
+
+/// Re-show the agent's sign-in methods without signing out: the runtime re-runs
+/// its auth flow, which re-emits the sign-in card. Picking a method re-runs that
+/// method's login (Claude's `--cli auth login`, Codex's ACP ChatGPT flow), which
+/// overwrites the credential in place. We never force a logout, so a user never
+/// loses their existing login as a side effect of re-authenticating.
+#[tauri::command]
+#[specta::specta]
+pub async fn pi_acp_reauthenticate(
+    state: State<'_, PiState>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let sid = session_id.unwrap_or_else(|| "chat".to_string());
+
+    let queue = {
+        let mut pool = state.0.lock().await;
+        let m = pool.sessions.get_mut(&sid).ok_or("Pi not initialized")?;
+        if !m.is_running() {
+            return Err("agent is not running".to_string());
+        }
+        m.last_activity = std::time::Instant::now();
+        m.queue_handle
+            .clone()
+            .ok_or("Pi command queue not initialized")?
+    };
+
+    queue
+        .send_immediate_awaited("reauthenticate", json!({ "type": "reauthenticate" }))
+        .await
+}
+
 fn write_pi_settings(settings: &serde_json::Value) -> Result<(), String> {
     let config_dir = get_pi_config_dir()?;
     std::fs::create_dir_all(&config_dir)
@@ -3719,45 +5528,9 @@ fn is_required_pi_extension_package_source(source: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("pi-subagents"))
 }
 
-fn normalize_required_pi_extension_setting(
-    settings: &mut serde_json::Value,
-) -> Result<bool, String> {
-    if !settings.is_object() {
-        *settings = json!({});
-    }
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| "Pi settings must be a JSON object".to_string())?;
-    let packages = obj
-        .entry("packages".to_string())
-        .or_insert_with(|| json!([]));
-    if !packages.is_array() {
-        *packages = json!([]);
-    }
-    let entries = packages
-        .as_array_mut()
-        .ok_or_else(|| "Pi packages must be a JSON array".to_string())?;
-    let already_canonical = entries
-        .iter()
-        .filter(|package| {
-            package_source_string(package).is_some_and(is_required_pi_extension_package_source)
-        })
-        .count()
-        == 1
-        && entries
-            .iter()
-            .any(|package| package.as_str() == Some(REQUIRED_PI_EXTENSION_PACKAGE));
-    if already_canonical {
-        return Ok(false);
-    }
-    // Replace version-pinned or filtered object entries with the canonical,
-    // unrestricted package. A filtered `{ source, extensions: [...] }` entry
-    // can otherwise list pi-subagents while silently hiding its tool.
-    entries.retain(|package| {
-        !package_source_string(package).is_some_and(is_required_pi_extension_package_source)
-    });
-    entries.push(json!(REQUIRED_PI_EXTENSION_PACKAGE));
-    Ok(true)
+fn normalize_required_pi_extension_setting(settings: &mut serde_json::Value) -> Result<bool, String> {
+    screenpipe_core::agents::pi::normalize_required_pi_extension_setting(settings)
+        .map_err(|error| error.to_string())
 }
 
 fn ensure_required_pi_extension_setting() -> Result<(), String> {
@@ -3809,6 +5582,7 @@ fn pi_settings_packages(settings: &serde_json::Value) -> Vec<PiExtensionPackage>
 
             Some(PiExtensionPackage {
                 installed: pi_package_source_looks_installed(&source),
+                acp_compatible: screenpipe_core::agents::acp::package_source_is_portable(&source),
                 source,
                 scope: "user".to_string(),
                 filtered,
@@ -3848,85 +5622,8 @@ fn validate_pi_extension_package_source(source: &str) -> Result<String, String> 
     Err("Only npm: packages and GitHub package URLs can be installed from screenpipe".to_string())
 }
 
-fn npm_package_name_from_source(source: &str) -> Option<String> {
-    let spec = source.strip_prefix("npm:")?.trim();
-    if spec.is_empty() {
-        return None;
-    }
-
-    let without_version = if spec.starts_with('@') {
-        let slash = spec.find('/')?;
-        let after_scope = &spec[slash + 1..];
-        match after_scope.find('@') {
-            Some(version_index) => {
-                let version = &after_scope[version_index + 1..];
-                if version_index == 0 || !valid_npm_version_spec(version) {
-                    return None;
-                }
-                &spec[..slash + 1 + version_index]
-            }
-            None => spec,
-        }
-    } else {
-        let mut parts = spec.splitn(2, '@');
-        let name = parts.next().unwrap_or(spec);
-        if let Some(version) = parts.next() {
-            if !valid_npm_version_spec(version) {
-                return None;
-            }
-        }
-        name
-    };
-
-    if without_version.is_empty() || !valid_npm_package_name(without_version) {
-        None
-    } else {
-        Some(without_version.to_string())
-    }
-}
-
-fn valid_npm_package_name(name: &str) -> bool {
-    if name.is_empty()
-        || name.len() > 214
-        || name.contains('\\')
-        || name.contains("..")
-        || name.starts_with('.')
-        || name.starts_with('/')
-    {
-        return false;
-    }
-
-    if let Some(scoped) = name.strip_prefix('@') {
-        let mut parts = scoped.split('/');
-        let Some(scope) = parts.next() else {
-            return false;
-        };
-        let Some(package) = parts.next() else {
-            return false;
-        };
-        return parts.next().is_none()
-            && valid_npm_package_part(scope)
-            && valid_npm_package_part(package);
-    }
-
-    !name.contains('/') && valid_npm_package_part(name)
-}
-
-fn valid_npm_package_part(part: &str) -> bool {
-    !part.is_empty()
-        && !part.starts_with('.')
-        && part
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-fn valid_npm_version_spec(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= 128
-        && version.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '.' | '-' | '_' | '+' | '~' | '^' | '>' | '<' | '=' | '*')
-        })
+pub(crate) fn npm_package_name_from_source(source: &str) -> Option<String> {
+    screenpipe_core::agents::acp::npm_package_name_from_source(source)
 }
 
 fn github_package_source_is_allowed(source: &str) -> bool {
@@ -3981,6 +5678,9 @@ fn valid_github_path_part(part: &str) -> bool {
 }
 
 fn pi_package_source_looks_installed(source: &str) -> bool {
+    if is_required_pi_extension_package_source(source) {
+        return get_pi_config_dir().is_ok_and(|dir| required_pi_extension_is_installed(&dir));
+    }
     if let Some(package_name) = npm_package_name_from_source(source) {
         if let Ok(config_dir) = get_pi_config_dir() {
             return config_dir
@@ -3992,24 +5692,6 @@ fn pi_package_source_looks_installed(source: &str) -> bool {
     }
 
     true
-}
-
-fn ensure_pi_package_manager_settings(bun: &str) -> Result<(), String> {
-    let mut settings = read_pi_settings()?;
-    if !settings.is_object() {
-        settings = json!({});
-    }
-
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| "Pi settings must be a JSON object".to_string())?;
-
-    if !obj.contains_key("npmCommand") {
-        obj.insert("npmCommand".to_string(), json!([bun]));
-        write_pi_settings(&settings)?;
-    }
-
-    Ok(())
 }
 
 fn package_command_failure(action: &str, output: &Output) -> String {
@@ -4031,27 +5713,20 @@ fn package_command_failure(action: &str, output: &Output) -> String {
     )
 }
 
-fn ensure_pi_cli_for_package_command() -> Result<(String, String), String> {
-    let bun = find_bun_executable().ok_or(
-        "Could not find bundled bun. Restart screenpipe or reinstall the app before installing Pi extensions.",
-    )?;
+fn ensure_pi_cli_for_package_command() -> Result<(String, String, std::fs::File), String> {
+    let bun =
+        find_bun_executable().ok_or("Could not find bundled Bun for the Pi extension command.")?;
     let install_dir = pi_local_install_dir()
         .ok_or_else(|| "Cannot determine home directory for Pi install".to_string())?;
     std::fs::create_dir_all(&install_dir)
-        .map_err(|e| format!("Failed to create Pi install dir: {}", e))?;
+        .map_err(|error| format!("Failed to create Pi install directory: {error}"))?;
 
-    seed_pi_package_json(&install_dir);
-    if let Some(integrity_error) = local_pi_install_integrity_error(&install_dir) {
-        repair_local_pi_install(&install_dir, &bun, &integrity_error)?;
-    }
-
-    let pi_path = find_local_pi_entrypoint()
-        .or_else(find_pi_executable)
-        .ok_or_else(|| {
-            "Pi could not be installed. Restart screenpipe and try again.".to_string()
-        })?;
-
-    Ok((bun, pi_path))
+    MANAGED_PI_REPAIR.ensure(&install_dir, false, |reason| {
+        repair_local_pi_install(&install_dir, &bun, reason)
+    })?;
+    let lease = managed_package_lease(&install_dir, false)?;
+    let pi_path = find_local_pi_entrypoint().ok_or("The managed Pi entrypoint is unavailable.")?;
+    Ok((bun, pi_path, lease))
 }
 
 fn prepend_to_command_path(cmd: &mut Command, path: &Path) {
@@ -4066,8 +5741,12 @@ fn prepend_to_command_path(cmd: &mut Command, path: &Path) {
 }
 
 fn run_pi_package_command_blocking(args: Vec<String>) -> Result<(), String> {
-    let (bun, pi_path) = ensure_pi_cli_for_package_command()?;
-    ensure_pi_package_manager_settings(&bun)?;
+    let (bun, pi_path, _lease) = ensure_pi_cli_for_package_command()?;
+    screenpipe_core::agents::pi::ensure_pi_package_manager_settings(
+        &get_pi_config_dir()?,
+        &bun,
+    )
+    .map_err(|error| format!("Failed to update Pi package-manager settings: {error}"))?;
 
     let project_dir = screenpipe_core::paths::default_screenpipe_data_dir().join("pi-chat");
     std::fs::create_dir_all(&project_dir)
@@ -4099,18 +5778,34 @@ async fn run_pi_package_command(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| format!("Pi package command panicked: {}", e))?
 }
 
+fn required_pi_extension_is_installed(config_dir: &Path) -> bool {
+    let manifest = config_dir.join("npm/node_modules/pi-subagents/package.json");
+    let installed = std::fs::read(manifest)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    installed
+        .as_ref()
+        .and_then(|value| value.get("version"))
+        .and_then(|v| v.as_str())
+        == REQUIRED_PI_EXTENSION_PACKAGE.strip_prefix("npm:pi-subagents@")
+}
+
 async fn ensure_required_pi_extension_package() -> Result<(), String> {
     let lock = REQUIRED_PI_PACKAGE_INSTALL_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().await;
     ensure_required_pi_extension_setting()?;
-    if pi_package_source_looks_installed(REQUIRED_PI_EXTENSION_PACKAGE) {
+    if required_pi_extension_is_installed(&get_pi_config_dir()?) {
         return Ok(());
     }
     run_pi_package_command(vec![
         "install".to_string(),
         REQUIRED_PI_EXTENSION_PACKAGE.to_string(),
     ])
-    .await
+    .await?;
+    if !required_pi_extension_is_installed(&get_pi_config_dir()?) {
+        return Err(format!("Required Pi extension was not installed: {}", REQUIRED_PI_EXTENSION_PACKAGE));
+    }
+    Ok(())
 }
 
 async fn stop_idle_pi_sessions_for_package_change(state: &PiState) -> Result<(), String> {
@@ -4132,7 +5827,7 @@ async fn stop_idle_pi_sessions_for_package_change(state: &PiState) -> Result<(),
 
     for manager in pool.sessions.values_mut() {
         if manager.is_running() {
-            manager.stop();
+            manager.stop().await;
         }
     }
 
@@ -4153,6 +5848,11 @@ pub async fn pi_install_extension_package(
     source: String,
 ) -> Result<Vec<PiExtensionPackage>, String> {
     let source = validate_pi_extension_package_source(&source)?;
+    let source = if is_required_pi_extension_package_source(&source) {
+        REQUIRED_PI_EXTENSION_PACKAGE.to_string()
+    } else {
+        source
+    };
     stop_idle_pi_sessions_for_package_change(&state).await?;
     run_pi_package_command(vec!["install".to_string(), source]).await?;
     stop_idle_pi_sessions_for_package_change(&state).await?;
@@ -4317,6 +6017,7 @@ pub async fn pi_update_config(
         .to_string();
 
     // Restart Pi for the "chat" session with the new provider/model
+    let coding_workspace = crate::coding_workspace::launch_for_session("chat")?;
     pi_start_inner(
         app,
         &state,
@@ -4324,6 +6025,7 @@ pub async fn pi_update_config(
         project_dir,
         user_token,
         provider_config,
+        coding_workspace,
     )
     .await?;
 
@@ -4342,11 +6044,13 @@ pub async fn pi_install(app: AppHandle) -> Result<(), String> {
         pi_local_install_dir().ok_or("Cannot determine home directory for Pi install")?;
     std::fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Failed to create Pi install dir: {}", e))?;
+    reap_exited_managed_pi_sessions(app.state::<PiState>().inner()).await;
 
     let app_handle = app.clone();
     std::thread::spawn(move || {
-        seed_pi_package_json(&install_dir);
-        match run_pi_package_install(&install_dir, &bun) {
+        match MANAGED_PI_REPAIR.ensure(&install_dir, true, |reason| {
+            repair_local_pi_install(&install_dir, &bun, reason)
+        }) {
             Ok(()) => {
                 info!("Pi installed successfully");
                 let _ = app_handle.emit("pi_installed", true);
@@ -4368,7 +6072,7 @@ pub async fn cleanup_pi(state: &PiState) {
     let mut pool = state.0.lock().await;
     for (sid, m) in pool.sessions.iter_mut() {
         info!("Stopping Pi session '{}' on cleanup", sid);
-        m.stop();
+        m.stop().await;
     }
 }
 
@@ -4431,7 +6135,67 @@ pub(crate) fn find_bun_executable() -> Option<String> {
 /// so we fully control the dependency tree and avoid version conflicts.
 /// Runs on a dedicated thread, never panics, never blocks the caller.
 /// Sets `PI_INSTALL_DONE` when finished so `pi_start` can wait for it.
+/// Warm Bun's shared package cache with the latest published screenpipe-mcp so
+/// the first ACP session finds the core tools (activity-summary, search-content,
+/// update-memory) ready instead of cold-fetching them. A slow or failed
+/// `bun x screenpipe-mcp` fetch is why those tools sometimes never registered
+/// and the agent fell back to raw SQL. Best-effort and idempotent: once cached,
+/// `bun x` reuses it. Runs with stdin closed so the stdio server sees EOF and
+/// exits right after the download completes.
+fn prewarm_screenpipe_mcp(bun: &str) {
+    use std::process::Stdio;
+    let mut cmd = bun_command(bun);
+    cmd.arg("x")
+        .arg(screenpipe_core::agents::acp::SCREENPIPE_MCP_PKG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // The cache is populated during `bun x` resolution, which precedes
+            // running the server; bound the wait and kill if it lingers.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => {
+                        info!(
+                            "screenpipe-mcp prewarm complete ({})",
+                            screenpipe_core::agents::acp::SCREENPIPE_MCP_PKG
+                        );
+                        break;
+                    }
+                    Ok(Some(status)) => {
+                        warn!("screenpipe-mcp prewarm exited with {status}");
+                        break;
+                    }
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        warn!("screenpipe-mcp prewarm timed out after 120s");
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                    Err(error) => {
+                        warn!("screenpipe-mcp prewarm status check failed: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => warn!("screenpipe-mcp prewarm could not spawn bun: {}", e),
+    }
+}
+
 pub fn ensure_pi_installed_background() {
+    // Warm the screenpipe-mcp cache in the background so the first ACP session
+    // finds the core tools ready instead of cold-fetching them. Independent of
+    // the pi install below, which returns early on several paths.
+    if let Some(bun) = find_bun_executable() {
+        let _ = std::thread::Builder::new()
+            .name("screenpipe-mcp-prewarm".to_string())
+            .spawn(move || prewarm_screenpipe_mcp(&bun));
+    }
+
     // On Windows, ensure bash is available early (downloads PortableGit if needed).
     // This runs before Pi install so bash is ready by the time Pi starts,
     // even if pi_start_inner is interrupted (e.g., by an app update).
@@ -4444,156 +6208,63 @@ pub fn ensure_pi_installed_background() {
             });
     }
 
-    // If Pi is already installed locally, check if it needs dependency fixes,
-    // a version upgrade, or a repair after a partial/interrupted install.
-    if find_local_pi_entrypoint().is_some() {
-        if let Some(install_dir) = pi_local_install_dir() {
-            if let Some(integrity_error) = local_pi_install_integrity_error(&install_dir) {
-                if let Some(bun) = find_bun_executable() {
-                    let _ = std::thread::Builder::new()
-                        .name("pi-repair".to_string())
-                        .spawn(move || {
-                            match repair_local_pi_install(&install_dir, &bun, &integrity_error) {
-                                Ok(()) => info!("Pi repair install successful"),
-                                Err(e) => {
-                                    error!("Pi repair install failed: {}", e);
-                                    set_pi_install_error(e);
-                                }
-                            }
-                            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                        });
-                } else {
-                    set_pi_install_error(format!(
-                        "Pi install is corrupt ({}) and bundled bun was not found",
-                        integrity_error
-                    ));
-                    PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                }
-                return;
-            }
-
-            let pkg_path = install_dir.join("package.json");
-            let pkg_contents = pkg_path
-                .exists()
-                .then(|| std::fs::read_to_string(&pkg_path).ok())
-                .flatten()
-                .unwrap_or_default();
-            let needs_lru_fix = !pkg_contents.is_empty() && !pkg_contents.contains("overrides");
-            let needs_anthropic_sdk =
-                !pkg_contents.is_empty() && !pkg_contents.contains("@anthropic-ai/sdk");
-            let needs_upgrade = !is_local_pi_version_current(&install_dir);
-
-            if needs_lru_fix || needs_anthropic_sdk || needs_upgrade {
-                if needs_lru_fix {
-                    info!("Pi installed but missing lru-cache overrides — patching");
-                }
-                if needs_anthropic_sdk {
-                    info!("Pi installed but missing @anthropic-ai/sdk dependency — patching");
-                }
-                if needs_upgrade {
-                    info!(
-                        "Pi version mismatch — upgrading to {} in background",
-                        PI_PACKAGE
-                    );
-                }
-                seed_pi_package_json(&install_dir);
-                // Drop bun.lock whenever ANY patch fires — a stale lockfile
-                // pins the resolved tree to the prior version graph, so a
-                // version bump without lockfile invalidation leaves bun
-                // reinstalling the same broken set.
-                if needs_lru_fix || needs_anthropic_sdk || needs_upgrade {
-                    let _ = std::fs::remove_file(install_dir.join("bun.lock"));
-                    let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
-                }
-                // Run upgrade/reinstall in background but do NOT set PI_INSTALL_DONE
-                // until it completes — otherwise pi_start will launch the stale version
-                // while node_modules is being overwritten, causing import errors.
-                if let Some(bun) = find_bun_executable() {
-                    let _ = std::thread::Builder::new()
-                        .name("pi-upgrade".to_string())
-                        .spawn(move || {
-                            match run_pi_package_install(&install_dir, &bun) {
-                                Ok(()) => {
-                                    info!("Pi upgrade/fix: install successful");
-                                }
-                                Err(e) => {
-                                    error!("Pi upgrade/fix: install failed: {}", e);
-                                    set_pi_install_error(e);
-                                }
-                            }
-                            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                        });
-                } else {
-                    PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                }
-            } else {
-                debug!("Pi already installed locally, skipping background install");
-                PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-            }
-        } else {
-            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-        }
-        return;
-    }
-
-    match std::thread::Builder::new()
+    let result = std::thread::Builder::new()
         .name("pi-install".to_string())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(|| {
-                let bun = match find_bun_executable() {
-                    Some(b) => b,
-                    None => {
-                        warn!("Bun not found at any known path, cannot install Pi. Checked: bundled exe dir, ~/.bun/bin/bun.exe, ~/AppData/Local/bun/bin/bun.exe");
-                        return;
-                    }
-                };
-
-                let install_dir = match pi_local_install_dir() {
-                    Some(d) => d,
-                    None => {
-                        warn!("Cannot determine home directory for Pi install");
-                        return;
-                    }
-                };
-
-                if let Err(e) = std::fs::create_dir_all(&install_dir) {
-                    warn!("Failed to create Pi install dir {}: {}", install_dir.display(), e);
-                    return;
+        .spawn(|| {
+            match std::panic::catch_unwind(install_pi_at_startup) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!("Pi background install did not finish: {error}");
+                    set_pi_install_error(error);
                 }
-
-                info!(
-                    "Pi not found — installing into {} via bundled package manager",
-                    install_dir.display()
-                );
-
-                // Seed package.json with overrides to fix lru-cache resolution on Windows
-                seed_pi_package_json(&install_dir);
-
-                match run_pi_package_install(&install_dir, &bun) {
-                    Ok(()) => {
-                        info!("Pi installed successfully into {}", install_dir.display());
-                    }
-                    Err(e) => {
-                        error!("Pi background install failed: {}", e);
-                        set_pi_install_error(e);
-                    }
-                }
-            });
-
-            if let Err(e) = result {
-                error!("Pi background install panicked (non-fatal): {:?}", e);
+                Err(error) => error!("Pi background install panicked: {error:?}"),
             }
-
-            // Always mark done, even on failure, so pi_start stops waiting
             PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-        })
-    {
-        Ok(_) => { /* thread running */ }
-        Err(e) => {
-            error!("Failed to spawn pi-install thread (non-fatal): {}", e);
-            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-        }
+        });
+    if let Err(error) = result {
+        error!("Failed to spawn pi-install thread: {error}");
+        PI_INSTALL_DONE.store(true, Ordering::SeqCst);
     }
+}
+
+fn install_pi_at_startup() -> Result<(), String> {
+    let _install = MANAGED_PI_REPAIR
+        .failure
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let install_dir = pi_local_install_dir()
+        .ok_or_else(|| "Cannot determine home directory for Pi install".to_string())?;
+    std::fs::create_dir_all(&install_dir)
+        .map_err(|error| format!("Failed to create Pi install directory: {error}"))?;
+
+    let _lease = managed_package_lease(&install_dir, true)?;
+    if install_dir.join("package.json").exists() || find_local_pi_entrypoint().is_some() {
+        if let Some(reason) = local_pi_install_integrity_error(&install_dir) {
+            let bun = find_bun_executable().ok_or("Bundled Bun was not found")?;
+            repair_local_pi_install(&install_dir, &bun, &reason)?;
+            info!("Pi startup repair succeeded; verified package is ready");
+            return Ok(());
+        }
+        screenpipe_core::agents::pi_compaction::ensure(&install_dir)
+            .map_err(|error| format!("Failed to prepare Pi compaction: {error}"))?;
+
+        let manifest =
+            std::fs::read_to_string(install_dir.join("package.json")).unwrap_or_default();
+        if manifest.is_empty()
+            || (manifest.contains("overrides") && manifest.contains("@anthropic-ai/sdk"))
+        {
+            return Ok(());
+        }
+        // An outdated manifest can leave Bun reusing the previous tree.
+        let _ = std::fs::remove_file(install_dir.join("bun.lock"));
+        let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
+    }
+
+    let bun = find_bun_executable().ok_or("Bundled Bun was not found")?;
+    seed_pi_package_json(&install_dir);
+    run_pi_package_install(&install_dir, &bun)?;
+    info!("Pi startup install succeeded; verified package is ready");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4610,6 +6281,79 @@ mod tests {
 
     const REPLAYED_HISTORY: &str =
         "<conversation_history>\nuser: hello\nassistant: hi\n</conversation_history>\n\nwhat next?";
+
+    #[test]
+    fn managed_pi_installs_disable_dependency_lifecycle_scripts() {
+        assert!(super::PI_INSTALL_ARGS.contains(&"--ignore-scripts"));
+        assert!(super::NPM_INSTALL_ARGS.contains(&"--ignore-scripts"));
+    }
+
+    #[test]
+    fn ai_search_pi_loads_only_its_tool_and_disables_session_history() {
+        let mut command = Command::new("pi");
+        super::apply_pi_session_persistence(&mut command, "__title:search-test");
+        super::apply_ai_search_resources(&mut command, "test-dir");
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(&args[..6], &[
+            "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
+            "--no-prompt-templates", "--extension",
+        ]);
+        assert_eq!(args[6], super::ai_search_extension_path("test-dir").as_os_str());
+        assert_eq!(args.len(), 7);
+    }
+
+    #[test]
+    fn temporary_side_chat_ids_disable_pi_session_persistence() {
+        let temporary_id = "temporary-side-chat-123e4567-e89b-42d3-a456-426614174000";
+        assert!(super::is_ephemeral_side_conversation_id(temporary_id));
+        assert!(super::is_ephemeral_side_conversation_id(
+            "TEMPORARY-SIDE-CHAT-123E4567-E89B-42D3-A456-426614174000"
+        ));
+
+        let mut temporary_command = Command::new("pi");
+        super::apply_pi_session_persistence(&mut temporary_command, temporary_id);
+        assert_eq!(
+            temporary_command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["--no-session".to_string()]
+        );
+        assert!(super::ensure_ephemeral_side_chat_backend_supported(temporary_id, false).is_ok());
+        assert!(super::ensure_ephemeral_side_chat_backend_supported(temporary_id, true).is_err());
+
+        for durable_id in [
+            "123e4567-e89b-42d3-a456-426614174000",
+            "temporary-side-chat-not-a-uuid",
+            "temporary-side-chat-123e4567-e89b-02d3-a456-426614174000",
+            "temporary-side-chat-123e4567-e89b-42d3-c456-426614174000",
+        ] {
+            assert!(!super::is_ephemeral_side_conversation_id(durable_id));
+            let mut durable_command = Command::new("pi");
+            super::apply_pi_session_persistence(&mut durable_command, durable_id);
+            assert_eq!(durable_command.get_args().count(), 0);
+            assert!(super::ensure_ephemeral_side_chat_backend_supported(durable_id, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn acp_probe_forwards_only_preset_setup_progress() {
+        for phase in ["downloading", "starting", "connecting", "ready"] {
+            assert!(super::is_acp_preset_setup_progress(&json!({
+                "type": "acp_status",
+                "phase": phase,
+                "agentId": "claude-acp",
+            })));
+        }
+        assert!(!super::is_acp_preset_setup_progress(&json!({
+            "type": "acp_status",
+            "phase": "unknown",
+        })));
+        assert!(!super::is_acp_preset_setup_progress(&json!({
+            "type": "acp_ready",
+            "phase": "ready",
+        })));
+    }
 
     #[test]
     fn prepares_prompt_for_pi_conversation_state() {
@@ -4685,6 +6429,9 @@ mod tests {
             max_tokens: 4096,
             max_context_chars: Some(512_000),
             system_prompt: Some("system context".to_string()),
+            allowed_tools: None,
+            resume_session_id: None,
+            unattended: false,
         };
         let first = super::pi_launch_fingerprint("/tmp/pi-chat", Some("token"), Some(&config));
         let duplicate = super::pi_launch_fingerprint("/tmp/pi-chat", Some("token"), Some(&config));
@@ -4784,6 +6531,26 @@ mod tests {
     }
 
     #[test]
+    fn detects_agent_end_without_final_assistant_text() {
+        let tool_only = json!({
+            "type": "agent_end",
+            "messages": [
+                { "role": "assistant", "content": [{ "type": "toolCall", "name": "bash" }] },
+                { "role": "toolResult", "content": [{ "type": "text", "text": "done" }] }
+            ]
+        });
+        assert!(!super::agent_end_has_assistant_text(&tool_only));
+
+        let completed = json!({
+            "type": "agent_end",
+            "messages": [
+                { "role": "assistant", "content": [{ "type": "text", "text": "final json" }] }
+            ]
+        });
+        assert!(super::agent_end_has_assistant_text(&completed));
+    }
+
+    #[test]
     fn queue_stays_busy_across_provider_retry_backoff() {
         let state = crate::pi_command_queue::PiQueueState::new();
         super::sync_queue_state_from_event(&state, &json!({ "type": "agent_start" }));
@@ -4813,6 +6580,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn internal_agent_bus_receives_process_termination() {
+        let mut events = super::subscribe_internal_agent_events();
+        let session_id = format!("activity-test-session-{}", uuid::Uuid::new_v4());
+        super::broadcast_internal_agent_event(
+            &session_id,
+            json!({ "type": "agent_terminated", "pid": 42 }),
+        );
+
+        let envelope = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let envelope = events.recv().await.unwrap();
+                if envelope.session_id == session_id {
+                    break envelope;
+                }
+            }
+        })
+        .await
+        .expect("process termination should reach the internal agent bus");
+        assert_eq!(envelope.event["type"], "agent_terminated");
+        assert_eq!(envelope.event["pid"], 42);
+    }
+
     #[test]
     fn exhausted_provider_retry_releases_queue() {
         let state = crate::pi_command_queue::PiQueueState::new();
@@ -4822,6 +6612,31 @@ mod tests {
             &json!({ "type": "auto_retry_end", "success": false }),
         );
         assert!(!state.is_agent_active());
+    }
+
+    #[test]
+    fn native_acp_steer_resolution_clears_only_its_immediate_guard() {
+        let accepted = crate::pi_command_queue::PiQueueState::new();
+        accepted.set_steer_in_flight();
+        super::sync_queue_state_from_event(
+            &accepted,
+            &json!({ "type": "acp_native_steer_resolved", "accepted": true }),
+        );
+        assert!(!accepted.is_steer_in_flight());
+        assert!(accepted.is_agent_active());
+
+        let rejected = crate::pi_command_queue::PiQueueState::new();
+        rejected.mark_agent_active();
+        rejected.set_steer_in_flight();
+        super::sync_queue_state_from_event(
+            &rejected,
+            &json!({ "type": "acp_native_steer_resolved", "accepted": false }),
+        );
+        assert!(!rejected.is_steer_in_flight());
+        assert!(
+            rejected.is_agent_active(),
+            "a failed steer must not make the original turn look idle"
+        );
     }
 
     #[test]
@@ -4891,9 +6706,24 @@ mod tests {
         assert!(super::normalize_required_pi_extension_setting(&mut settings).unwrap());
         assert_eq!(
             settings["packages"],
-            json!(["npm:other-tool", "npm:pi-subagents"])
+            json!(["npm:other-tool", super::REQUIRED_PI_EXTENSION_PACKAGE])
         );
         assert!(!super::normalize_required_pi_extension_setting(&mut settings).unwrap());
+    }
+
+    #[test]
+    fn required_subagents_install_check_rejects_incompatible_or_broken_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let package_dir = dir.path().join("npm/node_modules/pi-subagents");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        assert!(!super::required_pi_extension_is_installed(dir.path()));
+        for manifest in [r#"{"version":"0.78.0"}"#, "invalid", "{}"] {
+            std::fs::write(package_dir.join("package.json"), manifest).unwrap();
+            assert!(!super::required_pi_extension_is_installed(dir.path()));
+        }
+        let version = super::REQUIRED_PI_EXTENSION_PACKAGE.rsplit('@').next().unwrap();
+        std::fs::write(package_dir.join("package.json"), json!({"version":version}).to_string()).unwrap();
+        assert!(super::required_pi_extension_is_installed(dir.path()));
     }
 
     #[test]
@@ -4992,6 +6822,44 @@ mod tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         pending.lock().unwrap().insert("req_1".to_string(), tx);
         assert!(super::pi_session_has_in_flight_work(None, &pending));
+    }
+
+    #[test]
+    fn idle_stop_keeps_starting_sessions_without_queue_work() {
+        assert_eq!(
+            super::idle_stop_decision(true, false),
+            super::IdleStopDecision::Keep
+        );
+        assert_eq!(
+            super::idle_stop_decision(true, true),
+            super::IdleStopDecision::Keep
+        );
+        assert_eq!(
+            super::idle_stop_decision(false, true),
+            super::IdleStopDecision::Keep
+        );
+        assert_eq!(
+            super::idle_stop_decision(false, false),
+            super::IdleStopDecision::Stop
+        );
+    }
+
+    #[test]
+    fn pi_session_busy_includes_startup() {
+        let pending: super::PendingResponses =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let queue_state = crate::pi_command_queue::PiQueueState::new();
+
+        assert!(!super::pi_session_is_busy(
+            false,
+            Some(&queue_state),
+            &pending
+        ));
+        assert!(super::pi_session_is_busy(
+            true,
+            Some(&queue_state),
+            &pending
+        ));
     }
 
     /// Process-level regression for the customer-visible lifecycle: one child
@@ -5226,6 +7094,10 @@ printf '%s\n' '{"type":"agent_end"}'
     }
 
     fn write_pi_package(install_dir: &std::path::Path) {
+        let tinfoil_dir = super::node_module_package_dir(install_dir, "tinfoil");
+        write_package_json(&tinfoil_dir, "tinfoil", super::TINFOIL_SDK_VERSION);
+        std::fs::create_dir_all(tinfoil_dir.join("dist")).unwrap();
+        std::fs::write(tinfoil_dir.join("dist/index.js"), "// fixture").unwrap();
         let pi_dir = super::pi_package_dir(install_dir);
         write_package_json(
             &pi_dir,
@@ -5233,8 +7105,133 @@ printf '%s\n' '{"type":"agent_end"}'
             super::PI_PACKAGE.rsplit('@').next().unwrap_or(""),
         );
         let dist = pi_dir.join("dist");
-        std::fs::create_dir_all(&dist).expect("create dist");
+        std::fs::create_dir_all(dist.join("core")).expect("create dist");
         std::fs::write(dist.join("cli.js"), "console.log('pi')").expect("write cli");
+        std::fs::write(
+            dist.join("core").join("agent-session-runtime.js"),
+            "export class AgentSessionRuntime {}",
+        )
+        .expect("write agent session runtime");
+    }
+
+    fn write_pi_dependencies(install_dir: &std::path::Path) {
+        for (name, version) in [
+            (
+                "@earendil-works/pi-ai",
+                super::PI_AI_PACKAGE.rsplit('@').next().unwrap(),
+            ),
+            ("@anthropic-ai/sdk", "0.91.1"),
+            ("cross-spawn", "7.0.6"),
+        ] {
+            write_package_json(
+                &super::node_module_package_dir(install_dir, name),
+                name,
+                version,
+            );
+        }
+    }
+
+    #[test]
+    fn managed_pi_repair_restores_missing_entrypoint_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let repair = super::ManagedPiRepair::default();
+        let lease = super::managed_package_lease(dir.path(), false).unwrap();
+        let deferred = repair.ensure(dir.path(), false, |_| panic!("active Pi owns the lease"));
+        assert!(deferred.unwrap_err().contains("repair is deferred"));
+        drop(lease);
+
+        repair
+            .ensure(dir.path(), false, |reason| {
+                assert!(reason.contains("missing Pi entrypoint"));
+                write_pi_package(dir.path());
+                write_pi_dependencies(dir.path());
+                Ok(())
+            })
+            .unwrap();
+        repair
+            .ensure(dir.path(), false, |_| {
+                panic!("healthy package needs no repair")
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn managed_pi_repair_joins_an_in_progress_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path();
+        let repair = super::ManagedPiRepair::default();
+        let (installing, started) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let repair = &repair;
+            let install = scope.spawn(move || {
+                repair.ensure(package, false, |_| {
+                    installing.send(()).unwrap();
+                    wait.recv().unwrap();
+                    write_pi_package(package);
+                    write_pi_dependencies(package);
+                    Ok(())
+                })
+            });
+            started.recv().unwrap();
+            let second = scope.spawn(move || {
+                repair.ensure(package, true, |_| panic!("the first repair owns installation"))
+            });
+            resume.send(()).unwrap();
+            install.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn managed_pi_repair_preserves_failure_and_recovery_in_support_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let package = dir.path().join("pi-agent");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        let current = logs.join("screenpipe-app.2026-12-02.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(std::fs::File::create(&current).unwrap())
+            .finish();
+        let repair = super::ManagedPiRepair::default();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = repair.ensure(&package, false, |_| {
+                Err("bun could not complete package installation (os error 5) for private-person@example.com".to_string())
+            }).unwrap_err();
+            assert!(error.contains("missing Pi entrypoint"));
+            assert_eq!(
+                repair.ensure(&package, false, |_| panic!(
+                    "background retries reuse failure"
+                )),
+                Err(error)
+            );
+            repair
+                .ensure(&package, true, |_| {
+                    write_pi_package(&package);
+                    write_pi_dependencies(&package);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let raw_log = std::fs::read_to_string(&current).unwrap();
+        assert!(raw_log.contains("Managed Pi integrity failure recovered"));
+        std::fs::rename(&current, logs.join("screenpipe-app.2026-12-02.1.log")).unwrap();
+        std::fs::write(&current, "Pi runtime available after in-app repair\n").unwrap();
+        let report = crate::diagnostic_logs::collect_redacted_from_dirs_at_root(
+            &[logs],
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+        assert!(report.contains("Managed Pi repair failed"));
+        assert!(report.contains("missing Pi entrypoint"));
+        assert!(report.contains("os error 5"));
+        assert!(report.contains("Managed Pi integrity failure recovered"));
+        assert!(report.contains("outcome=\"repaired\""));
+        assert!(!report.contains("private-person@example.com"));
     }
 
     /// Regression guard for the empty "Pi background install failed: " log
@@ -5358,6 +7355,44 @@ printf '%s\n' '{"type":"agent_end"}'
     }
 
     #[test]
+    fn local_pi_integrity_detects_missing_agent_session_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let install_dir = dir.path();
+        let pi_dir = super::pi_package_dir(install_dir);
+        write_pi_package(install_dir);
+        write_package_json(
+            &super::node_module_package_dir(install_dir, "@earendil-works/pi-ai"),
+            "@earendil-works/pi-ai",
+            super::PI_AI_PACKAGE.rsplit('@').next().unwrap_or(""),
+        );
+        write_package_json(
+            &super::node_module_package_dir(install_dir, "@anthropic-ai/sdk"),
+            "@anthropic-ai/sdk",
+            "0.91.1",
+        );
+        write_package_json(
+            &super::node_module_package_dir(install_dir, "cross-spawn"),
+            "cross-spawn",
+            "7.0.6",
+        );
+        std::fs::remove_file(
+            pi_dir
+                .join("dist")
+                .join("core")
+                .join("agent-session-runtime.js"),
+        )
+        .expect("remove agent session runtime");
+
+        let error = super::local_pi_install_integrity_error(install_dir)
+            .expect("missing agent session runtime should make install unhealthy");
+        assert!(
+            error.contains("agent-session-runtime.js"),
+            "unexpected integrity error: {}",
+            error
+        );
+    }
+
+    #[test]
     fn local_pi_integrity_accepts_nested_transitive_dependency() {
         let dir = tempfile::tempdir().expect("tempdir");
         let install_dir = dir.path();
@@ -5380,6 +7415,18 @@ printf '%s\n' '{"type":"agent_end"}'
         );
 
         assert_eq!(super::local_pi_install_integrity_error(install_dir), None);
+        let tinfoil_dir = super::node_module_package_dir(install_dir, "tinfoil");
+        write_package_json(&tinfoil_dir, "tinfoil", "0.0.0");
+        assert_eq!(
+            super::local_pi_install_integrity_error(install_dir).as_deref(),
+            Some("missing or outdated Tinfoil SDK")
+        );
+        write_package_json(&tinfoil_dir, "tinfoil", super::TINFOIL_SDK_VERSION);
+        std::fs::remove_file(tinfoil_dir.join("dist/index.js")).unwrap();
+        assert_eq!(
+            super::local_pi_install_integrity_error(install_dir).as_deref(),
+            Some("missing or outdated Tinfoil SDK")
+        );
     }
 
     #[test]
@@ -5391,6 +7438,41 @@ error: InstallFailed extracting tarball"#;
         assert!(super::should_retry_install_with_npm(stderr));
         assert!(!super::should_retry_install_with_npm(
             "error: package not found @earendil-works/nope"
+        ));
+    }
+
+    /// The exact stderr from the Windows E2E runner. EBUSY was not matched, so
+    /// the install failed hard with no npm fallback and no self-heal.
+    #[test]
+    fn detects_bun_windows_ebusy_cache_copy_failures() {
+        let stderr =
+            "EBUSY: failed copying files from cache to destination for package @aws-sdk/nested-clients";
+
+        assert!(super::should_retry_install_with_npm(stderr));
+    }
+
+    #[test]
+    fn self_heals_a_failed_install_that_left_a_broken_dependency_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let install_dir = temp.path();
+
+        // A verification failure is self-healable regardless of tree state.
+        assert!(super::install_failure_is_self_healable(
+            install_dir,
+            "Pi install completed but dependency verification failed: missing Pi entrypoint"
+        ));
+
+        // An EBUSY abort fails before verification runs, but leaves the tree
+        // unusable — same corruption, so it must take the same self-heal path.
+        assert!(super::install_failure_is_self_healable(
+            install_dir,
+            "bun install failed (exit code 1). output: EBUSY: failed copying files from cache to destination for package @aws-sdk/nested-clients"
+        ));
+
+        // A genuine resolution failure must NOT burn three install attempts.
+        assert!(!super::install_failure_is_self_healable(
+            install_dir,
+            "bun install failed (exit code 1). output: error: package not found @earendil-works/nope"
         ));
     }
 
@@ -5883,7 +7965,8 @@ error: InstallFailed extracting tarball"#;
     // -- build_models_json tests --
 
     use super::{
-        build_models_json, build_models_json_with_api_url, resolve_pi_model, PiProviderConfig,
+        build_models_json, build_models_json_with_api_url, pi_registry_provider, resolve_pi_model,
+        PiProviderConfig, ACP_PRESET_WITHOUT_BACKEND,
     };
 
     fn make_provider_config(provider: &str, model: &str) -> PiProviderConfig {
@@ -5897,6 +7980,9 @@ error: InstallFailed extracting tarball"#;
             max_tokens: 4096,
             max_context_chars: Some(512_000),
             system_prompt: None,
+            allowed_tools: None,
+            resume_session_id: None,
+            unattended: false,
         }
     }
 
@@ -5940,6 +8026,42 @@ error: InstallFailed extracting tarball"#;
         assert_eq!(
             config["providers"]["screenpipe"]["baseUrl"],
             "http://127.0.0.1:8787/v1"
+        );
+    }
+
+    /// An `acp` preset that lost its backend must never be answered with the
+    /// cloud provider. That silent fallback sent the *agent id* to the gateway
+    /// as a model name, and the 403 surfaced as "upgrade to Screenpipe
+    /// Business" on accounts that already had the plan.
+    #[test]
+    fn acp_provider_never_falls_back_to_the_cloud() {
+        let error =
+            pi_registry_provider("acp", "").expect_err("acp must not resolve to a provider");
+        assert_eq!(error, ACP_PRESET_WITHOUT_BACKEND);
+        assert!(pi_registry_provider("acp", "https://example.com/v1").is_err());
+    }
+
+    #[test]
+    fn known_providers_still_map_as_before() {
+        assert_eq!(pi_registry_provider("openai", "").unwrap(), "openai-byok");
+        assert_eq!(
+            pi_registry_provider("openai-chatgpt", "").unwrap(),
+            "openai-chatgpt"
+        );
+        assert_eq!(pi_registry_provider("native-ollama", "").unwrap(), "ollama");
+        assert_eq!(
+            pi_registry_provider("anthropic", "").unwrap(),
+            "anthropic-byok"
+        );
+        assert_eq!(
+            pi_registry_provider("custom", "http://localhost:11434/v1").unwrap(),
+            "custom"
+        );
+        // custom without a URL keeps its long-standing cloud fallback
+        assert_eq!(pi_registry_provider("custom", "").unwrap(), "screenpipe");
+        assert_eq!(
+            pi_registry_provider("screenpipe-cloud", "").unwrap(),
+            "screenpipe"
         );
     }
 
@@ -6011,9 +8133,11 @@ error: InstallFailed extracting tarball"#;
         let temp = tempfile::tempdir().unwrap();
         let extension_dir = temp.path().join(".pi").join("extensions");
         std::fs::create_dir_all(&extension_dir).unwrap();
+        super::ensure_workflow_feedback_extension(temp.path().to_str().unwrap()).unwrap();
         let header = "// screenpipe — AI that knows everything you've seen, said, or heard\n";
         std::fs::write(extension_dir.join("mcp-bridge.ts"), header).unwrap();
         std::fs::write(extension_dir.join("live-views.ts"), header).unwrap();
+        std::fs::write(extension_dir.join("context-pruning.ts"), header).unwrap();
         std::fs::write(extension_dir.join("third-party.ts"), header).unwrap();
 
         let mut command = Command::new("pi");
@@ -6024,10 +8148,98 @@ error: InstallFailed extracting tarball"#;
             .collect::<Vec<_>>();
 
         assert_eq!(args[0], "--no-extensions");
-        assert_eq!(args.iter().filter(|arg| *arg == "--extension").count(), 2);
+        assert_eq!(args.iter().filter(|arg| *arg == "--extension").count(), 4);
         assert!(args.iter().any(|arg| arg.ends_with("mcp-bridge.ts")));
         assert!(args.iter().any(|arg| arg.ends_with("live-views.ts")));
+        assert!(args.iter().any(|arg| arg.ends_with("context-pruning.ts")));
+        assert!(args.iter().any(|arg| arg.ends_with("workflow-feedback.ts")));
         assert!(!args.iter().any(|arg| arg.ends_with("third-party.ts")));
+    }
+
+    #[test]
+    fn coding_workspace_loads_only_explicit_screenpipe_project_resources() {
+        let temp = tempfile::tempdir().unwrap();
+        let extensions = temp.path().join(".pi").join("extensions");
+        let skills = temp.path().join(".pi").join("skills");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::create_dir_all(skills.join("screenpipe-api")).unwrap();
+        std::fs::create_dir_all(skills.join("user-imported")).unwrap();
+        std::fs::write(extensions.join("mcp-bridge.ts"), "export default {};").unwrap();
+        std::fs::write(extensions.join("repo-injected.ts"), "throw new Error();").unwrap();
+        std::fs::write(skills.join("screenpipe-api").join("SKILL.md"), "api").unwrap();
+        std::fs::write(skills.join("user-imported").join("SKILL.md"), "user").unwrap();
+
+        let args = super::coding_workspace_resource_args(temp.path()).unwrap();
+        let joined = args.join("\n");
+
+        assert_eq!(args.first().map(String::as_str), Some("--no-approve"));
+        assert!(!args.iter().any(|arg| arg == "--approve"));
+        assert!(joined.contains("mcp-bridge.ts"));
+        assert!(!joined.contains("repo-injected.ts"));
+        assert!(joined.contains("screenpipe-api"));
+        assert!(joined.contains("user-imported"));
+    }
+
+    #[test]
+    fn test_tool_allowlist_restricts_bounded_pi_sessions() {
+        let mut config = make_provider_config("screenpipe-cloud", "auto");
+        config.allowed_tools = Some(vec!["screenpipe_live_view".to_string()]);
+        let mut command = Command::new("pi");
+        super::apply_pi_tool_allowlist(&mut command, Some(&config));
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(args, vec!["--tools", "screenpipe_live_view"]);
+    }
+
+    #[test]
+    fn test_empty_tool_allowlist_disables_all_pi_tools() {
+        let mut config = make_provider_config("screenpipe-cloud", "auto");
+        config.allowed_tools = Some(vec![]);
+        let mut command = Command::new("pi");
+        super::apply_pi_tool_allowlist(&mut command, Some(&config));
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(args, vec!["--no-tools"]);
+    }
+
+    #[test]
+    fn test_chat_mcp_targets_the_launching_app_api_port() {
+        let mut command = Command::new("pi");
+        super::apply_local_api_context(
+            &mut command,
+            &crate::recording::LocalApiContext {
+                api_key: Some("sp-test".to_string()),
+                port: 3130,
+            },
+        );
+        let env = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+
+        assert_eq!(
+            env.get("SCREENPIPE_LOCAL_API_URL").map(String::as_str),
+            Some("http://localhost:3130")
+        );
+        assert_eq!(
+            env.get("SCREENPIPE_API_URL").map(String::as_str),
+            Some("http://localhost:3130")
+        );
+        assert_eq!(
+            env.get("SCREENPIPE_LOCAL_API_PORT").map(String::as_str),
+            Some("3130")
+        );
     }
 
     #[tokio::test]
@@ -6148,6 +8360,20 @@ error: InstallFailed extracting tarball"#;
         assert!(providers.contains_key("custom"));
         assert_eq!(providers["custom"]["baseUrl"], "http://my-server:8080/v1");
         assert_eq!(providers["custom"]["headers"]["User-Agent"], "screenpipe");
+    }
+
+    #[tokio::test]
+    async fn test_build_models_json_gemini_uses_native_google_api() {
+        let mut pc = make_provider_config("custom", "gemini-3.8-flash");
+        pc.url = "https://generativelanguage.googleapis.com/v1beta/openai/".to_string();
+        let config = build_models_json(None, Some(&pc)).await;
+        let custom = &config["providers"]["custom"];
+
+        assert_eq!(custom["api"], "google-generative-ai");
+        assert_eq!(
+            custom["baseUrl"],
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
     }
 
     #[tokio::test]
@@ -6299,5 +8525,125 @@ error: InstallFailed extracting tarball"#;
             assert!(m["cost"]["input"].is_number(), "model missing cost.input");
             assert!(m["cost"]["output"].is_number(), "model missing cost.output");
         }
+    }
+
+    /// Fresh-profile parity (review item F): from an EMPTY profile, the pi-acp
+    /// baseline seeds Screenpipe skills, self-improvement and Live Views
+    /// extensions, and registers
+    /// the required pi-subagents package — the exact pieces the pi-acp path now
+    /// calls ensure_screenpipe_skill / ensure_live_views_extension /
+    /// ensure_pi_config (which registers the setting) + ensure_required_pi_-
+    /// extension_package for. So an existing raw-Pi install can't be what makes
+    /// these appear. The physical pi-subagents npm install and a real pinned
+    /// pi-acp@0.0.32 adapter launch (network + ACP handshake + select/confirm
+    /// UI) are proven by the separate clean-profile E2E, not by this unit test.
+    #[test]
+    fn fresh_profile_seeds_screenpipe_baseline() {
+        let project = tempfile::tempdir().expect("project dir");
+        let project_dir = project.path().to_str().expect("utf8 path");
+
+        // Screenpipe skills materialize under the fresh project's .pi/skills.
+        super::ensure_screenpipe_skill(project_dir).expect("seed skills");
+        let skills_dir = project.path().join(".pi").join("skills");
+        assert!(skills_dir.is_dir(), "skills dir must exist on a fresh profile");
+        assert!(
+            std::fs::read_dir(&skills_dir)
+                .expect("read skills")
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with("screenpipe")),
+            "at least one screenpipe skill must be seeded on a fresh profile"
+        );
+
+        super::ensure_self_improvement_extension(project_dir)
+            .expect("seed self-improvement extension");
+        assert!(
+            project
+                .path()
+                .join(".pi")
+                .join("extensions")
+                .join("self-improvement.ts")
+                .is_file(),
+            "self-improvement extension must be seeded on a fresh profile"
+        );
+
+        super::ensure_context_usage_extension(project_dir)
+            .expect("seed context-usage extension");
+        assert!(
+            project
+                .path()
+                .join(".pi")
+                .join("extensions")
+                .join("context-usage.ts")
+                .is_file(),
+            "context-usage extension must be seeded for native Pi"
+        );
+
+        // The Live Views extension (the pi-acp parity fix) materializes too.
+        super::ensure_live_views_extension(project_dir).expect("seed live-views");
+        assert!(
+            project
+                .path()
+                .join(".pi")
+                .join("extensions")
+                .join("live-views.ts")
+                .is_file(),
+            "live-views extension must be seeded for pi-acp on a fresh profile"
+        );
+
+        // The required pi-subagents package is registered from empty settings —
+        // this is what ensure_pi_config → ensure_required_pi_extension_setting
+        // does before the physical install runs.
+        let mut settings = json!({});
+        let changed = super::normalize_required_pi_extension_setting(&mut settings)
+            .expect("normalize setting");
+        assert!(changed, "empty settings must gain the required package");
+        let packages = settings["packages"].as_array().expect("packages array");
+        assert!(
+            packages
+                .iter()
+                .any(|p| p.as_str() == Some(super::REQUIRED_PI_EXTENSION_PACKAGE)),
+            "pi-subagents must be registered as a required package"
+        );
+    }
+
+    /// Native Pi and pi-acp run the same pi binary, so both must load the same
+    /// extensions. They are seeded from one list precisely because the lists
+    /// drifted once: pi-acp shipped without `context-usage.ts` and lost the
+    /// context breakdown that native Pi rendered. This asserts the shared
+    /// seeder writes every file in that list, `context-usage.ts` included.
+    #[test]
+    fn shared_pi_extensions_cover_every_pi_harness() {
+        let project = tempfile::tempdir().expect("project dir");
+        let project_dir = project.path().to_str().expect("utf8 path");
+
+        let ext_dir = project.path().join(".pi").join("extensions");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("workflow-memory.ts"), "legacy override").unwrap();
+        super::ensure_shared_pi_extensions(project_dir).expect("seed shared extensions");
+        assert!(!ext_dir.join("workflow-memory.ts").exists());
+        for file in super::SHARED_PI_EXTENSION_FILES {
+            assert!(
+                ext_dir.join(file).is_file(),
+                "{file} must be seeded for every Pi harness, native and pi-acp"
+            );
+        }
+        let transport = std::fs::read_to_string(ext_dir.join("tinfoil.ts"))
+            .expect("read seeded Tinfoil extension");
+        assert!(!transport.contains("__SCREENPIPE_PI_PACKAGE_JSON__"));
+        assert!(transport.contains("package.json"));
+        assert!(ext_dir.join("lib/tinfoil-transport.ts").is_file());
+        assert!(ext_dir.join("lib/glm-protocol.ts").is_file());
+        assert!(
+            super::SHARED_PI_EXTENSION_FILES.contains(&"context-usage.ts"),
+            "context-usage must stay in the shared set so pi-acp keeps the breakdown"
+        );
+        assert!(
+            super::SHARED_PI_EXTENSION_FILES.contains(&"context-pruning.ts"),
+            "context-pruning must stay in the shared set for native Pi and pi-acp"
+        );
+        let pruning = std::fs::read_to_string(ext_dir.join("context-pruning.ts"))
+            .expect("read seeded context-pruning extension");
+        assert!(pruning.contains("normalizeContextOverflowError"));
+        assert!(!pruning.contains("ctx.compact("));
     }
 }

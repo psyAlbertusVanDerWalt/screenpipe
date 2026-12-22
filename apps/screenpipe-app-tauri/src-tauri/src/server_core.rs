@@ -26,6 +26,7 @@ use screenpipe_engine::{
     start_power_manager_with_pref, start_sleep_monitor, RecordingConfig, ResourceTelemetryReporter,
     SCServer,
 };
+use tauri::Manager;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
@@ -56,8 +57,7 @@ pub struct ServerCore {
     /// Local API auth key — exposed to the frontend via Tauri command so
     /// localFetch can inject it synchronously (no async store race).
     pub local_api_key: Option<String>,
-    /// Runtime free-plan retention guard shared with the local HTTP API.
-    pub enforce_free_plan_retention: Arc<std::sync::atomic::AtomicBool>,
+    pub history_access: screenpipe_engine::history_access::HistoryAccessPolicy,
     /// Shutdown signal for the redaction reconciliation workers. Fired
     /// from `shutdown()` so the workers exit before the tokio runtime
     /// tears down — otherwise their in-flight sqlx queries (which use
@@ -73,9 +73,21 @@ pub struct ServerCore {
     external_memory_sync:
         Option<Arc<screenpipe_engine::external_memory_sync::ExternalMemorySyncScheduler>>,
     /// Tasks spawned by `start()` that would otherwise outlive the engine:
-    /// the HTTP serve task (whose `Server` owns a `db` clone + secret store)
-    /// and the HD meeting-event listeners. Aborted in `shutdown()`.
+    /// the HD meeting-event listeners and background monitors. Aborted in
+    /// `shutdown()`.
     owned_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Tells the HTTP serve loop to stop accepting and tear down every
+    /// connection task. Connection handlers hold clones of the router state
+    /// (db pool + secret store), so `shutdown()` must drain them *before*
+    /// closing the pools — otherwise surviving keep-alive/WebSocket
+    /// connections keep serving 500s from a dead generation.
+    http_shutdown: tokio::sync::watch::Sender<bool>,
+    /// The HTTP serve task. Resolves only once every connection task has
+    /// finished; `shutdown()` awaits it (bounded) after signaling above.
+    http_task: Option<tokio::task::JoinHandle<()>>,
+    /// Keeps this generation's runtime alive through shutdown, even after the
+    /// core is removed from RecordingState. Dropped last, after all resources.
+    _runtime_lifetime: tokio::sync::oneshot::Sender<()>,
 }
 
 /// Bind attempts before giving up on the HTTP port. Together with
@@ -87,6 +99,50 @@ const BIND_RETRY_DELAY: Duration = Duration::from_millis(500);
 const PORT_HOLDER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const OPENAI_COMPATIBLE_FAILURE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const OPENAI_COMPATIBLE_FAILURE_NOTIFICATION_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
+/// Preserve the ownership decision before rolling app logs can lose it.
+async fn prepare_database_startup(
+    data_dir: &std::path::Path,
+) -> Result<screenpipe_engine::cli::db::DatabaseStartupGuard, String> {
+    let generation = screenpipe_engine::cli::db::database_generation_diagnostic(data_dir);
+    match screenpipe_engine::cli::db::prepare_database_startup(data_dir).await {
+        Ok(guard) => {
+            if let Some(owner) = guard.reclaimed_owner() {
+                let after = screenpipe_engine::cli::db::database_generation_diagnostic(data_dir);
+                crate::recording::recovery_log::append(
+                    data_dir,
+                    "database_lock_reclaimed",
+                    &format!("{owner}; before=[{generation}]; after=[{after}]; outcome=startup_guard_acquired"),
+                );
+            }
+            Ok(guard)
+        }
+        Err(error) => {
+            let message = format!("Failed to initialize database: {error:#}");
+            crate::health::set_boot_error(&message);
+            crate::recording::recovery_log::append(
+                data_dir,
+                "database_startup_failed",
+                &format!("{message}; {generation}; outcome=recording_blocked"),
+            );
+            Err(message)
+        }
+    }
+}
+
+async fn initialize_frame_privacy_policy(
+    db: &DatabaseManager,
+    data_dir: &std::path::Path,
+) -> Result<(), String> {
+    if let Err(error) = db.set_frame_privacy_policy(&Default::default()).await {
+        let message = format!("Failed to initialize database frame privacy policy: {error}");
+        crate::health::set_boot_error(&message);
+        crate::recording::recovery_log::append(data_dir, "database_startup_failed", &message);
+        db.close().await;
+        return Err(message);
+    }
+    Ok(())
+}
 
 fn should_notify_openai_compatible_failure(
     previous_error_count: u64,
@@ -107,7 +163,9 @@ fn should_notify_openai_compatible_failure(
         && current_completed_count == previous_completed_count;
 
     (failed_request || repeated_empty_responses)
-        && last_notification.is_none_or(|last| now.duration_since(last) >= OPENAI_COMPATIBLE_FAILURE_NOTIFICATION_COOLDOWN)
+        && last_notification.is_none_or(|last| {
+            now.duration_since(last) >= OPENAI_COMPATIBLE_FAILURE_NOTIFICATION_COOLDOWN
+        })
 }
 
 fn monitor_openai_compatible_transcription_failures(
@@ -136,13 +194,7 @@ fn monitor_openai_compatible_transcription_failures(
                 last_notification,
                 now,
             ) {
-                crate::notifications::client::send_typed_with_priority(
-                    "OpenAI Compatible transcription is failing",
-                    "Screenpipe is still recording audio, but the endpoint is failing or returning empty transcripts, so new audio may not be searchable. Check Settings and run Test and enable again.",
-                    "system",
-                    Some(20_000),
-                    crate::notifications::store::NotificationPriority::High,
-                );
+                crate::notifications::client::send_typed_with_priority(crate::localization::ui_text("OpenAI Compatible transcription is failing"), crate::localization::ui_text("Screenpipe is still recording audio, but the endpoint is failing or returning empty transcripts, so new audio may not be searchable. Check Settings and run Test and enable again."), "system", Some(20_000), crate::notifications::store::NotificationPriority::High);
                 last_notification = Some(now);
             }
 
@@ -205,7 +257,7 @@ async fn identify_port_holder(port: u16) -> Option<String> {
         // netstat -ano → parse lines matching our exact port in LISTENING state.
         // We filter in Rust rather than piping through findstr because
         // `findstr :<port>` matches substrings (e.g. :3030 matches :30300).
-        let mut netstat = tokio::process::Command::new("netstat");
+        let mut netstat = screenpipe_core::no_window_command_async("netstat");
         netstat.args(["-ano"]).kill_on_drop(true);
         let output = tokio::time::timeout(PORT_HOLDER_LOOKUP_TIMEOUT, netstat.output())
             .await
@@ -215,7 +267,7 @@ async fn identify_port_holder(port: u16) -> Option<String> {
         let pid = parse_windows_listener_pid(&stdout, port)?;
 
         let pid_filter = format!("PID eq {}", pid);
-        let mut tasklist = tokio::process::Command::new("tasklist");
+        let mut tasklist = screenpipe_core::no_window_command_async("tasklist");
         tasklist
             .args(["/FI", pid_filter.as_str(), "/FO", "CSV", "/NH"])
             .kill_on_drop(true);
@@ -284,8 +336,8 @@ impl ServerCore {
     pub async fn start(
         config: &RecordingConfig,
         on_pipe_output: Option<screenpipe_core::pipes::OnPipeOutputLine>,
-        owned_browser: Option<
-            std::sync::Arc<screenpipe_connect::connections::browser::OwnedBrowser>,
+        chat_destination: Option<
+            screenpipe_core::agents::chat_destination::ChatDestinationDispatch,
         >,
         // App-scoped cloud-token handle. Outlives Server (which is recreated
         // on every recording restart) so a token pushed via `set_cloud_token`
@@ -294,7 +346,19 @@ impl ServerCore {
         // replaced with this Arc so all three observers (cloud_proxy.rs,
         // PiExecutor, the Tauri command writer) share one storage cell.
         cloud_token_handle: std::sync::Arc<arc_swap::ArcSwap<Option<String>>>,
+        history_access: screenpipe_engine::history_access::HistoryAccessPolicy,
+        app: &tauri::AppHandle,
+        runtime_lifetime: tokio::sync::oneshot::Sender<()>,
     ) -> Result<Self, String> {
+        screenpipe_engine::meeting_watcher::set_capture_stopped(true);
+        screenpipe_core::health_diagnostics::begin_startup(&config.data_dir);
+        screenpipe_core::health_diagnostics::configure_media_required(
+            !config.disable_audio
+                || !config.disable_snapshot_compaction
+                || (!config.disable_vision
+                    && config.hd_recording_default
+                        == screenpipe_engine::high_fps_controller::DefaultMode::Always),
+        );
         info!("Starting server core on port {}", config.port);
         crate::health::set_boot_phase("starting", Some("starting server"));
         let ai_gateway_url = crate::config::screenpipe_ai_gateway_url()?;
@@ -324,14 +388,45 @@ impl ServerCore {
         // --- Database ---
         let local_data_dir = config.data_dir.clone();
         let data_path = local_data_dir.join("data");
-        std::fs::create_dir_all(&data_path)
-            .map_err(|e| format!("Failed to create data dir: {}", e))?;
+        std::fs::create_dir_all(&data_path).map_err(|error| {
+            let message =
+                format!("Failed to initialize database: cannot access data directory: {error}");
+            crate::health::set_boot_error(&message);
+            message
+        })?;
 
-        let db_path = format!("{}/db.sqlite", local_data_dir.to_string_lossy());
+        // Recovery and fresh hybrid initialization happen before the database
+        // opens, and fresh initialization can take minutes on slower devices.
         crate::health::set_boot_phase(
             "migrating_database",
             Some("updating database — this may take several minutes on large installs"),
         );
+
+        screenpipe_db::storage::recover_interrupted_compaction(
+            &local_data_dir,
+            config.db_config.clone(),
+        )
+        .await
+        .map_err(|error| format!("Failed to restore storage after compaction: {error}"))?;
+        screenpipe_db::storage::recover_interrupted_migration(
+            &local_data_dir,
+            config.db_config.clone(),
+        )
+        .await
+        .map_err(|error| format!("Failed to resume storage after interruption: {error}"))?;
+        crate::db_relaunch::set_active_database(&local_data_dir);
+
+        // A crash during repair may leave the committed WAL archived separately
+        // from the main file. Reconcile the swap before ordinary DB diagnosis.
+        let startup_guard = prepare_database_startup(&local_data_dir).await?;
+        // Fresh startup may have published a new physical index. Recovery must
+        // follow that generation before any recording is admitted.
+        crate::db_relaunch::set_active_database(&local_data_dir);
+        let db_path =
+            screenpipe_db::storage::resolve_database_path(&local_data_dir.join("db.sqlite"))
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned();
 
         // DB init with bounded retry on lock contention.
         //
@@ -351,7 +446,7 @@ impl ServerCore {
         // immediately — retrying would just delay the user-visible error.
         const DB_LOCK_RETRY_DELAYS_SECS: &[u64] = &[0, 2, 5];
         let db = {
-            let mut last_err: Option<String> = None;
+            let mut first_err: Option<String> = None;
             let mut built = None;
             for (attempt_idx, delay) in DB_LOCK_RETRY_DELAYS_SECS.iter().enumerate() {
                 if *delay > 0 {
@@ -369,7 +464,10 @@ impl ServerCore {
                         break;
                     }
                     Err(e) => {
-                        let s = e.to_string();
+                        let s = format!(
+                            "operation=database_manager_init; {}",
+                            screenpipe_db::database_error_diagnostic(&e)
+                        );
                         let is_lock =
                             s.contains("database is locked") || s.contains("database is busy");
                         if is_lock && attempt_idx + 1 < DB_LOCK_RETRY_DELAYS_SECS.len() {
@@ -380,21 +478,20 @@ impl ServerCore {
                                 DB_LOCK_RETRY_DELAYS_SECS.len(),
                                 e
                             );
-                            last_err = Some(s);
+                            first_err.get_or_insert(s);
                             continue;
                         }
                         // Final failure — either non-lock error or exhausted retries
                         let msg = if is_lock {
                             format!(
-                                "Database is locked by another process (likely Spotlight, \
-                                 Time Machine, antivirus, or iCloud/OneDrive sync). After \
-                                 {} attempts the lock did not clear. Close backup/sync tools \
-                                 and relaunch. Underlying error: {}",
+                                "Database remained busy after {} startup attempts. The lock \
+                                 owner is unknown; recording recovery will retry. First \
+                                 retained failure: {}",
                                 DB_LOCK_RETRY_DELAYS_SECS.len(),
-                                e
+                                first_err.as_deref().unwrap_or(&s)
                             )
                         } else {
-                            format!("Failed to initialize database: {}", e)
+                            format!("Failed to initialize database: {s}")
                         };
                         crate::health::set_boot_error(&msg);
                         return Err(msg);
@@ -407,7 +504,7 @@ impl ServerCore {
                     // All attempts returned lock errors and we exhausted the loop.
                     // The branch above handles the last-attempt case, but defensively
                     // handle the case where the loop exited without a match.
-                    let e = last_err.unwrap_or_else(|| "unknown error".to_string());
+                    let e = first_err.unwrap_or_else(|| "unknown error".to_string());
                     let msg = format!(
                         "Database is locked — exhausted all {} retry attempts. {}",
                         DB_LOCK_RETRY_DELAYS_SECS.len(),
@@ -419,6 +516,31 @@ impl ServerCore {
             }
         };
         info!("Database initialized at {}", db_path);
+        db.configure_release(&screenpipe_db::privacy_release::ReleasePolicy {
+            identity: format!(
+                "pii-release-v1:{}:{}:{:?}:{:?}:{}",
+                screenpipe_redact::release_model_identity(),
+                config.pii_backend,
+                config.pii_redaction_labels,
+                config.pii_redaction_columns,
+                config.pii_redaction_pseudonyms
+            ),
+            text: config.require_pii_completion && config.async_pii_redaction,
+            images: config.require_pii_completion && config.async_image_pii_redaction,
+        })
+        .await
+        .map_err(|e| format!("Cannot configure privacy release policy: {e}"))?;
+
+        // Finish fallible database setup before sharing the owner with pipes,
+        // HTTP, or background workers. A failure must close this generation.
+        if !config.async_pii_redaction {
+            initialize_frame_privacy_policy(&db, &local_data_dir).await?;
+        }
+
+        // A pending update may interrupt database recovery, but must exclude
+        // native model initialization until the old process exits. Retain the
+        // read guard through all remaining startup work, including errors.
+        let _native_startup = crate::update_restart::RESTART_SAFETY.native_startup().await;
 
         // --- Audio devices + manager (built but NOT started) ---
         let audio_devices = if config.disable_audio {
@@ -462,11 +584,16 @@ impl ServerCore {
             .openai_compatible_config(openai_compatible_config);
 
         crate::health::set_boot_phase("building_audio", Some("starting audio pipeline"));
-        let mut audio_manager = audio_manager_builder.build(db.clone()).await.map_err(|e| {
-            let msg = format!("Failed to build audio manager: {}", e);
-            crate::health::set_boot_error(&msg);
-            msg
-        })?;
+        let mut audio_manager = match audio_manager_builder.build(db.clone()).await {
+            Ok(manager) => manager,
+            Err(error) => {
+                let msg = format!("Failed to build audio manager: {error}");
+                crate::health::set_boot_error(&msg);
+                db.close().await;
+                screenpipe_secrets::close_all_secret_pools().await;
+                return Err(msg);
+            }
+        };
 
         // Wire audio → hot cache (only the timeline reads this cache, so skip
         // the per-transcript buffering when the timeline is disabled).
@@ -500,7 +627,7 @@ impl ServerCore {
         let audio_manager = Arc::new(audio_manager);
 
         // --- Shared state ---
-        let vision_metrics = Arc::new(screenpipe_screen::PipelineMetrics::new());
+        let vision_metrics = app.state::<crate::recording::RecordingState>().vision_metrics.clone();
 
         let initial_power_pref = config
             .power_mode
@@ -513,7 +640,9 @@ impl ServerCore {
             })
             .unwrap_or_default();
         let power_manager = start_power_manager_with_pref(initial_power_pref);
-        if let Err(e) = screenpipe_engine::power::set_keep_awake(config.keep_computer_awake) {
+        if let Err(e) =
+            screenpipe_engine::power::set_keep_awake_async(config.keep_computer_awake).await
+        {
             warn!("failed to apply keep-awake setting: {}", e);
         }
 
@@ -521,7 +650,10 @@ impl ServerCore {
 
         // --- Resource + sleep monitors (long-lived) ---
         let resource_reporter = ResourceTelemetryReporter::new(config.analytics_enabled);
-        resource_reporter.start_monitoring(Duration::from_secs(30), Some(Duration::from_secs(60)));
+        resource_reporter.start_monitoring(
+            Duration::from_secs(30),
+            Some(screenpipe_engine::telemetry_reporting::RESOURCE_DIAGNOSTIC_REPORT_INTERVAL),
+        );
         start_sleep_monitor();
 
         // --- HTTP server ---
@@ -535,6 +667,15 @@ impl ServerCore {
             config.use_pii_removal,
             config.video_quality.clone(),
         );
+        let diagnostic_shutdown = resource_reporter.shutdown_handle();
+        server.diagnostic_shutdown = diagnostic_shutdown.clone();
+        server.diagnostic_report_interval =
+            screenpipe_engine::telemetry_reporting::DESKTOP_DIAGNOSTIC_REPORT_INTERVAL;
+        server.workflow_catalog_dir = app
+            .path()
+            .app_local_data_dir()
+            .ok()
+            .map(|dir| dir.join("workflows"));
         server.vision_metrics = vision_metrics.clone();
         server.audio_metrics = audio_manager.metrics.clone();
         server.hot_frame_cache = Some(hot_frame_cache.clone());
@@ -543,11 +684,6 @@ impl ServerCore {
         server.manual_meeting = Some(manual_meeting.clone());
         server.api_auth = config.api_auth;
         server.api_auth_key = config.api_auth_key.clone();
-        server.enforce_free_plan_retention.store(
-            config.enforce_free_plan_retention,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        let enforce_free_plan_retention = server.enforce_free_plan_retention.clone();
         // Cloud JWT for /v1/chat/completions proxy. config.user_id carries
         // the Clerk JWT (despite the name — see line 96 where the same value
         // is used as the cloud transcription bearer). Pi's bash deliberately
@@ -561,6 +697,7 @@ impl ServerCore {
         // restart — paying users who signed in after the sidecar started got
         // anonymous-tier 403s on every Sonnet/Opus pipe.
         server.cloud_token = cloud_token_handle.clone();
+        server.history_access = history_access.clone();
         // Seed the shared cell from persisted settings, but ONLY when empty
         // — if `set_cloud_token` has already pushed a fresher value (e.g. the
         // user signed in between sidecar boots), don't clobber it with the
@@ -573,7 +710,6 @@ impl ServerCore {
                 }
             }
         }
-        server.owned_browser = owned_browser;
 
         // Handles to the background schedulers created below, kept on Self so
         // `shutdown()` can stop them (they hold DB / secret-pool references).
@@ -672,6 +808,7 @@ impl ServerCore {
         // so a fresh sign-in or sign-out takes effect on the very next pipe
         // run without restarting the engine.
         let cloud_token_handle = server.cloud_token.clone();
+        let acp_gateway_url = ai_gateway_url.clone();
         let pi_executor = Arc::new(
             screenpipe_core::agents::pi::PiExecutor::with_shared_user_token(
                 cloud_token_handle.clone(),
@@ -684,6 +821,25 @@ impl ServerCore {
             Arc<dyn screenpipe_core::agents::AgentExecutor>,
         > = std::collections::HashMap::new();
         agent_executors.insert("pi".to_string(), pi_executor.clone());
+        agent_executors.insert(
+            "acp".to_string(),
+            Arc::new(
+                screenpipe_core::agents::acp::AcpExecutor::with_shared_user_token(
+                    cloud_token_handle.clone(),
+                    acp_gateway_url,
+                    config.port,
+                    config.api_auth_key.clone(),
+                ),
+            ),
+        );
+        let cloud_agent_executor = Arc::new(
+            screenpipe_core::agents::cloud::CloudAgentExecutor::new(
+                config.port,
+                config.api_auth_key.clone(),
+            )
+            .with_secret_store(server.secret_store.clone()),
+        );
+        agent_executors.insert("cloud-agent".to_string(), cloud_agent_executor);
 
         let pipe_store: Option<Arc<dyn screenpipe_core::pipes::PipeStore>> = Some(Arc::new(
             screenpipe_engine::pipe_store::SqlitePipeStore::new(db.clone()),
@@ -695,9 +851,25 @@ impl ServerCore {
             pipe_store,
             config.port,
         );
-        pipe_manager.set_scheduler_run_guard(Arc::new(|| {
-            crate::headless::scheduled_pipe_skip_reason()
-        }));
+        let runner_asset = "assets/workflow-mastra-runner.js";
+        let runner = app
+            .path()
+            .resolve(runner_asset, tauri::path::BaseDirectory::Resource);
+        // An unbundled native development build uses the same generated asset.
+        #[cfg(debug_assertions)]
+        let runner = runner.map(|path| {
+            if path.is_file() {
+                path
+            } else {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(runner_asset)
+            }
+        });
+        match runner {
+            Ok(path) => pipe_manager.set_bundled_workflow_runner(path),
+            Err(error) => warn!("could not resolve bundled Mastra workflow runner: {error}"),
+        }
+        pipe_manager
+            .set_scheduler_run_guard(Arc::new(|| crate::headless::scheduled_pipe_skip_reason()));
         pipe_manager.set_max_non_template_pipes(config.max_non_template_pipes);
         let mcp_session_access =
             screenpipe_core::pipes::mcp_access::McpSessionAccessRegistry::new();
@@ -714,21 +886,27 @@ impl ServerCore {
         if let Some(cb) = on_pipe_output {
             pipe_manager.set_on_output_line(cb);
         }
+        if let Some(dispatch) = chat_destination {
+            pipe_manager.set_chat_destination_dispatch(dispatch);
+        }
+        // Give scheduled runs the same Live View target authority the foreground
+        // refresh button sends, so a Pipe feeding several dashboards refreshes
+        // all of them instead of leaving the ones it skipped stale until a
+        // manual click.
+        {
+            let screenpipe_dir_for_live_views = config.data_dir.clone();
+            pipe_manager.set_scheduled_run_context(Arc::new(move |pipe_name: &str| {
+                screenpipe_engine::live_views::scheduled_live_view_run_context_for_dir(
+                    &screenpipe_dir_for_live_views,
+                    pipe_name,
+                    chrono::Local::now(),
+                )
+                .map(|context| screenpipe_engine::pipes_api::format_run_context(&context))
+            }));
+        }
         // Inject local API key so pipe subprocesses can authenticate to localhost
         if config.api_auth {
             pipe_manager.set_local_api_key(config.api_auth_key.clone());
-        }
-        {
-            let secret_store_for_check = server.secret_store.clone();
-            let screenpipe_dir_for_check = config.data_dir.clone();
-            pipe_manager.set_connection_check(Arc::new(move |required| {
-                let ss = secret_store_for_check.clone();
-                let dir = screenpipe_dir_for_check.clone();
-                Box::pin(async move {
-                    screenpipe_connect::missing_pipe_connections(ss.as_deref(), &dir, &required)
-                        .await
-                })
-            }));
         }
         pipe_manager.install_builtin_pipes().ok();
         if let Err(e) = pipe_manager.load_pipes().await {
@@ -936,6 +1114,8 @@ impl ServerCore {
                     format!("failed to bind port {}: {}", config.port, e)
                 };
                 crate::health::set_boot_error(&msg);
+                db.close().await;
+                screenpipe_secrets::close_all_secret_pools().await;
                 return Err(msg);
             }
         };
@@ -952,27 +1132,49 @@ impl ServerCore {
                 let msg = format!("failed to construct local API router: {error}");
                 crate::health::set_boot_error(&msg);
                 crate::health::set_recording_status(crate::health::RecordingStatus::Error);
+                db.close().await;
+                screenpipe_secrets::close_all_secret_pools().await;
                 return Err(msg);
             }
         };
 
+        // Startup reconciliation excludes offline maintenance until the
+        // existing offline check can observe the validated, bound listener.
+        drop(startup_guard);
+
         let vision_manager_handle = server.vision_manager.clone();
 
-        // Start serving in background. The handle is kept on Self and aborted
-        // in `shutdown()`: the Router state owns a `db` clone + the secret
-        // store, so a task that outlives the engine restart keeps old SQLite
-        // connections (and the shared -shm WAL-index) alive — the core of the
-        // 2026-07-02 unrecoverable-522 wedge. Aborting also frees the listener
-        // so the next spawn can rebind the port.
+        // Start serving in background. The Router state owns a `db` clone +
+        // the secret store, so the serve loop must not outlive the engine:
+        // `shutdown()` fires `http_shutdown` and awaits this task, which
+        // returns only after every connection task is gone. Draining (rather
+        // than aborting the accept loop) is what guarantees no keep-alive or
+        // WebSocket handler still reaches the pools once they close — the
+        // core of both the 2026-07-02 unrecoverable-522 wedge and the
+        // Windows closed-pool-while-serving zombie (2026-08-04 report).
+        // Returning also frees the listener so the next spawn can rebind.
         let server_addr = SocketAddr::new(IpAddr::V4(config.listen_address), config.port);
-        owned_tasks.push(tokio::spawn(async move {
-            let outcome = AssertUnwindSafe(SCServer::serve_router_with_listener(
+        let (http_shutdown, http_shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_requested = http_shutdown_rx.clone();
+        let http_task = tokio::spawn(async move {
+            let mut shutdown_rx = http_shutdown_rx;
+            let outcome = AssertUnwindSafe(SCServer::serve_router_with_listener_graceful(
                 server_addr,
                 listener,
                 router,
+                async move {
+                    // Err means the sender dropped, which only happens when
+                    // the whole ServerCore is gone — treat as shutdown.
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                    diagnostic_shutdown.flush().await;
+                },
             ))
             .catch_unwind()
             .await;
+            if *shutdown_requested.borrow() {
+                info!("local API server drained after shutdown request");
+                return;
+            }
             let message = match outcome {
                 Ok(Ok(())) => "local API server stopped unexpectedly".to_string(),
                 Ok(Err(error)) => format!("local API server failed: {error}"),
@@ -981,7 +1183,7 @@ impl ServerCore {
             error!("{message}");
             crate::health::set_boot_error(&message);
             crate::health::set_recording_status(crate::health::RecordingStatus::Error);
-        }));
+        });
 
         info!("Server core started successfully");
         crate::health::set_boot_phase("ready", None);
@@ -1005,25 +1207,17 @@ impl ServerCore {
         // The single `pii_backend` config flag selects the inner
         // adapter for BOTH modalities:
         //   - "local"   → on-device ONNX models for both text and image
-        //   - "tinfoil" → confidential-compute enclave (H200) for both
+        //   - "nitro" → attested Google Confidential Space workload for both
         let backend = config.pii_backend.as_str();
-        let use_tinfoil = matches!(backend, "tinfoil" | "cloud" | "enclave");
+        let use_nitro = screenpipe_redact::adapters::nitro::is_cloud_backend(backend);
 
         // User-selected redaction classes (the `piiRedactionLabels`
         // setting, default ["secret"]). Local adapters return spans and
         // we filter client-side via the text/image policies built from
-        // this list; the tinfoil adapters forward the raw list so the
+        // this list; the nitro adapters forward the raw list so the
         // enclave filters server-side. `secret` is always included
         // regardless (see screenpipe_redact::parse_allow_list).
         let pii_labels = config.pii_redaction_labels.clone();
-
-        // Cloud Clerk JWT — same token used for the cloud transcription
-        // bearer (see line 96). Tinfoil's enclave is on the screenpipe
-        // cloud auth boundary, so the user's signed-in token is what
-        // authenticates redactor requests. Without this the worker logs
-        // "no api key — requests will be un-authenticated" on every
-        // restart even when the user is signed in.
-        let tinfoil_api_key = config.user_id.clone().filter(|s| !s.is_empty());
 
         // One shutdown signal, shared across both worker spawn paths and
         // stored on Self for `shutdown()` to fire on app quit.
@@ -1063,14 +1257,14 @@ impl ServerCore {
                     placeholder,
                     cfg,
                 )
-                    .spawn_with_shutdown(redact_shutdown.clone());
+                .spawn_with_shutdown(redact_shutdown.clone());
             }
         }
 
         if config.async_pii_redaction {
+            use screenpipe_redact::adapters::nitro::{NitroConfig, NitroRedactor};
             use screenpipe_redact::adapters::onnx::{OnnxConfig, OnnxRedactor};
             use screenpipe_redact::adapters::opf::{OpfAdapter, OpfConfig};
-            use screenpipe_redact::adapters::tinfoil::{TinfoilConfig, TinfoilRedactor};
             use screenpipe_redact::pipeline::{Pipeline, PipelineConfig};
             use screenpipe_redact::worker::{Worker, WorkerConfig, ALL_TARGET_TABLES};
             use screenpipe_redact::Pseudonymizer;
@@ -1080,7 +1274,7 @@ impl ServerCore {
             // Consistent-pseudonym tokens (issue #4206), opt-in. Loads (or
             // creates on first run) the per-install key under the data dir.
             // On any IO error we log and fall back to static `[LABEL]`
-            // tags. No effect on the tinfoil backend (span-less output).
+            // tags. No effect on the nitro backend (span-less output).
             let pseudonymizer: Option<Arc<Pseudonymizer>> = if config.pii_redaction_pseudonyms {
                 match Pseudonymizer::load_or_create(&config.data_dir) {
                     Ok(p) => {
@@ -1105,7 +1299,7 @@ impl ServerCore {
             //                 huggingface.co/screenpipe/pii-text-redactor
             //                 in the background; until the download
             //                 finishes the worker runs regex-only.
-            //   - "tinfoil" → Tinfoil confidential-compute enclave.
+            //   - "nitro" → Google Confidential Space.
             //
             // The worker is destructive-only: it overwrites the source
             // columns (`text` / `transcription` / `text_content` /
@@ -1113,17 +1307,15 @@ impl ServerCore {
             // `*_redacted_at`. That's what the user-facing "AI PII
             // removal" toggle means. The 20260507 migration drops the
             // dead duplicate columns the old non-destructive mode used.
-            if use_tinfoil {
-                let ai: Arc<dyn Redactor> = Arc::new(TinfoilRedactor::new(TinfoilConfig {
-                    api_key: tinfoil_api_key.clone(),
+            if use_nitro {
+                let ai: Arc<dyn Redactor> = Arc::new(NitroRedactor::new(NitroConfig {
                     labels: pii_labels.clone(),
                     ..Default::default()
                 }));
                 info!(
                     model = ai.name(),
                     version = ai.version(),
-                    has_api_key = tinfoil_api_key.is_some(),
-                    "starting async text-PII reconciliation worker (backend=tinfoil)"
+                    "starting async text-PII reconciliation worker (backend=gcp)"
                 );
                 let pipeline = Pipeline::regex_then_ai(
                     ai,
@@ -1134,6 +1326,7 @@ impl ServerCore {
                 )
                 .with_pseudonyms(pseudonymizer.clone());
                 let pipeline_arc = Arc::new(pipeline) as Arc<dyn Redactor>;
+                screenpipe_engine::privacy_filter::set_global_local_redactor(None);
                 let cfg = WorkerConfig {
                     tables: ALL_TARGET_TABLES.to_vec(),
                     ..Default::default()
@@ -1144,14 +1337,16 @@ impl ServerCore {
                     pipeline_arc,
                     cfg,
                 )
-                    .with_database_error_hook(redact_database_error_hook.clone())
-                    .spawn_with_shutdown(redact_shutdown.clone());
+                .with_frame_storage(Arc::clone(&db))
+                .with_database_error_hook(redact_database_error_hook.clone())
+                .spawn_with_shutdown(redact_shutdown.clone());
             } else {
                 // Local mode: spawn the download+load off the boot path
                 // so a slow first-run HF pull doesn't block the app
                 // launch. The worker is created inside the spawned
                 // task once the model is ready.
                 let pool = db.pool.clone();
+                let frame_storage_db = Arc::clone(&db);
                 let writer = db.coordinated_writer();
                 let shutdown = redact_shutdown.clone();
                 let labels = pii_labels.clone();
@@ -1159,6 +1354,10 @@ impl ServerCore {
                 let database_error_hook = redact_database_error_hook.clone();
                 tokio::spawn(async move {
                     let policy = TextRedactionPolicy::from_labels(&labels);
+                    tokio::select! {
+                        _ = shutdown.notified() => return,
+                        _ = screenpipe_core::background_work::wait_until_resumed() => {}
+                    }
                     // Prefer the local ONNX text redactor (~278 MB INT8,
                     // sub-10 ms p50, gets CoreML on macOS / DirectML on
                     // Windows / CPU on Linux via the redact-onnx-* CI
@@ -1215,7 +1414,7 @@ impl ServerCore {
                                     warn!(
                                         "couldn't load OPF redactor either ({e}); running \
                                          text-PII worker in regex-only mode. Switch backend \
-                                         to 'tinfoil' in Settings → Privacy → AI PII removal \
+                                         to Cloud in Settings → Privacy → AI PII removal \
                                          to use the cloud enclave instead."
                                     );
                                     Pipeline::regex_only_with_policy(policy.clone())
@@ -1225,16 +1424,23 @@ impl ServerCore {
                     };
                     // Opt-in pseudonym tokens (no-op when None).
                     let pipeline = pipeline.with_pseudonyms(pseudonymizer);
+                    let search_filter_arc =
+                        Arc::new(pipeline.with_all_pii_policy()) as Arc<dyn Redactor>;
                     let pipeline_arc = Arc::new(pipeline) as Arc<dyn Redactor>;
+                    screenpipe_engine::privacy_filter::set_global_local_redactor(Some(
+                        search_filter_arc,
+                    ));
                     let cfg = WorkerConfig {
-                        // Local inference is CPU-bound. Keep bursts short so
-                        // the adaptive whole-process 30% controller can react
-                        // quickly; cloud/enclave batching remains at 16.
-                        batch_size: 4,
+                        // Keep 16 as the throughput ceiling. The worker starts
+                        // each table at four rows and adapts toward a 250 ms
+                        // work slice, while the whole-process governor still
+                        // enforces the sustained 30% CPU budget.
+                        batch_size: 16,
                         tables: ALL_TARGET_TABLES.to_vec(),
                         ..Default::default()
                     };
                     let _ = Worker::new_with_writer(pool, writer, pipeline_arc, cfg)
+                        .with_frame_storage(frame_storage_db)
                         .with_database_error_hook(database_error_hook)
                         .spawn_with_shutdown(shutdown);
                 });
@@ -1242,27 +1448,23 @@ impl ServerCore {
         }
 
         if config.async_image_pii_redaction {
+            use screenpipe_redact::adapters::nitro_image::{NitroImageConfig, NitroImageRedactor};
             use screenpipe_redact::adapters::rfdetr::{RfdetrConfig, RfdetrRedactor};
-            use screenpipe_redact::adapters::tinfoil_image::{
-                TinfoilImageConfig, TinfoilImageRedactor,
-            };
             use screenpipe_redact::image::worker::{ImageWorker, ImageWorkerConfig};
             use screenpipe_redact::ImageRedactionPolicy;
             use screenpipe_redact::ImageRedactor;
 
             let pool = db.pool.clone();
             let writer = db.coordinated_writer();
-            if use_tinfoil {
-                let detector = Arc::new(TinfoilImageRedactor::new(TinfoilImageConfig {
-                    api_key: tinfoil_api_key.clone(),
+            if use_nitro {
+                let detector = Arc::new(NitroImageRedactor::new(NitroImageConfig {
                     labels: pii_labels.clone(),
                     ..Default::default()
                 })) as Arc<dyn ImageRedactor>;
                 info!(
                     model = detector.name(),
                     version = detector.version(),
-                    has_api_key = tinfoil_api_key.is_some(),
-                    "starting async image-PII worker (backend=tinfoil)"
+                    "starting async image-PII worker (backend=gcp)"
                 );
                 let _ = ImageWorker::new_with_writer(
                     pool,
@@ -1273,18 +1475,24 @@ impl ServerCore {
                         ..Default::default()
                     },
                 )
+                .with_release_storage(Arc::clone(&db))
                 .with_database_error_hook(redact_database_error_hook.clone())
                 .spawn_with_shutdown(redact_shutdown.clone());
             } else {
-                // Local mode: rfdetr ONNX. First-run downloads ~108 MB
-                // from huggingface.co/screenpipe/pii-image-redactor and
-                // verifies SHA-256 before landing in ~/.screenpipe/models/.
-                // The concrete model name + version are logged once it
-                // loads, so they never drift on a model bump.
+                // Local mode: V5 rfdetr_v130a + pii_role_fusion_v4 ONNX.
+                // First-run downloads ~36.8 MiB HTTP gzip from the pinned
+                // public mirror and verifies SHA-256 before atomic rename
+                // into ~/.screenpipe/models/. The concrete model name +
+                // version are logged once loaded.
                 let shutdown = redact_shutdown.clone();
+                let image_release_db = Arc::clone(&db);
                 let labels = pii_labels.clone();
                 let database_error_hook = redact_database_error_hook.clone();
                 tokio::spawn(async move {
+                    tokio::select! {
+                        _ = shutdown.notified() => return,
+                        _ = screenpipe_core::background_work::wait_until_resumed() => {}
+                    }
                     match RfdetrRedactor::load_or_download(RfdetrConfig::default()).await {
                         Ok(detector) => {
                             info!(
@@ -1302,13 +1510,14 @@ impl ServerCore {
                                     ..Default::default()
                                 },
                             )
+                            .with_release_storage(image_release_db)
                             .with_database_error_hook(database_error_hook)
                             .spawn_with_shutdown(shutdown);
                         }
                         Err(e) => {
                             warn!(
                                 "image-PII (local) enabled but couldn't load local rfdetr image \
-                                 model; skipping: {e}. switch to backend=tinfoil in Settings to \
+                                 model; skipping: {e}. switch to Cloud in Settings to \
                                  use the cloud enclave instead."
                             );
                         }
@@ -1331,16 +1540,19 @@ impl ServerCore {
             data_path,
             port: config.port,
             local_api_key: config.api_auth_key.clone(),
-            enforce_free_plan_retention,
+            history_access,
             redact_shutdown,
             oauth_refresher: oauth_refresher_handle,
             external_memory_sync: external_memory_sync_handle,
             owned_tasks,
+            http_shutdown,
+            http_task: Some(http_task),
+            _runtime_lifetime: runtime_lifetime,
         })
     }
 
-    /// Shut down the server core. Called only on app quit.
-    pub async fn shutdown(self) {
+    /// Shut down the server core before quit, restart, or storage migration.
+    pub async fn shutdown(mut self) {
         info!("Shutting down server core");
         screenpipe_connect::mdns::shutdown();
 
@@ -1374,8 +1586,27 @@ impl ServerCore {
             sync.stop();
         }
 
-        // Abort the HTTP serve task (its `Server` owns a db clone + secret
-        // store and the bound listener) and the HD meeting-event listeners.
+        // Drain the HTTP server before the pools close below: the serve loop
+        // stops accepting, then aborts + awaits every connection task, so no
+        // keep-alive or WebSocket handler still holds a clone of the db pool
+        // or secret store when `db.close()` runs. Without this, surviving
+        // connections keep answering on the port with closed pools — the
+        // Windows "Screenpipe isn't reachable" zombie (2026-08-04 report).
+        // Bounded so a wedged connection task can't hang app quit (the quit
+        // path budgets 5s total, the DB-wedge path 15s).
+        let _ = self.http_shutdown.send(true);
+        if let Some(http_task) = self.http_task.take() {
+            let abort_handle = http_task.abort_handle();
+            match tokio::time::timeout(Duration::from_secs(3), http_task).await {
+                Ok(_) => info!("HTTP server drained: no connection task outlives the pools"),
+                Err(_) => {
+                    warn!("HTTP server drain timed out after 3s; aborting serve task");
+                    abort_handle.abort();
+                }
+            }
+        }
+
+        // Abort the HD meeting-event listeners and background monitors.
         for task in &self.owned_tasks {
             task.abort();
         }
@@ -1404,6 +1635,266 @@ impl ServerCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_storage_failure_survives_restart_and_support_redaction() {
+        let root = tempfile::tempdir().unwrap();
+        // Prevent the fresh initializer from creating its generation directory.
+        std::fs::write(root.path().join("storage"), b"not a directory").unwrap();
+        let error = match prepare_database_startup(root.path()).await {
+            Ok(_) => panic!("initialization unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(error.contains("failed to initialize new history storage"));
+        assert!(error.contains("os error"));
+        assert!(!root.path().join("storage.json").exists());
+        assert!(!root.path().join("db.sqlite").exists());
+
+        std::fs::remove_file(root.path().join("storage")).unwrap();
+        let _restarted = prepare_database_startup(root.path()).await.unwrap();
+        assert!(root.path().join("storage.json").exists());
+        for day in 1..=7 {
+            std::fs::write(
+                root.path()
+                    .join(format!("screenpipe-app.2026-10-{day:02}.log")),
+                "app restarted\n",
+            )
+            .unwrap();
+        }
+        let report =
+            crate::diagnostic_logs::collect_redacted_from_dirs(&[root.path().to_path_buf()])
+                .await
+                .unwrap();
+        assert!(report.contains("database_startup_failed"));
+        assert!(report.contains("failed to initialize new history storage"));
+        assert!(
+            report.contains(&error),
+            "support must retain the originating OS error"
+        );
+        assert!(report.contains("outcome=recording_blocked"));
+    }
+
+    #[tokio::test]
+    async fn failed_privacy_setup_releases_owner_and_preserves_recordings() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DatabaseManager::new_hybrid(root.path(), Default::default(), Default::default())
+                .await
+                .unwrap(),
+        );
+        db.insert_audio_chunk("before-privacy-startup-failure.wav", None)
+            .await
+            .unwrap();
+        db.execute_raw_sql_write("UPDATE storage_metadata SET policy='previous-policy'")
+            .await
+            .unwrap();
+        db.execute_raw_sql_write("CREATE TRIGGER reject_privacy_setup BEFORE UPDATE ON storage_metadata BEGIN SELECT RAISE(ABORT, 'privacy setup unavailable; contact=private-person@example.com'); END").await.unwrap();
+
+        let error = initialize_frame_privacy_policy(&db, root.path())
+            .await
+            .unwrap_err();
+        assert!(error.contains("privacy setup unavailable"));
+        assert!(db.pool.is_closed());
+        assert!(crate::db_relaunch::is_db_shaped(&error));
+        // Retain the old Arc, just as pipe callbacks may do. Reopening must
+        // depend on completed close, not the last Arc being dropped.
+        let reopened = DatabaseManager::new(
+            root.path().join("db.sqlite").to_str().unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        reopened
+            .execute_raw_sql_write("DROP TRIGGER reject_privacy_setup")
+            .await
+            .unwrap();
+        initialize_frame_privacy_policy(&reopened, root.path())
+            .await
+            .unwrap();
+        reopened
+            .insert_audio_chunk("after-privacy-startup-failure.wav", None)
+            .await
+            .unwrap();
+        assert!(reopened
+            .find_audio_chunk_id("before-privacy-startup-failure.wav")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(reopened
+            .find_audio_chunk_id("after-privacy-startup-failure.wav")
+            .await
+            .unwrap()
+            .is_some());
+        reopened.close().await;
+        crate::recording::recovery_log::append(
+            root.path(),
+            "engine_started",
+            "database reopened after privacy setup retry",
+        );
+
+        for day in 1..=7 {
+            std::fs::write(
+                root.path()
+                    .join(format!("screenpipe-app.2026-09-{day:02}.log")),
+                "app restarted\n",
+            )
+            .unwrap();
+        }
+        let report =
+            crate::diagnostic_logs::collect_redacted_from_dirs(&[root.path().to_path_buf()])
+                .await
+                .unwrap();
+        assert!(report.contains("database_startup_failed"));
+        assert!(report.contains("privacy setup unavailable"));
+        assert!(report.contains("database reopened after privacy setup retry"));
+        assert!(!report.contains("private-person@example.com"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn recovery_lock_decision_survives_restart_and_support_redaction() {
+        const CHILD_ROOT: &str = "SCREENPIPE_TEST_FOREIGN_LOCK_RESTART";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let error = prepare_database_startup(std::path::Path::new(&root))
+                .await
+                .err()
+                .unwrap();
+            assert!(error.contains("liveness=unverified"));
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::new_hybrid(root.path(), Default::default(), Default::default())
+            .await
+            .unwrap();
+        db.insert_audio_chunk("before-owner-recovery.wav", None)
+            .await
+            .unwrap();
+        db.close().await;
+        let live =
+            screenpipe_db::storage::resolve_database_path(&root.path().join("db.sqlite")).unwrap();
+        let generation = screenpipe_db::sqlite_file_identity(&live).unwrap();
+        let old_bytes = std::fs::read(&live).unwrap();
+
+        let lock = root.path().join(".db_recovery.lock");
+        let guard = prepare_database_startup(root.path()).await.unwrap();
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&lock).unwrap()).unwrap();
+        let host_id = payload["host_id"]
+            .as_str()
+            .expect("native macOS owner identity")
+            .to_string();
+        drop(guard);
+        payload["host"] = "previous-host-name".into();
+        payload["op"] = "database startup contact=private-person@example.com".into();
+
+        // An old lock lacking native identity cannot be silently upgraded to
+        // proof that this is a renamed host.
+        payload.as_object_mut().unwrap().remove("host_id");
+        std::fs::write(&lock, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert!(prepare_database_startup(root.path())
+            .await
+            .err()
+            .unwrap()
+            .contains("host_identity=legacy"));
+        payload["host_id"] = host_id.clone().into();
+        std::fs::write(&lock, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert!(prepare_database_startup(root.path())
+            .await
+            .err()
+            .unwrap()
+            .contains("liveness=alive"));
+
+        // Restart while the owner is remote: never reinterpret a local PID
+        // as remote liveness, and leave the lock and database bytes intact.
+        payload["host_id"] = "remote-machine".into();
+        payload["pid"] = i32::MAX.into();
+        let remote_lock = serde_json::to_vec(&payload).unwrap();
+        std::fs::write(&lock, &remote_lock).unwrap();
+        for _ in 0..2 {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server_core::tests::recovery_lock_decision_survives_restart_and_support_redaction", "--nocapture"])
+                .env(CHILD_ROOT, root.path())
+                .status().unwrap();
+            assert!(status.success());
+            assert_eq!(std::fs::read(&lock).unwrap(), remote_lock);
+            assert_eq!(std::fs::read(&live).unwrap(), old_bytes);
+        }
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "no_such_test"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        payload["host_id"] = host_id.clone().into();
+        payload["pid"] = child.id().into();
+        std::fs::write(&lock, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let guard = prepare_database_startup(root.path()).await.unwrap();
+        assert!(guard.reclaimed_owner().unwrap().contains("liveness=dead"));
+        assert_eq!(
+            screenpipe_db::sqlite_file_identity(&live).unwrap(),
+            generation
+        );
+        let reopened = DatabaseManager::new(
+            root.path().join("db.sqlite").to_str().unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        reopened
+            .insert_audio_chunk("after-owner-recovery.wav", None)
+            .await
+            .unwrap();
+        reopened.close().await;
+        drop(guard);
+        // Prove committed old/new captures after another close/reopen.
+        let _guard = prepare_database_startup(root.path()).await.unwrap();
+        let reopened = DatabaseManager::new(
+            root.path().join("db.sqlite").to_str().unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        for file in ["before-owner-recovery.wav", "after-owner-recovery.wav"] {
+            assert!(reopened.find_audio_chunk_id(file).await.unwrap().is_some());
+        }
+        reopened.close().await;
+        crate::recording::recovery_log::append(
+            root.path(),
+            "engine_started",
+            "database reopened after owner recovery",
+        );
+        for day in 1..=7 {
+            std::fs::write(
+                root.path()
+                    .join(format!("screenpipe-app.2026-09-{day:02}.log")),
+                "noisy rolling log\n".repeat(9000),
+            )
+            .unwrap();
+        }
+        let report =
+            crate::diagnostic_logs::collect_redacted_from_dirs(&[root.path().to_path_buf()])
+                .await
+                .unwrap();
+        for expected in [
+            "host_identity=legacy",
+            "host_identity=mismatch",
+            "liveness=unverified",
+            "liveness=alive",
+            "hostname_matches=false",
+            "liveness=dead",
+            "generation=",
+            "outcome=recording_blocked",
+            "outcome=startup_guard_acquired",
+            "database_lock_reclaimed",
+            "database reopened after owner recovery",
+        ] {
+            assert!(report.contains(expected), "missing {expected}: {report}");
+        }
+        assert!(!report.contains("private-person@example.com"));
+        assert!(!report.contains(&host_id));
+        assert!(!report.contains("previous-host-name"));
+    }
 
     fn localhost(port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
@@ -1475,10 +1966,18 @@ mod tests {
     #[test]
     fn openai_compatible_failure_notifications_are_rate_limited() {
         let now = Instant::now();
-        assert!(should_notify_openai_compatible_failure(2, 3, 0, 0, 0, 0, None, now));
-        assert!(!should_notify_openai_compatible_failure(3, 3, 0, 0, 0, 0, None, now));
-        assert!(should_notify_openai_compatible_failure(3, 3, 1, 4, 10, 10, None, now));
-        assert!(!should_notify_openai_compatible_failure(3, 3, 1, 4, 10, 11, None, now));
+        assert!(should_notify_openai_compatible_failure(
+            2, 3, 0, 0, 0, 0, None, now
+        ));
+        assert!(!should_notify_openai_compatible_failure(
+            3, 3, 0, 0, 0, 0, None, now
+        ));
+        assert!(should_notify_openai_compatible_failure(
+            3, 3, 1, 4, 10, 10, None, now
+        ));
+        assert!(!should_notify_openai_compatible_failure(
+            3, 3, 1, 4, 10, 11, None, now
+        ));
         assert!(!should_notify_openai_compatible_failure(
             3,
             4,

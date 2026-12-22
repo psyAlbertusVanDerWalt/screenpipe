@@ -8,6 +8,8 @@ import {
   APP_ENTITLEMENT_MAX_STALE_MS,
   getLocalPlanPolicy,
   getBusinessCapacityUpgrade,
+  getDeviceLimitStatus,
+  getOrgSeatAvailable,
   getPaidPlanPolicyDeadlineMs,
   hasAppEntitlement,
   hasCloudEntitlement,
@@ -16,6 +18,9 @@ import {
   hasPersistedEntitlementEvidence,
   hasVerifiedPaidPlan,
   isAuthenticatedFreeUser,
+  isDeviceLimitExceeded,
+  isFreeOrUnattributedUser,
+  isDevLoginSkipEnabled,
   isSignedInCloudSubscriber,
   isTokenHydrationCandidate,
   isTokenHydrationPending,
@@ -44,6 +49,15 @@ describe("app entitlement", () => {
     vi.setSystemTime(NOW);
     vi.stubEnv("TAURI_ENV_DEBUG", "false");
     vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_LOGIN_SKIP", "false");
+  });
+
+  it("shows the login skip only when its dedicated build flag is enabled", () => {
+    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+    expect(isDevLoginSkipEnabled()).toBe(false);
+
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_LOGIN_SKIP", "true");
+    expect(isDevLoginSkipEnabled()).toBe(true);
   });
 
   afterEach(() => {
@@ -368,6 +382,51 @@ describe("app entitlement", () => {
     expect(hasCloudEntitlement(normalized)).toBe(true);
   });
 
+  it("normalizes an authenticated legacy cloud denial as verified free", () => {
+    const normalized = normalizeAppUser(
+      {
+        id: "user_legacy_free",
+        cloud_subscribed: false,
+      },
+      "token",
+    );
+
+    expect(getLocalPlanPolicy(normalized)).toBe("verified-free");
+    expect(isAuthenticatedFreeUser(normalized)).toBe(true);
+    expect(hasVerifiedPaidPlan(normalized)).toBe(false);
+    expect(hasAppEntitlement(normalized)).toBe(false);
+  });
+
+  it("keeps a partial newer entitlement unknown instead of synthesizing verified free", () => {
+    const normalized = normalizeAppUser(
+      {
+        id: "user_partial_entitlement",
+        cloud_subscribed: false,
+        entitlement: { plan: "none" },
+      },
+      "token",
+    );
+
+    expect(getLocalPlanPolicy(normalized)).toBe("unknown");
+  });
+
+  it("requires explicit feature evidence before accepting newer free evidence", () => {
+    const normalized = normalizeAppUser(
+      {
+        id: "user_incomplete_free",
+        cloud_subscribed: false,
+        entitlement: {
+          active: false,
+          plan: "none",
+          source: "none",
+        },
+      },
+      "token",
+    );
+
+    expect(getLocalPlanPolicy(normalized)).toBe("unknown");
+  });
+
   // The server computes `subscription_plan` per request and may omit it while
   // still returning a complete entitlement. Falling back to an invented label
   // ("pro"/"standard") then contradicted the entitlement's own plan, and
@@ -556,6 +615,7 @@ describe("isAuthenticatedFreeUser", () => {
 
   it("recognizes only a signed-in account with explicit verified free-plan truth", () => {
     expect(isAuthenticatedFreeUser(explicitFree())).toBe(true);
+    expect(isFreeOrUnattributedUser(explicitFree())).toBe(true);
     const tokenlessCachedFreeUser = explicitFree({ token: null });
     expect(isAuthenticatedFreeUser(tokenlessCachedFreeUser)).toBe(false);
     expect(hasFreePlanPolicy(tokenlessCachedFreeUser)).toBe(true);
@@ -576,10 +636,17 @@ describe("isAuthenticatedFreeUser", () => {
             plan: "none",
             source: "none",
             checked_at: "2026-06-01T11:59:59.000Z",
+            features: { app: true },
           },
         }),
       ),
     ).toBe(true);
+  });
+
+  it("rejects a whitespace-only authentication token", () => {
+    expect(isAuthenticatedFreeUser(explicitFree({ token: "   " }))).toBe(
+      false,
+    );
   });
 
   it("fails safe on missing or conflicting plan fields", () => {
@@ -635,7 +702,15 @@ describe("isAuthenticatedFreeUser", () => {
     ).toBe("unknown");
   });
 
-  it.each(["standard", "pro", "team", "enterprise", "lifetime"])(
+  it.each([
+    "basic",
+    "standard",
+    "business",
+    "pro",
+    "team",
+    "enterprise",
+    "lifetime",
+  ])(
     "preserves retention choice for the paid %s plan",
     (plan) => {
       const paid = user({
@@ -652,6 +727,7 @@ describe("isAuthenticatedFreeUser", () => {
       });
       expect(isAuthenticatedFreeUser(paid)).toBe(false);
       expect(hasVerifiedPaidPlan(paid)).toBe(true);
+      expect(isFreeOrUnattributedUser(paid)).toBe(false);
     },
   );
 
@@ -670,6 +746,7 @@ describe("isAuthenticatedFreeUser", () => {
     });
     expect(hasVerifiedPaidPlan(fabricated)).toBe(false);
     expect(getLocalPlanPolicy(fabricated)).toBe("unknown");
+    expect(isFreeOrUnattributedUser(fabricated)).toBe(true);
   });
 
   it("does not classify manual, enterprise, lifetime, dev, grace, or cloud grants as free", () => {
@@ -836,7 +913,8 @@ describe("hasPersistedEntitlementEvidence", () => {
 
 describe("planDisplayName", () => {
   it("maps the self-serve tiers the same on every build", () => {
-    expect(planDisplayName("standard")).toBe("Basic");
+    expect(planDisplayName("standard")).toBe("Personal");
+    expect(planDisplayName("basic")).toBe("Personal");
     expect(planDisplayName("pro")).toBe("Business");
     expect(planDisplayName("pro_max")).toBe("Business Max");
     expect(planDisplayName("pro_ultra")).toBe("Business Ultra");
@@ -855,5 +933,85 @@ describe("planDisplayName", () => {
   it("surfaces the real org label on the enterprise build", () => {
     expect(planDisplayName("team", true)).toBe("Team");
     expect(planDisplayName("enterprise", true)).toBe("Enterprise");
+  });
+});
+
+describe("getOrgSeatAvailable", () => {
+  it("parses valid shadow-seat org metadata and preserves it through normalizeAppUser", () => {
+    const normalized = normalizeAppUser(
+      {
+        id: "u_shadow",
+        email: "shadow@acme.io",
+        cloud_subscribed: false,
+        app_entitled: false,
+        subscription_plan: "none",
+        org_seat_available: {
+          team_id: "team_1",
+          license_id: null,
+          org_name: "Acme Corp",
+          domain: "acme.io",
+          request_status: "none",
+          requested_at: null,
+        },
+      },
+      "tok",
+    );
+    expect(getOrgSeatAvailable(normalized)).toEqual({
+      team_id: "team_1",
+      license_id: null,
+      org_name: "Acme Corp",
+      domain: "acme.io",
+      request_status: "none",
+      requested_at: null,
+    });
+  });
+
+  it("ignores missing or malformed org_seat_available payloads", () => {
+    expect(getOrgSeatAvailable(user({ org_seat_available: null }))).toBeNull();
+    expect(getOrgSeatAvailable(user({ org_seat_available: { org_name: "NoTarget" } }))).toBeNull();
+    expect(getOrgSeatAvailable(user({ org_seat_available: { team_id: "t1" } }))).toBeNull();
+  });
+});
+
+describe("isDeviceLimitExceeded", () => {
+  it("returns true only when server reports allowed:false with reason device_limit_exceeded", () => {
+    const normalized = normalizeAppUser(
+      {
+        id: "u_over",
+        cloud_subscribed: false,
+        app_entitled: false,
+        subscription_plan: "none",
+        device_limit_status: {
+          allowed: false,
+          reason: "device_limit_exceeded",
+          limit: 1,
+          active_count: 1,
+        },
+      },
+      "tok",
+    );
+    expect(getDeviceLimitStatus(normalized)).toMatchObject({
+      allowed: false,
+      reason: "device_limit_exceeded",
+      limit: 1,
+    });
+    expect(isDeviceLimitExceeded(normalized)).toBe(true);
+  });
+
+  it("fails open when device_limit_status is absent, null, or allowed", () => {
+    expect(isDeviceLimitExceeded(user({}))).toBe(false);
+    expect(isDeviceLimitExceeded(user({ device_limit_status: null }))).toBe(false);
+    expect(
+      isDeviceLimitExceeded(
+        user({
+          device_limit_status: {
+            allowed: true,
+            reason: null,
+            limit: 2,
+            active_count: 2,
+          },
+        }),
+      ),
+    ).toBe(false);
   });
 });

@@ -25,14 +25,12 @@ Automate releasing all components of the screenpipe monorepo.
 
 ## When to Release What
 
-**Always release CLI** when there are changes to core screenpipe code:
-- `screenpipe-core/`
-- `screenpipe-vision/`
-- `screenpipe-audio/`
-- `screenpipe-server/`
-- `screenpipe-db/`
-- `screenpipe-events/`
-- `screenpipe-integrations/`
+**Always release CLI** when there are changes under `crates/`. Every shipped Rust
+crate lives there, and the `screenpipe` CLI binary is built from
+`crates/screenpipe-engine` (`[[bin]] name = "screenpipe"`), so it links whatever
+its dependency graph pulls in. That includes `screenpipe-a11y` and
+`screenpipe-semantic`, which are easy to overlook because they are not named
+"core" or "server".
 
 **App-only release** is fine when changes are only in:
 - `apps/screenpipe-app-tauri/` (UI/frontend changes)
@@ -44,8 +42,19 @@ To check what changed since last CLI release:
 git log --oneline --all | grep -E "CLI to v" | head -1
 
 # Check if core code changed since then
-git diff <COMMIT>..HEAD --stat -- screenpipe-core screenpipe-vision screenpipe-audio screenpipe-server screenpipe-db screenpipe-events screenpipe-integrations
+git diff <COMMIT>..HEAD --stat -- crates/
 ```
+
+> **An empty diff here is only trustworthy if the pathspec exists.** `git diff -- <path>`
+> prints nothing and exits 0 for a path that is not in the tree, so a stale pathspec
+> reads exactly like "nothing changed" and you ship an app-only release that drops
+> real engine fixes. This skill previously listed top-level `screenpipe-core/`,
+> `screenpipe-vision/`, `screenpipe-server/` and friends, all of which had moved
+> under `crates/`, so the check silently passed on every release. Confirm the path
+> resolves before believing the result:
+> ```bash
+> ls -d crates/ || echo "PATHSPEC STALE, fix this skill before trusting the diff"
+> ```
 
 ## Release Workflow
 
@@ -74,14 +83,41 @@ Cargo.toml leaves the other locks stale and breaks `cargo test --locked` on main
 Commit the regenerated locks together with the bump. `style.yml` runs
 `./scripts/regenerate-locks.sh --check` on every push and fails if any lock is stale.
 
-### 4. Commit & Push (Triggers Release)
+Before dispatching a desktop release, compile the actual app binary through the
+guarded native build queue. A raw `cargo check` from a clean worktree is not a
+valid substitute: the Tauri build script requires sidecars such as
+`bun-aarch64-apple-darwin`, which `scripts/pre_build.js` prepares. Install the
+frontend dependencies first so the guarded build can run its prebuild and
+frontend/type checks before compiling the app:
+
 ```bash
-git add -A && git commit -m "Bump app to vX.Y.Z" && git pull --rebase && git push
+cd apps/screenpipe-app-tauri
+bun install --frozen-lockfile
+bun run build:tauri:dev
 ```
 
-Pushing a commit whose message starts with `Bump app` or `release-app` to `main` triggers `release-app.yml` automatically (`check_commit` job gates on the prefix). The build is a **draft only** — does NOT auto-publish. Use the `release-app-publish` prefix to auto-publish instead.
+The build may regenerate Tauri schemas. Restore build-only schema drift before
+staging, then require the release commit to contain only the intended version
+files.
 
-**Do NOT also run `gh workflow run release-app.yml`** — it fires a second `workflow_dispatch` run on the same SHA, doubling the build. The push handles it.
+### 4. Commit, Push, and Dispatch Exact SHA
+```bash
+git add -A && git commit -m "Bump app to vX.Y.Z" && git pull --rebase && git push
+
+BUMP_SHA=$(git rev-parse HEAD)
+gh workflow run release-app.yml \
+  --ref main \
+  -f commit_hash="$BUMP_SHA" \
+  -f version="X.Y.Z" \
+  -f needs_testing=false \
+  -f force_github_runners=false
+```
+
+`release-app.yml` is currently `workflow_dispatch` only. A bump push does not start it. Dispatch it once with the exact pushed commit and version inputs; its workflow builds, signs, notarizes, and uploads immutable versioned artifacts. It does not publish updater pointers or create the public GitHub release.
+
+Before dispatching, verify the remote `main` SHA still matches `BUMP_SHA`. After dispatching, read the run back and require its `headSha` to match. Never dispatch a second app run for the same version unless the first run failed and the retry is intentional.
+
+The same dispatch starts Enterprise packaging after the consumer matrix succeeds. For Enterprise-only recovery, dispatch `release-app.yml` with the original commit, version, and `-f enterprise_only=true -f native_run_id=<original-run-id>`. Verify the Enterprise jobs and the `Enterprise artifacts` status on the pinned commit.
 
 ### 5. Monitor Build Status
 ```bash
@@ -97,11 +133,8 @@ gh run view <RUN_ID> --json status,conclusion,jobs --jq '{status: .status, concl
 - Test on macOS and Windows
 - Verify updater artifacts exist (.tar.gz, .sig files)
 
-### 7. Publish Release
-After testing, publish via the Cloudflare R2 / backend dashboard, OR commit with magic words:
-```bash
-git commit --allow-empty -m "release-app-publish" && git push
-```
+### 7. Hand Off Public Publication
+After testing and artifact verification, stop at the authenticated releases control in the website admin UI. Public updater pointers, Enterprise publication state, GitHub tags/releases, and subscriber notification are human-only actions. AI agents must not operate the admin UI, call its publication endpoint, approve the protected environment, or attempt publication with a commit-message prefix.
 
 ## Quick Release (App Only)
 
@@ -110,11 +143,15 @@ git commit --allow-empty -m "release-app-publish" && git push
 # 2. Regenerate every tracked Cargo.lock (skipping this breaks `cargo test --locked` in CI)
 ./scripts/regenerate-locks.sh
 
-# 3. Commit and push — the "Bump app" prefix triggers release-app.yml automatically
+# 3. Commit and push the version bump
 git add -A && git commit -m "Bump app to vX.Y.Z" && git push
 
-# 4. Monitor
-sleep 5 && gh run list --workflow=release-app.yml --limit=1
+# 4. Dispatch the exact pushed commit once, then monitor
+BUMP_SHA=$(git rev-parse HEAD)
+gh workflow run release-app.yml --ref main \
+  -f commit_hash="$BUMP_SHA" -f version="X.Y.Z" \
+  -f needs_testing=false -f force_github_runners=false
+gh run list --workflow=release-app.yml --limit=1
 ```
 
 ## Build Status Format
@@ -164,10 +201,9 @@ The CI copies `tauri.prod.conf.json` to `tauri.conf.json` before building. If ar
 
 CI automatically uses prod config for releases by copying it before build.
 
-### Trigger & Publish Behavior
-- Commit prefix `Bump app` or `release-app` pushed to main → Draft release
-- Commit prefix `release-app-publish` pushed to main → Auto-publish after successful build
-- `workflow_dispatch` (manual `gh workflow run`) → Draft release (redundant with the push trigger; avoid using both)
+### Trigger & Publication Behavior
+- Dispatch `release-app.yml` once for consumer and Enterprise artifacts. A version-bump push by itself does not start the build.
+- Public consumer and Enterprise publication remains a human-only admin-dashboard action after artifact verification.
 
 ## Notes
 

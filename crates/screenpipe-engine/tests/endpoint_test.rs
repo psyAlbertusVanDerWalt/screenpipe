@@ -39,6 +39,15 @@ mod tests {
     }
 
     async fn setup_test_app() -> (Router, Arc<DatabaseManager>) {
+        let db = Arc::new(
+            DatabaseManager::new("sqlite::memory:", Default::default())
+                .await
+                .unwrap(),
+        );
+        (test_router(Arc::clone(&db)).await, db)
+    }
+
+    async fn test_router(db: Arc<DatabaseManager>) -> Router {
         let unique_suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -47,12 +56,6 @@ mod tests {
             "screenpipe-endpoint-test-{}-{unique_suffix}",
             std::process::id()
         ));
-
-        let db = Arc::new(
-            DatabaseManager::new("sqlite::memory:", Default::default())
-                .await
-                .unwrap(),
-        );
 
         let audio_manager = Arc::new(
             AudioManagerBuilder::new()
@@ -76,7 +79,689 @@ mod tests {
 
         let router = app.create_router().await;
         init();
-        (router, db)
+        router
+    }
+
+    #[tokio::test]
+    async fn starred_search_paginates_union_and_summary_includes_empty_sessions() {
+        let (app, db) = setup_test_app().await;
+        let base = Utc::now() - Duration::hours(2);
+        let stamp = |minute| {
+            (base + Duration::minutes(minute)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        // The first two intervals overlap; the third is disjoint; fourth has no capture.
+        for (id, start, end) in [("a", 0, 15), ("b", 5, 20), ("c", 30, 40), ("empty", 50, 55)] {
+            db.save_starred_session(id, &stamp(start), &stamp(end), false, 0, &stamp(60))
+                .await
+                .unwrap();
+        }
+        for minute in [1, 10, 20, 25, 35] {
+            let t = DateTime::parse_from_rfc3339(&stamp(minute))
+                .unwrap()
+                .with_timezone(&Utc);
+            let chunk = db.insert_audio_chunk("fixture.wav", Some(t)).await.unwrap();
+            db.insert_audio_transcription(
+                chunk,
+                &format!("sentinel minute {minute}"),
+                0,
+                "test",
+                &screenpipe_db::AudioDevice {
+                    name: "fixture".into(),
+                    device_type: screenpipe_db::DeviceType::Input,
+                },
+                None,
+                None,
+                None,
+                Some(t),
+            )
+            .await
+            .unwrap();
+        }
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<serde_json::Value>(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        let first = get("/search?content_type=audio&starred_only=true&limit=1".into()).await;
+        assert_eq!(first["pagination"]["total"], 3);
+        assert_eq!(
+            first["data"][0]["content"]["transcription"],
+            "sentinel minute 35"
+        );
+        assert_eq!(first["data"][0]["starred"], true);
+        let second =
+            get("/search?content_type=audio&starred_only=true&limit=1&offset=1".into()).await;
+        assert_eq!(
+            second["data"][0]["content"]["transcription"],
+            "sentinel minute 10"
+        );
+        let asc =
+            get("/search?content_type=audio&starred_only=true&limit=10&order=ascending".into())
+                .await;
+        assert_eq!(asc["data"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            asc["data"][0]["content"]["transcription"],
+            "sentinel minute 1"
+        );
+        let ordinary = get("/search?content_type=audio&limit=10".into()).await;
+        assert_eq!(ordinary["pagination"]["total"], 5);
+        let unrelated =
+            get("/search?content_type=audio&starred_only=true&q=absent&limit=10".into()).await;
+        assert_eq!(unrelated["pagination"]["total"], 0);
+        let exact = get(format!(
+            "/search?content_type=audio&starred_only=true&starred_session_id=c&limit=10"
+        ))
+        .await;
+        assert_eq!(exact["pagination"]["total"], 1);
+        let range = format!("start_time={}&end_time={}", stamp(0), stamp(60));
+        let summary = get(format!("/activity-summary?{range}")).await;
+        assert_eq!(summary["starred_sessions"].as_array().unwrap().len(), 4);
+        assert_eq!(summary["starred_sessions"][0]["id"], "empty");
+        assert_eq!(summary["starred_sessions"][0]["has_audio"], false);
+        assert_eq!(summary["starred_sessions_has_more"], false);
+        let lean = get(format!("/activity-summary?{range}&include_starred=false")).await;
+        assert!(lean.get("starred_sessions").is_none());
+        assert_eq!(
+            lean["total_active_minutes"],
+            summary["total_active_minutes"]
+        );
+        let app_filtered = get(format!("/activity-summary?{range}&app_name=Other")).await;
+        assert!(app_filtered.get("starred_sessions").is_none());
+        let perms = screenpipe_core::pipes::permissions::PipePermissions {
+            pipe_name: "restricted-fixture".into(),
+            allow_rules: vec![screenpipe_core::pipes::permissions::PermissionRule::App {
+                value: "Other".into(),
+            }],
+            deny_rules: vec![],
+            use_default_allowlist: true,
+            time_range: None,
+            days: None,
+            pipe_token: None,
+            pipe_dir: None,
+            privacy_filter: false,
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/activity-summary?{range}"))
+                    .extension(Arc::new(perms))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let restricted: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(restricted.get("starred_sessions").is_none());
+        assert!(restricted.get("starred_sessions_has_more").is_none());
+        for i in 0..11 {
+            db.save_starred_session(
+                &format!("extra-{i}"),
+                &stamp(60 + i * 2),
+                &stamp(61 + i * 2),
+                false,
+                0,
+                &stamp(90),
+            )
+            .await
+            .unwrap();
+        }
+        let many = get(format!(
+            "/activity-summary?start_time={}&end_time={}",
+            stamp(60),
+            stamp(90)
+        ))
+        .await;
+        assert_eq!(many["starred_sessions"].as_array().unwrap().len(), 10);
+        assert_eq!(many["starred_sessions_has_more"], true);
+        // Broad requests fail explicitly rather than silently searching only a prefix.
+        for i in 0..101 {
+            db.save_starred_session(
+                &format!("old-{i}"),
+                &stamp(-500 + i * 2),
+                &stamp(-499 + i * 2),
+                false,
+                0,
+                &stamp(90),
+            )
+            .await
+            .unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/search?starred_only=true&content_type=audio")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains("narrow start_time/end_time"));
+    }
+
+    #[tokio::test]
+    async fn starred_api_creates_edits_and_reports_audio() {
+        let (app, db) = setup_test_app().await;
+        let now = Utc::now();
+        let start = now - Duration::minutes(15);
+        let end = now - Duration::minutes(1);
+        let chunk_id = db
+            .insert_audio_chunk("starred-test.wav", Some(start + Duration::minutes(1)))
+            .await
+            .unwrap();
+        db.insert_audio_transcription(
+            chunk_id,
+            "starred sentinel",
+            0,
+            "test",
+            &screenpipe_db::AudioDevice {
+                name: "star-test".into(),
+                device_type: screenpipe_db::DeviceType::Input,
+            },
+            None,
+            None,
+            None,
+            Some(start + Duration::minutes(1)),
+        )
+        .await
+        .unwrap();
+        let search_uri = "/search?content_type=audio&limit=10&q=starred%20sentinel";
+        let before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(search_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let before: serde_json::Value =
+            serde_json::from_slice(&to_bytes(before.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(before["data"][0]["starred"], false);
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut body = serde_json::json!({"id":id,"start":start,"end":end,"revision":0});
+        let make_request = |body: &serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/starred-sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(make_request(&body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(value["has_audio"], true);
+        assert_eq!(value["revision"], 1);
+        let after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(search_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after: serde_json::Value =
+            serde_json::from_slice(&to_bytes(after.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            after["data"][0]["starred"], true,
+            "marking invalidates the previously cached search"
+        );
+        let scoped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/search?starred_session_id={id}&content_type=audio&limit=10"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let scoped: serde_json::Value =
+            serde_json::from_slice(&to_bytes(scoped.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(scoped["data"].as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            app.clone()
+                .oneshot(make_request(&body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        body["end"] = serde_json::json!(now);
+        assert_eq!(
+            app.clone()
+                .oneshot(make_request(&body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        body["revision"] = serde_json::json!(1);
+        assert_eq!(
+            app.clone()
+                .oneshot(make_request(&body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/starred-sessions?id={id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(value["data"][0]["revision"], 2);
+    }
+
+    #[tokio::test]
+    async fn starred_api_commits_raw_ledger_while_sqlite_writer_is_stalled() {
+        struct ResetLedger;
+        impl Drop for ResetLedger {
+            fn drop(&mut self) {
+                screenpipe_core::raw_capture_ledger::disable();
+            }
+        }
+        let _reset = ResetLedger;
+        let spool = tempfile::tempdir().unwrap();
+        screenpipe_core::raw_capture_ledger::configure(
+            spool.path().to_path_buf(),
+            "workspace-stalled".into(),
+            "sp_device_v1_0123456789abcdef0123456789abcdef".into(),
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DatabaseManager::new(
+                dir.path().join("stalled.db").to_str().unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let app = test_router(Arc::clone(&db)).await;
+
+        // Hold an active SQLite write lock so any synchronous DB write would stall.
+        let held_writer = db.begin_immediate_with_retry().await.unwrap();
+
+        let now = Utc::now();
+        let id = uuid::Uuid::new_v4().to_string();
+        let make_post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/starred-sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let star_resp = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            app.clone().oneshot(make_post(serde_json::json!({
+                "id": id,
+                "start": now,
+                "end": now + Duration::minutes(30),
+                "hd_requested": false,
+                "revision": 0,
+            }))),
+        )
+        .await
+        .expect("POST /starred-sessions must not block on stalled SQLite")
+        .unwrap();
+        assert_eq!(star_resp.status(), StatusCode::OK);
+
+        let end_at = now + Duration::seconds(1);
+        let unstar_resp = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            app.clone().oneshot(make_post(serde_json::json!({
+                "id": id,
+                "start": now,
+                "end": end_at,
+                "hd_requested": false,
+                "revision": 1,
+            }))),
+        )
+        .await
+        .expect("unstar must not block on stalled SQLite")
+        .unwrap();
+        assert_eq!(unstar_resp.status(), StatusCode::OK);
+
+        // Both star and unstar are already committed to raw_capture_ledger while SQLite is still locked.
+        let pending = screenpipe_core::raw_capture_ledger::pending().unwrap();
+        assert_eq!(pending.len(), 2);
+
+        // Release SQLite lock and verify independent background sync catches up.
+        drop(held_writer);
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            loop {
+                if let Ok(Some(row)) = db.get_starred_session(&id).await {
+                    if row.revision == 2 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background SQLite sync catches up once writer lock releases");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exact_frame_read_error_is_retryable_and_recovers_without_substitution() {
+        use std::os::unix::fs::PermissionsExt;
+        let (app, db) = setup_test_app().await;
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("original.jpg");
+        RgbImage::from_pixel(160, 90, Rgb([190, 30, 20]))
+            .save(&snapshot)
+            .unwrap();
+        db.insert_video_chunk("placeholder.mp4", "exact-device")
+            .await
+            .unwrap();
+        let id = db
+            .insert_frame(
+                "exact-device",
+                Some(Utc::now()),
+                None,
+                Some("Test"),
+                Some("Test"),
+                true,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE frames SET snapshot_path = ? WHERE id = ?")
+            .bind(snapshot.to_string_lossy().to_string())
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let uri = format!("/frames/{id}?fallback=false");
+        std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["error_type"], "snapshot_read_failed");
+        assert_eq!(body["io_error_kind"], "PermissionDenied");
+        assert_eq!(body["frame_id"], id);
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(bytes.as_ref(), std::fs::read(&snapshot).unwrap());
+
+        // Another readable frame cannot satisfy an exact request whose file disappeared.
+        let nearby = db
+            .insert_frame(
+                "exact-device",
+                Some(Utc::now()),
+                None,
+                Some("Other"),
+                Some("Other"),
+                true,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let other = dir.path().join("other.jpg");
+        RgbImage::from_pixel(160, 90, Rgb([20, 30, 190]))
+            .save(&other)
+            .unwrap();
+        sqlx::query("UPDATE frames SET snapshot_path = ? WHERE id = ?")
+            .bind(other.to_string_lossy().to_string())
+            .bind(nearby)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        std::fs::remove_file(&snapshot).unwrap();
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["error_type"], "snapshot_missing");
+        assert_eq!(body["frame_id"], id);
+        // Ordinary timeline requests still retain their opt-in-by-default fallback.
+        let fallback = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/frames/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        let bytes = to_bytes(fallback.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(bytes.as_ref(), std::fs::read(&other).unwrap());
+    }
+
+    #[tokio::test]
+    async fn exact_frame_distinguishes_retention_missing_video_and_still_present_media() {
+        let (app, db) = setup_test_app().await;
+        let dir = tempfile::tempdir().unwrap();
+        let timestamp = Utc::now() - Duration::days(5);
+        let mut ids = Vec::new();
+        for (device, name, contents) in [
+            ("evicted", "evicted.mp4", None),
+            ("missing", "missing.mp4", None),
+            ("present", "present.mp4", Some(&b"still here"[..])),
+        ] {
+            let video = dir.path().join(name);
+            if let Some(contents) = contents {
+                std::fs::write(&video, contents).unwrap();
+            }
+            db.insert_video_chunk(video.to_str().unwrap(), device)
+                .await
+                .unwrap();
+            let frame_time = if device == "evicted" {
+                timestamp - Duration::hours(1)
+            } else {
+                timestamp
+            };
+            ids.push(
+                db.insert_frame(device, Some(frame_time), None, None, None, false, Some(0))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let result = db
+            .evict_media_in_range(
+                timestamp - Duration::hours(2),
+                timestamp - Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.video_chunks_evicted, 1);
+        for (id, status, reason) in [
+            (ids[0], StatusCode::NOT_FOUND, "frame_media_unavailable"),
+            (ids[1], StatusCode::GONE, "video_file_missing"),
+            (ids[2], StatusCode::GONE, "video_corrupted"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/frames/{id}?fallback=false"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["frame_id"], id);
+            assert_eq!(body["error_type"], reason);
+        }
+        db.configure_release(&screenpipe_db::privacy_release::ReleasePolicy {
+            identity: "retention-exact-frame-test".into(),
+            images: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let protected = test_router(db).await;
+        for (id, status, code) in [
+            (ids[0], StatusCode::NOT_FOUND, "frame_media_unavailable"),
+            (ids[2], StatusCode::SERVICE_UNAVAILABLE, "privacy_pending"),
+        ] {
+            let response = protected
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/frames/{id}?fallback=false"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                body["error_type"].as_str().or(body["code"].as_str()),
+                Some(code)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_frame_survives_compaction_with_original_frame_id() {
+        let (app, db) = setup_test_app().await;
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("original.jpg");
+        RgbImage::from_pixel(160, 90, Rgb([190, 30, 20]))
+            .save(&snapshot)
+            .unwrap();
+        db.insert_video_chunk("placeholder.mp4", "compaction-device")
+            .await
+            .unwrap();
+        let id = db
+            .insert_frame(
+                "compaction-device",
+                Some(Utc::now()),
+                None,
+                Some("Test"),
+                Some("Test"),
+                true,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE frames SET snapshot_path = ? WHERE id = ?")
+            .bind(snapshot.to_string_lossy().to_string())
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let uri = format!("/frames/{id}?fallback=false");
+        let before = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(before.status(), StatusCode::OK);
+        let _ = to_bytes(before.into_body(), usize::MAX).await.unwrap();
+        let video = dir.path().join("compacted.mp4");
+        let ffmpeg = screenpipe_core::find_ffmpeg_path().expect("ffmpeg is required by the engine");
+        let output = screenpipe_core::ffmpeg_cmd(ffmpeg)
+            .args(["-loop", "1", "-i"])
+            .arg(&snapshot)
+            .args([
+                "-t", "1", "-r", "1", "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-y",
+            ])
+            .arg(&video)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let chunk = db
+            .insert_video_chunk_with_fps(&video.to_string_lossy(), "compaction-device", 1.0)
+            .await
+            .unwrap();
+        db.compact_snapshots_queued(chunk, vec![(id, 0)])
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_frame(id).await.unwrap(),
+            Some((video.to_string_lossy().to_string(), 0, false)),
+            "compaction must commit the replacement location before deleting the JPEG"
+        );
+        std::fs::remove_file(&snapshot).unwrap();
+        let after = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::OK);
+        let bytes = to_bytes(after.into_body(), usize::MAX).await.unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (160, 90));
+        let pixel = decoded.get_pixel(80, 45);
+        assert!(
+            pixel[0] > 170 && pixel[1] < 50 && pixel[2] < 40,
+            "wrong frame pixels: {pixel:?}"
+        );
     }
 
     #[tokio::test]
@@ -159,6 +844,206 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn activity_preview_reuses_compacted_media_without_extraction() {
+        let (app, db) = setup_test_app().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let media_path = temp_dir.path().join("preview.mp4");
+        let media_bytes = b"existing-compacted-media";
+        std::fs::write(&media_path, media_bytes).unwrap();
+        let chunk_id = db
+            .insert_video_chunk_with_fps(
+                media_path.to_string_lossy().as_ref(),
+                "preview-monitor",
+                2.0,
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO frames \
+             (timestamp, app_name, browser_url, video_chunk_id, offset_index, focused) \
+             VALUES ('2026-08-20T10:00:10Z', 'Arc', 'https://example.com/work', ?1, 4, 1)",
+        )
+        .bind(chunk_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let samples = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/frames/preview-samples?start_time=2026-08-20T10%3A00%3A00Z&end_time=2026-08-20T10%3A01%3A00Z&app_name=Arc&limit=6")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(samples.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(samples.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(payload["frames"][0]["source"], "video");
+        assert_eq!(payload["frames"][0]["video_chunk_id"], chunk_id);
+        assert_eq!(payload["frames"][0]["video_offset_seconds"], "2.000000");
+
+        let media = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/frames/preview-media/{chunk_id}"))
+                    .header("range", "bytes=2-8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(media.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(media.headers()["content-type"], "video/mp4");
+        assert_eq!(
+            media.headers()["content-range"],
+            format!("bytes 2-8/{}", media_bytes.len())
+        );
+        assert_eq!(
+            &to_bytes(media.into_body(), usize::MAX).await.unwrap()[..],
+            &media_bytes[2..=8]
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_preview_uses_linked_event_when_frame_attribution_is_blank() {
+        let (app, db) = setup_test_app().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let media_path = temp_dir.path().join("preview-linked-event.mp4");
+        std::fs::write(&media_path, b"existing-compacted-media").unwrap();
+        let chunk_id = db
+            .insert_video_chunk_with_fps(
+                media_path.to_string_lossy().as_ref(),
+                "preview-monitor",
+                2.0,
+            )
+            .await
+            .unwrap();
+        let frame_id = sqlx::query(
+            "INSERT INTO frames \
+             (timestamp, app_name, video_chunk_id, offset_index, focused) \
+             VALUES ('2026-08-20T10:00:10Z', '', ?1, 4, 0)",
+        )
+        .bind(chunk_id)
+        .execute(&db.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO ui_events \
+             (timestamp, event_type, app_name, browser_url, frame_id) \
+             VALUES ('2026-08-20T10:00:10Z', 'window_focus', 'Arc', \
+                     'https://example.com/work', ?1)",
+        )
+        .bind(frame_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let samples = app
+            .oneshot(
+                Request::builder()
+                    .uri("/frames/preview-samples?start_time=2026-08-20T10%3A00%3A00Z&end_time=2026-08-20T10%3A01%3A00Z&app_name=Arc&browser_domain=example.com&limit=6")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(samples.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(samples.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(payload["frames"][0]["frame_id"], frame_id);
+        assert_eq!(payload["frames"][0]["source"], "video");
+        assert_eq!(payload["frames"][0]["video_chunk_id"], chunk_id);
+        assert_eq!(payload["frames"][0]["video_offset_seconds"], "2.000000");
+    }
+
+    #[tokio::test]
+    async fn frame_thumbnail_endpoint_can_disable_nearby_fallback() {
+        let (app, db) = setup_test_app().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing_path = temp_dir.path().join("missing.jpg");
+        let nearby_path = temp_dir.path().join("nearby.jpg");
+        RgbImage::from_pixel(640, 360, Rgb([20, 180, 80]))
+            .save(&nearby_path)
+            .unwrap();
+
+        db.insert_video_chunk("thumbnail-placeholder.mp4", "exact-thumbnail-device")
+            .await
+            .unwrap();
+        let missing_frame_id = db
+            .insert_frame(
+                "exact-thumbnail-device",
+                Some(Utc::now()),
+                None,
+                Some("MissingThumbnailFixture"),
+                Some("Missing Thumbnail Fixture"),
+                true,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let nearby_frame_id = db
+            .insert_frame(
+                "exact-thumbnail-device",
+                Some(Utc::now() + Duration::seconds(1)),
+                None,
+                Some("NearbyThumbnailFixture"),
+                Some("Nearby Thumbnail Fixture"),
+                true,
+                Some(1),
+            )
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE frames SET snapshot_path = ?1 WHERE id = ?2")
+            .bind(missing_path.to_string_lossy().to_string())
+            .bind(missing_frame_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE frames SET snapshot_path = ?1 WHERE id = ?2")
+            .bind(nearby_path.to_string_lossy().to_string())
+            .bind(nearby_frame_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        let fallback_uri = format!("/frames/{missing_frame_id}/thumbnail?width=384&quality=75");
+        let fallback = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&fallback_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        let fallback_body = to_bytes(fallback.into_body(), usize::MAX).await.unwrap();
+        let fallback_image = image::load_from_memory(&fallback_body).unwrap();
+        assert_eq!(fallback_image.dimensions(), (384, 216));
+
+        let exact_uri =
+            format!("/frames/{missing_frame_id}/thumbnail?width=384&quality=75&fallback=false");
+        let exact = app
+            .oneshot(
+                Request::builder()
+                    .uri(&exact_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -272,7 +1157,7 @@ mod tests {
         assert_eq!(search_response.pagination.total, 1);
         assert_eq!(search_response.data.len(), 1);
 
-        match &search_response.data[0] {
+        match &search_response.data[0].item {
             ContentItem::OCR(ocr) => {
                 assert_eq!(ocr.frame_id, frame_id);
                 assert!(ocr.text.contains("local api sentinel exactmatch"));
@@ -379,7 +1264,7 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let search_response: SearchResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(search_response.pagination.total, 1);
-        match &search_response.data[0] {
+        match &search_response.data[0].item {
             ContentItem::Parsed(parsed) => {
                 assert_eq!(parsed.frame_id, frame_id);
                 assert_eq!(parsed.app_name, "Slack");
@@ -1216,5 +2101,130 @@ mod tests {
                 println!("old: {} ({})", ocr.ocr_text, ocr.timestamp);
             }
         }
+    }
+
+    /// On-demand OCR must wait on the *shared* capture permit, not run freely.
+    ///
+    /// Search verifies candidates by POSTing to this route, up to three at a
+    /// time, while capture is OCR'ing too. The test holds the one global permit
+    /// and asserts the route cannot proceed, which only passes if the handler
+    /// acquires the same semaphore capture uses.
+    #[tokio::test]
+    async fn on_demand_ocr_waits_for_the_shared_capture_permit() {
+        let (app, db) = setup_test_app().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let snapshot_path = temp_dir.path().join("permit-fixture.jpg");
+        RgbImage::from_pixel(320, 240, Rgb([12, 12, 12]))
+            .save(&snapshot_path)
+            .unwrap();
+
+        // No stored OCR text, so the handler cannot short-circuit and must take
+        // the real extraction + OCR path the permit guards. The frame carries
+        // accessibility text as its canonical `full_text`, mirroring the search
+        // candidates this route actually verifies.
+        db.insert_video_chunk("permit-placeholder.mp4", "permit-device")
+            .await
+            .unwrap();
+        let canonical_text = "permitcanonicaltoken from the accessibility tree";
+        let frame_id = db
+            .insert_frame(
+                "permit-device",
+                Some(Utc::now()),
+                None,
+                Some("PermitFixture"),
+                Some("Permit Fixture"),
+                true,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE frames SET snapshot_path = ?1, full_text = ?2, text_source = 'accessibility' \
+             WHERE id = ?3",
+        )
+        .bind(snapshot_path.to_string_lossy().to_string())
+        .bind(canonical_text)
+        .bind(frame_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let permit = screenpipe_capture::ocr_semaphore().acquire().await.unwrap();
+
+        let uri = format!("/frames/{frame_id}/text?persist=false");
+        let mut pending = tokio::spawn(async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(500), &mut pending)
+                .await
+                .is_err(),
+            "on-demand OCR ran while the shared capture permit was held"
+        );
+
+        drop(permit);
+
+        let response = tokio::time::timeout(StdDuration::from_secs(60), pending)
+            .await
+            .expect("request should complete once the permit is released")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // `persist=false` must leave the row alone. Search runs this route over
+        // accessibility-only candidates, so a write here would replace the very
+        // text that made the frame findable.
+        //
+        // The fixture is a flat image, so OCR legitimately returns nothing on
+        // every platform and `persist_on_demand_ocr` also short-circuits on
+        // empty text — the sharper proof that the flag itself gates the write is
+        // the `ocr_tests` pair in `routes/frames.rs`. This assertion guards the
+        // wiring end to end.
+        let (full_text, text_json): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT full_text, text_json FROM frames WHERE id = ?1")
+                .bind(frame_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(full_text.as_deref(), Some(canonical_text));
+        assert!(
+            text_json.is_none(),
+            "read-only verification must not store OCR boxes"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_meeting_start_is_refused_while_recording_is_stopped() {
+        let (app, db) = setup_test_app().await;
+        let start = || {
+            Request::builder()
+                .method("POST")
+                .uri("/meetings/start")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"app":"manual"}"#))
+                .unwrap()
+        };
+
+        screenpipe_engine::meeting_watcher::set_capture_stopped(true);
+        let refused = app.clone().oneshot(start()).await.unwrap();
+        let status = refused.status();
+        let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        screenpipe_engine::meeting_watcher::set_capture_stopped(false);
+        assert_eq!(status, StatusCode::CONFLICT);
+        let error: TestErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.error, "recording_stopped");
+        assert!(db.get_most_recent_active_meeting().await.unwrap().is_none());
+
+        let started = app.oneshot(start()).await.unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        assert!(db.get_most_recent_active_meeting().await.unwrap().is_some());
     }
 }

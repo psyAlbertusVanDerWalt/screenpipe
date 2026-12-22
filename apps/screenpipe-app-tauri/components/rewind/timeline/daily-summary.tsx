@@ -40,12 +40,25 @@ import {
 	evaluateDailySummaryFormat,
 } from "@/lib/daily-summary-prompt";
 import { runDailySummaryWithPi } from "@/lib/daily-summary-pi";
+import {
+	presentQuotaError,
+	QUOTA_PLAN_LABELS,
+	type QuotaErrorType,
+	type QuotaUpgradeAction,
+} from "@/lib/chat/quota-errors";
+import { formatAllowanceReset } from "@/lib/hooks/use-usage-status";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/hooks/use-settings";
 import { pickPipePreset } from "@/lib/utils/pick-pipe-preset";
 import { cn } from "@/lib/utils";
 import { commands, type AIPreset } from "@/lib/utils/tauri";
+import { useGT } from "gt-react";
+import { useUiLocale } from "@/lib/i18n/provider";
+
 
 const SUMMARY_CACHE_PREFIX = "screenpipe:timeline-daily-summary:pi-v2:";
+export const TIMELINE_DISMISS_TOP_OVERLAY_EVENT =
+	"timeline-dismiss-top-overlay";
 
 type SummaryStatus = "idle" | "gathering" | "complete" | "error";
 
@@ -77,24 +90,60 @@ function cacheSummary(date: Date, summary: string) {
 	}
 }
 
-function friendlyGenerationError(error: unknown): string {
-	if (!(error instanceof Error)) return "Daily summary could not be generated.";
-	if (/401|403/.test(error.message))
-		return "Your session expired. Sign in again to continue.";
-	if (/429/.test(error.message))
-		return "AI is busy right now. Try again in a moment.";
-	if (/timed out/i.test(error.message))
-		return "The AI took too long to read this day. Try again.";
-	return "Daily summary could not be generated. Try again.";
+export type DailySummaryErrorPresentation = {
+	kind: QuotaErrorType | "auth" | "timeout" | "unknown";
+	message: string;
+	upgrade: QuotaUpgradeAction | null;
+};
+
+export function presentGenerationError(
+	error: unknown,
+): DailySummaryErrorPresentation {
+	if (!(error instanceof Error)) {
+		return {
+			kind: "unknown",
+			message: "Daily summary could not be generated.",
+			upgrade: null,
+		};
+	}
+	// Quota/rate classification first: a usage-limit body can also mention an
+	// HTTP status, and the auth branch below must not swallow it.
+	const quota = presentQuotaError(error.message);
+	if (quota.kind !== "none") return quota;
+	if (/401|403/.test(error.message)) {
+		return {
+			kind: "auth",
+			message: "Your session expired. Sign in again to continue.",
+			upgrade: null,
+		};
+	}
+	if (/timed out/i.test(error.message)) {
+		return {
+			kind: "timeout",
+			message: "The AI took too long to read this day. Try again.",
+			upgrade: null,
+		};
+	}
+	return {
+		kind: "unknown",
+		message: "Daily summary could not be generated. Try again.",
+		upgrade: null,
+	};
 }
 
 export function TimelineDailySummary({
 	currentDate,
 	embedded = false,
+	hideTrigger = false,
+	openRequest,
 }: {
 	currentDate: Date;
 	embedded?: boolean;
+	hideTrigger?: boolean;
+	openRequest?: number;
 }) {
+  const uiLocale = useUiLocale();
+  const ui = useGT();
 	const { settings, updateSettings } = useSettings();
 	const [summary, setSummary] = useState("");
 	const [status, setStatus] = useState<SummaryStatus>("idle");
@@ -102,10 +151,14 @@ export function TimelineDailySummary({
 	const [enableDialogOpen, setEnableDialogOpen] = useState(false);
 	const [isEnabling, setIsEnabling] = useState(false);
 	const [error, setError] = useState("");
+	const [errorUpgrade, setErrorUpgrade] = useState<QuotaUpgradeAction | null>(
+		null,
+	);
 	const [copied, setCopied] = useState(false);
 	const abortRef = useRef<AbortController | null>(null);
 	const triggerRef = useRef<HTMLButtonElement | null>(null);
 	const panelRef = useRef<HTMLElement | null>(null);
+	const handledOpenRequestRef = useRef<number | undefined>(undefined);
 	const dateId = format(currentDate, "yyyy-MM-dd");
 	const enhancedAI = settings?.enhancedAI ?? false;
 	const userToken = settings?.user?.token ?? "";
@@ -119,20 +172,22 @@ export function TimelineDailySummary({
 		() =>
 			isSameDay(currentDate, new Date())
 				? "Today"
-				: format(currentDate, "EEEE, MMMM d"),
+				: new Intl.DateTimeFormat(uiLocale, {"weekday":"long","month":"long","day":"numeric"}).format(currentDate),
 		[currentDate],
 	);
 
 	useEffect(() => {
-		abortRef.current?.abort();
+		abortRef.current?.abort("selection_changed_or_unmounted");
 		const cached = readCachedSummary(currentDate);
 		setSummary(cached);
 		setStatus(cached ? "complete" : "idle");
 		setError("");
+		setErrorUpgrade(null);
 		setCopied(false);
 		setPanelOpen(false);
 
-		return () => abortRef.current?.abort();
+		return () =>
+			abortRef.current?.abort("selection_changed_or_unmounted");
 		// `dateId` deliberately represents the selected local calendar day.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [dateId]);
@@ -146,11 +201,12 @@ export function TimelineDailySummary({
 			if (!dailySummaryPreset) {
 				setPanelOpen(true);
 				setStatus("error");
-				setError("No AI model is configured. Choose one in Settings.");
+				setError(ui("No AI model is configured. Choose one in Settings."));
+				setErrorUpgrade(null);
 				return;
 			}
 
-			abortRef.current?.abort();
+			abortRef.current?.abort("superseded");
 			const controller = new AbortController();
 			abortRef.current = controller;
 			const requestedDate = new Date(currentDate);
@@ -160,6 +216,7 @@ export function TimelineDailySummary({
 			setStatus("gathering");
 			setSummary("");
 			setError("");
+			setErrorUpgrade(null);
 			setCopied(false);
 			posthog.capture("timeline_daily_summary_generation_started", {
 				selected_date: dateId,
@@ -175,6 +232,7 @@ export function TimelineDailySummary({
 					preset: dailySummaryPreset,
 					userToken: token,
 					signal: controller.signal,
+					recoverTransientRuntimeStart: true,
 				});
 				const formatFailures = evaluateDailySummaryFormat(completedSummary);
 
@@ -196,13 +254,24 @@ export function TimelineDailySummary({
 					generationError instanceof Error &&
 					generationError.name === "AbortError"
 				) {
+					posthog.capture("timeline_daily_summary_cancelled", {
+						selected_date: dateId,
+						duration_ms: Math.round(performance.now() - startedAt),
+						reason:
+							typeof controller.signal.reason === "string"
+								? controller.signal.reason
+								: "aborted",
+					});
 					return;
 				}
 				console.error("daily summary generation failed", generationError);
+				const presented = presentGenerationError(generationError);
 				setStatus("error");
-				setError(friendlyGenerationError(generationError));
+				setError(presented.message);
+				setErrorUpgrade(presented.upgrade);
 				posthog.capture("timeline_daily_summary_failed", {
 					selected_date: dateId,
+					error_kind: presented.kind,
 					reason:
 						generationError instanceof Error
 							? generationError.message.slice(0, 120)
@@ -213,17 +282,20 @@ export function TimelineDailySummary({
 		[currentDate, dailySummaryPreset, dateId, userToken],
 	);
 
-	const handleTriggerClick = () => {
+	const handleTriggerClick = useCallback(() => {
+		const cachedSummary = summary || readCachedSummary(currentDate);
 		posthog.capture("timeline_daily_summary_clicked", {
 			selected_date: dateId,
 			enhanced_ai_enabled: enhancedAI,
-			has_cached_summary: Boolean(summary),
+			has_cached_summary: Boolean(cachedSummary),
 		});
 
 		// Cached summaries are local output. Keep them readable if the user later
 		// disables Enhanced AI or signs out; only a new generation needs consent
 		// and an authenticated model session.
-		if (summary) {
+		if (cachedSummary) {
+			setSummary(cachedSummary);
+			setStatus("complete");
 			setPanelOpen(true);
 			return;
 		}
@@ -243,7 +315,17 @@ export function TimelineDailySummary({
 		}
 
 		void generate();
-	};
+	}, [currentDate, dateId, enhancedAI, generate, isGenerating, summary, userToken]);
+
+	useEffect(() => {
+		if (
+			openRequest === undefined ||
+			handledOpenRequestRef.current === openRequest
+		)
+			return;
+		handledOpenRequestRef.current = openRequest;
+		handleTriggerClick();
+	}, [handleTriggerClick, openRequest]);
 
 	const handleEnableAndGenerate = async () => {
 		if (!userToken) {
@@ -273,7 +355,7 @@ export function TimelineDailySummary({
 			setEnableDialogOpen(false);
 			setPanelOpen(true);
 			setStatus("error");
-			setError("Enhanced AI could not be turned on. Try again from Settings.");
+			setError(ui("Enhanced AI could not be turned on. Try again from Settings."));
 		} finally {
 			setIsEnabling(false);
 		}
@@ -281,7 +363,7 @@ export function TimelineDailySummary({
 
 	const closePanel = useCallback(() => {
 		if (isGenerating) {
-			abortRef.current?.abort();
+			abortRef.current?.abort("panel_closed");
 			setStatus("idle");
 			setSummary("");
 		}
@@ -301,14 +383,34 @@ export function TimelineDailySummary({
 				return;
 			closePanel();
 		};
+		const handleEscape = (event: KeyboardEvent) => {
+			if (event.key !== "Escape") return;
+			event.preventDefault();
+			event.stopPropagation();
+			// Dismiss the summary first and leave the underlying native
+			// timeline/overlay open; a second Escape can close the host window.
+			closePanel();
+		};
+		const handleNativeEscape = () => closePanel();
 
 		document.addEventListener("pointerdown", handleOutsidePointerDown, true);
-		return () =>
+		document.addEventListener("keydown", handleEscape, true);
+		window.addEventListener(
+			TIMELINE_DISMISS_TOP_OVERLAY_EVENT,
+			handleNativeEscape,
+		);
+		return () => {
 			document.removeEventListener(
 				"pointerdown",
 				handleOutsidePointerDown,
 				true,
 			);
+			document.removeEventListener("keydown", handleEscape, true);
+			window.removeEventListener(
+				TIMELINE_DISMISS_TOP_OVERLAY_EVENT,
+				handleNativeEscape,
+			);
+		};
 	}, [closePanel, panelOpen]);
 
 	const copySummary = async () => {
@@ -337,45 +439,48 @@ export function TimelineDailySummary({
 
 	return (
 		<>
-			<TooltipProvider delayDuration={200}>
-				<Tooltip>
-					<TooltipTrigger asChild>
-						<button
-							ref={triggerRef}
-							type="button"
-							data-testid="timeline-daily-summary-trigger"
-							onClick={handleTriggerClick}
-							className={cn(
-								"group relative flex h-10 w-10 shrink-0 items-center justify-center border border-border bg-background text-foreground transition-colors duration-150 hover:bg-foreground hover:text-background",
-								panelOpen && "bg-foreground text-background",
-							)}
-							aria-label={tooltipText}
-							aria-expanded={panelOpen}
-						>
-							{isGenerating ? (
-								<Loader2 className="h-4 w-4 animate-spin" />
-							) : (
-								<span className="relative">
-									<CalendarDays className="h-4 w-4" />
-									<Sparkles className="absolute -right-1.5 -top-1.5 h-2.5 w-2.5 fill-current" />
-								</span>
-							)}
-							{summary && !isGenerating && (
-								<span className="absolute -right-1 -top-1 h-2.5 w-2.5 border-2 border-background bg-foreground" />
-							)}
-						</button>
-					</TooltipTrigger>
-					<TooltipContent side="bottom" className="font-mono text-xs">
-						{tooltipText}
-					</TooltipContent>
-				</Tooltip>
-			</TooltipProvider>
+			{!hideTrigger && (
+				<TooltipProvider delayDuration={200}>
+					<Tooltip>
+						<TooltipTrigger asChild>
+							<button
+								ref={triggerRef}
+								type="button"
+								data-testid="timeline-daily-summary-trigger"
+								onClick={handleTriggerClick}
+								className={cn(
+									"group relative flex h-10 w-10 shrink-0 items-center justify-center border border-border bg-background text-foreground transition-colors duration-150 hover:bg-foreground hover:text-background",
+									panelOpen && "bg-foreground text-background",
+								)}
+								aria-label={tooltipText}
+								aria-expanded={panelOpen}
+							>
+								{isGenerating ? (
+									<Loader2 className="h-4 w-4 animate-spin" />
+								) : (
+									<span className="relative">
+										<CalendarDays className="h-4 w-4" />
+										<Sparkles className="absolute -right-1.5 -top-1.5 h-2.5 w-2.5 fill-current" />
+									</span>
+								)}
+								{summary && !isGenerating && (
+									<span className="absolute -right-1 -top-1 h-2.5 w-2.5 border-2 border-background bg-foreground" />
+								)}
+							</button>
+						</TooltipTrigger>
+						<TooltipContent side="bottom" className="font-mono text-xs">
+							{tooltipText}
+						</TooltipContent>
+					</Tooltip>
+				</TooltipProvider>
+			)}
 
 			<AnimatePresence>
 				{panelOpen && (
 					<motion.aside
 						ref={panelRef}
 						data-testid="timeline-daily-summary-panel"
+						data-native-timeline-occluder="true"
 						className={cn(
 							"ai-panel fixed right-5 z-[150] flex max-h-[min(620px,calc(100vh-112px))] w-[min(420px,calc(100vw-32px))] flex-col overflow-hidden border border-border bg-background/95 text-foreground shadow-lg shadow-black/5 backdrop-blur-xl",
 							embedded
@@ -392,11 +497,11 @@ export function TimelineDailySummary({
 								</div>
 								<div>
 									<div className="flex items-center gap-2">
-										<h2 className="font-mono text-sm font-semibold uppercase tracking-wide">
+										<h2 className="font-mono text-sm font-semibold normal-case tracking-wide">
 											Daily summary
 										</h2>
 										{isGenerating && (
-											<span className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-[0.18em] text-foreground">
+											<span className="flex items-center gap-1 font-mono text-[9px] normal-case tracking-[0.18em] text-foreground">
 												<span className="h-1.5 w-1.5 animate-pulse bg-foreground" />
 												live
 											</span>
@@ -413,8 +518,8 @@ export function TimelineDailySummary({
 								className="p-1.5 text-muted-foreground transition-colors hover:bg-foreground hover:text-background"
 								aria-label={
 									isGenerating
-										? "Stop and close daily summary"
-										: "Close daily summary"
+										? ui("Stop and close daily summary")
+										: ui("Close daily summary")
 								}
 							>
 								<X className="h-4 w-4" />
@@ -458,7 +563,7 @@ export function TimelineDailySummary({
 
 							{summary && (
 								<div className="relative">
-									<MemoizedReactMarkdown className="prose prose-sm max-w-none break-words text-sm leading-relaxed dark:prose-invert prose-headings:font-mono prose-headings:text-xs prose-headings:uppercase prose-headings:tracking-wide prose-h3:mb-2 prose-h3:mt-5 prose-p:my-2 prose-li:my-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+									<MemoizedReactMarkdown className="prose prose-sm max-w-none break-words text-sm leading-relaxed dark:prose-invert prose-headings:font-mono prose-headings:text-xs prose-headings:normal-case prose-headings:tracking-wide prose-h3:mb-2 prose-h3:mt-5 prose-p:my-2 prose-li:my-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
 										{summary}
 									</MemoizedReactMarkdown>
 								</div>
@@ -466,21 +571,52 @@ export function TimelineDailySummary({
 
 							{status === "error" && (
 								<div className="border border-border bg-muted/40 p-4">
-									<p className="font-mono text-xs font-medium uppercase tracking-wide">
+									<p className="font-mono text-xs font-medium normal-case tracking-wide">
 										{error.startsWith("No recorded")
-											? "No activity found"
-											: "Couldn’t create summary"}
+											? ui("No activity found")
+											: ui("Couldn’t create summary")}
 									</p>
 									<p className="mt-2 text-sm text-muted-foreground">{error}</p>
-									<Button
-										variant="outline"
-										size="sm"
-										className="mt-4"
-										onClick={retryGeneration}
-									>
-										<RefreshCw className="mr-2 h-3.5 w-3.5" />
-										Try again
-									</Button>
+									{errorUpgrade?.resetsAt &&
+										formatAllowanceReset(errorUpgrade.resetsAt) && (
+											<p className="mt-1 text-xs text-muted-foreground">
+												Limit resets{" "}
+												{formatAllowanceReset(errorUpgrade.resetsAt)}.
+											</p>
+										)}
+									<div className="mt-4 flex items-center gap-2">
+										{errorUpgrade ? (
+											<>
+												<Button
+													size="sm"
+													data-testid="daily-summary-upgrade-button"
+													onClick={() =>
+														void openExternalUrl(errorUpgrade.upgradeUrl)
+													}
+												>
+													Upgrade to{" "}
+													{QUOTA_PLAN_LABELS[errorUpgrade.requiredPlan]}
+												</Button>
+												<Button
+													variant="outline"
+													size="sm"
+													onClick={retryGeneration}
+												>
+													<RefreshCw className="mr-2 h-3.5 w-3.5" />
+													Try again
+												</Button>
+											</>
+										) : (
+											<Button
+												variant="outline"
+												size="sm"
+												onClick={retryGeneration}
+											>
+												<RefreshCw className="mr-2 h-3.5 w-3.5" />
+												Try again
+											</Button>
+										)}
+									</div>
 								</div>
 							)}
 						</div>
@@ -495,7 +631,7 @@ export function TimelineDailySummary({
 										type="button"
 										onClick={copySummary}
 										className="p-2 text-muted-foreground transition-colors hover:bg-foreground hover:text-background"
-										aria-label="Copy daily summary"
+										aria-label={ui("Copy daily summary")}
 									>
 										{copied ? (
 											<Check className="h-3.5 w-3.5" />
@@ -507,7 +643,7 @@ export function TimelineDailySummary({
 										type="button"
 										onClick={() => void generate()}
 										className="p-2 text-muted-foreground transition-colors hover:bg-foreground hover:text-background"
-										aria-label="Regenerate daily summary"
+										aria-label={ui("Regenerate daily summary")}
 									>
 										<RefreshCw className="h-3.5 w-3.5" />
 									</button>
@@ -533,13 +669,13 @@ export function TimelineDailySummary({
 						</div>
 						<DialogTitle>
 							{userToken
-								? "turn on enhanced ai?"
-								: "sign in to use daily summaries"}
+								? ui("Turn on enhanced AI?")
+								: ui("Sign in to use daily summaries")}
 						</DialogTitle>
 						<DialogDescription>
 							{userToken
-								? `Generate an AI recap of ${dateLabel.toLowerCase()} directly over your timeline.`
-								: "Daily summaries use your Screenpipe account and the Screenpipe Cloud auto model."}
+								? ui("Generate an AI recap of {value1} directly over your timeline.", { value1: dateLabel.toLowerCase() })
+								: ui("Daily summaries use your Screenpipe account and the Screenpipe Cloud auto model.")}
 						</DialogDescription>
 					</DialogHeader>
 
@@ -584,7 +720,7 @@ export function TimelineDailySummary({
 							{isEnabling ? (
 								<Loader2 className="mr-2 h-4 w-4 animate-spin" />
 							) : null}
-							{userToken ? "Turn on and summarize" : "Sign in"}
+							{userToken ? ui("Turn on and summarize") : ui("Sign in")}
 						</Button>
 					</DialogFooter>
 				</DialogContent>

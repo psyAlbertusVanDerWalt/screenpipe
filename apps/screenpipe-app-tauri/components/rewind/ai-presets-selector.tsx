@@ -4,10 +4,41 @@
 
 import { tauriFetchWithDeadline } from "@/lib/http/tauri-fetch";
 import { aiEndpointUrl } from "@/lib/utils/ai-endpoint-url";
+import { testAiPresetConnection } from "@/lib/utils/ai-preset-connection";
+import {
+  aiPresetConnectionFingerprint,
+  isAiApiKeyRequired,
+  requiresAiPresetConnectionTest,
+  shouldRequireAiPresetConnectionTest,
+  validateAiPresetConnectionFields,
+} from "@/lib/utils/validation";
 import { useSettings } from "@/lib/hooks/use-settings";
 import { useModelUpsellGating } from "@/lib/hooks/use-model-upsell-gating";
 import { usePiModels } from "@/lib/hooks/use-pi-models";
-import { useMemo, useState, useEffect, useCallback } from "react";
+import { modelAllowanceNotice } from "@/lib/chat/model-allowance-cost";
+import {
+  useMemo,
+  useState,
+  useEffect,
+  useCallback,
+  useRef,
+  type ReactNode,
+} from "react";
+import {
+  acpAdapterInfo,
+  generatePresetName,
+  primaryAcpAdapterChoices,
+  presetImageClass,
+  presetImageSrc,
+} from "@/lib/utils/preset-appearance";
+import {
+  AcpAgentPicker,
+  acpAgentForSelection,
+} from "@/components/settings/acp-agent-picker";
+import {
+  useAcpRolloutEnabled,
+  useSelectableAcpAdapters,
+} from "@/lib/acp-rollout";
 import {
   Command,
   CommandEmpty,
@@ -43,7 +74,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { toast } from "sonner";
+import { toast } from "@/components/ui/use-toast";
 import {
   Tooltip,
   TooltipContent,
@@ -52,6 +83,10 @@ import {
 } from "@/components/ui/tooltip";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  ModelPicker,
+  type ModelDiscoveryStatus,
+} from "@/components/ui/model-picker";
 import {
   Select,
   SelectContent,
@@ -67,6 +102,15 @@ import {
   filterPresetsForEnterprisePolicy,
   isEnterpriseManagedPreset,
 } from "@/lib/enterprise-ai-preset-policy";
+import {
+  applyResolvedModelLimits,
+  ollamaContextWindowFromShow,
+  resolveModelLimits,
+} from "@/lib/model-metadata";
+import { compactModelLabel } from "@/lib/utils/model-label";
+import { CHATGPT_FALLBACK_MODELS } from "@/lib/utils/chatgpt-preset";
+import { useGT } from "gt-react";
+
 
 // Helper to detect UUID-like strings and format preset names nicely
 const formatPresetName = (name: string): string => {
@@ -112,15 +156,26 @@ type RecommendedPreset = BaseRecommendedPreset &
       }
   );
 
+/** Whether the preset dialog creates, edits, or copies a preset. */
+type PresetDialogMode = "create" | "edit" | "copy";
+
 interface AIProviderConfigProps {
+  allowAgentPresets?: boolean;
   onSubmit: (data: AIPreset) => void;
   defaultPreset?: AIPreset;
   showLoginCta?: boolean;
+  /** Defaults to "edit" when `defaultPreset` is set, otherwise "create". */
+  mode?: PresetDialogMode;
 }
+
 interface OpenAIModel {
   id: string;
   created?: number;
   owned_by?: string;
+  context_window?: number;
+  max_output_tokens?: number;
+  max_input_tokens?: number;
+  max_tokens?: number;
 }
 
 export const DEFAULT_PROMPT = `Rules:
@@ -130,7 +185,13 @@ export const DEFAULT_PROMPT = `Rules:
 - Always answer my question/intent, do not make up things
 `;
 
-function ChatGptSignInButton() {
+function ChatGptSignInButton({
+  onAuthChange,
+}: {
+  onAuthChange: () => void;
+}) {
+
+  const ui = useGT();
   const [loggedIn, setLoggedIn] = useState(false);
   const [loading, setLoading] = useState(false);
   useEffect(() => {
@@ -150,6 +211,7 @@ function ChatGptSignInButton() {
           setLoading(true);
           await commands.chatgptOauthLogout();
           setLoggedIn(false);
+          onAuthChange();
           setLoading(false);
         } else {
           setLoading(true);
@@ -157,6 +219,7 @@ function ChatGptSignInButton() {
             const res = await commands.chatgptOauthLogin();
             if (res.status === "ok" && res.data) {
               setLoggedIn(true);
+              onAuthChange();
             }
           } catch (e) {
             console.error("chatgpt oauth failed:", e);
@@ -172,69 +235,181 @@ function ChatGptSignInButton() {
       ) : (
         <LogIn className="h-3 w-3 mr-1" />
       )}
-      {loggedIn ? "signed in — sign out" : "sign in with chatgpt"}
+      {loggedIn ? ui("Signed in — sign out") : ui("Sign in with chatgpt")}
     </Button>
   );
 }
 
 export function AIProviderConfig({
+  allowAgentPresets = true,
   onSubmit,
   defaultPreset,
   showLoginCta = true,
+  mode = defaultPreset?.id ? "edit" : "create",
 }: AIProviderConfigProps) {
+
+  const ui = useGT();
   const [selectedProvider, setSelectedProvider] = useState<
-    AIPreset["provider"]
-  >(defaultPreset?.provider || "openai");
+    AIPreset["provider"] | null
+  >(defaultPreset?.provider ?? null);
   const { settings } = useSettings();
   const [isLoading, setIsLoading] = useState(false);
   const [openaiModels, setOpenAIModels] = useState<OpenAIModel[]>([]);
-  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [chatgptAuthRevision, setChatgptAuthRevision] = useState(0);
+  const [modelDiscoveryStatus, setModelDiscoveryStatus] =
+    useState<ModelDiscoveryStatus>("idle");
+  const [modelDiscoveryError, setModelDiscoveryError] = useState<string | null>(
+    null,
+  );
   const [idError, setIdError] = useState<string | null>(null);
   const [showApiKey, setShowApiKey] = useState(false);
   const { isManagedDeployment, policy: enterprisePolicy } = useManagedPolicy();
   const aiPresetPolicy = enterprisePolicy.aiPresetPolicy ?? DEFAULT_ENTERPRISE_AI_PRESET_POLICY;
-  const [piAvailable, setPiAvailable] = useState(false);
+  const showScreenpipeCloud =
+    !isManagedDeployment || aiPresetPolicy.allow_screenpipe_cloud;
   const { piModels, isLoading: loadingPiModels, upgradeEligible } = usePiModels();
   const showUpsell = useModelUpsellGating(upgradeEligible);
 
-  // Check Pi availability (installed at app startup by Rust background thread)
-  useEffect(() => {
-    const checkPi = async () => {
-      try {
-        const result = await commands.piCheck();
-        if (result.status === "ok" && result.data.available) {
-          setPiAvailable(true);
-        }
-      } catch (e) {
-        console.error("Failed to check pi:", e);
-      }
-    };
-    if (isManagedDeployment) {
-      setPiAvailable(aiPresetPolicy.allow_screenpipe_cloud);
-      return;
-    }
-    if (!isManagedDeployment) {
-      checkPi();
-    }
-    // Re-check periodically in case background install finishes
-    const interval = isManagedDeployment ? null : setInterval(checkPi, 5000);
-    return () => { if (interval) clearInterval(interval); };
-  }, [isManagedDeployment, aiPresetPolicy.allow_screenpipe_cloud]);
   const [formData, setFormData] = useState<AIPreset>({
     provider: defaultPreset?.provider || "openai",
     apiKey: defaultPreset?.apiKey || "",
     url: defaultPreset?.url || "",
     model: defaultPreset?.model || "",
+    acpAgent: defaultPreset?.acpAgent,
     maxContextChars: defaultPreset?.maxContextChars || 512000,
+    maxTokens: defaultPreset?.maxTokens ?? 4096,
     prompt: defaultPreset?.prompt || DEFAULT_PROMPT,
     id: defaultPreset?.id || "",
     defaultPreset: defaultPreset?.defaultPreset || false,
   });
+  const [connectionTestStatus, setConnectionTestStatus] = useState<
+    "idle" | "testing" | "pass" | "fail"
+  >("idle");
+  const [connectionTestMessage, setConnectionTestMessage] = useState("");
+  const [lastTestedConnectionFingerprint, setLastTestedConnectionFingerprint] = useState<string | null>(null);
+  const [lastValidatedConnectionFingerprint, setLastValidatedConnectionFingerprint] = useState<string | null>(null);
+
+  const connectionFieldErrors = useMemo(
+    () => validateAiPresetConnectionFields(formData),
+    [formData],
+  );
+  const currentConnectionFingerprint = useMemo(
+    () => aiPresetConnectionFingerprint(formData),
+    [formData],
+  );
+  const originalPreset = defaultPreset && settings.aiPresets.some(
+    (preset) => preset.id === defaultPreset.id,
+  )
+    ? defaultPreset
+    : null;
+  const connectionTestRequired = shouldRequireAiPresetConnectionTest(
+    formData,
+    originalPreset,
+  );
+  const connectionTestPassed =
+    lastValidatedConnectionFingerprint === currentConnectionFingerprint;
+  const apiKeyRequired = isAiApiKeyRequired(formData);
+  const connectionTestResultIsCurrent =
+    lastTestedConnectionFingerprint === currentConnectionFingerprint;
+
+  const handleConnectionTest = async () => {
+    if (Object.keys(connectionFieldErrors).length > 0) return;
+    const testedFingerprint = currentConnectionFingerprint;
+    setLastTestedConnectionFingerprint(testedFingerprint);
+    setLastValidatedConnectionFingerprint(null);
+    setConnectionTestStatus("testing");
+    setConnectionTestMessage("checking endpoint, credentials, and model...");
+    try {
+      const result = await testAiPresetConnection(formData);
+      setLastValidatedConnectionFingerprint(testedFingerprint);
+      setConnectionTestStatus("pass");
+      setConnectionTestMessage(`connected in ${result.latencyMs}ms`);
+    } catch (error) {
+      setConnectionTestStatus("fail");
+      setConnectionTestMessage(
+        error instanceof Error ? error.message : "connection test failed",
+      );
+    }
+  };
+  // Set by AcpInstallGate: true when the selected binary agent's CLI is missing.
+  const [acpInstallBlocked, setAcpInstallBlocked] = useState(false);
+
+  // Second ACP entry point (the first is Settings → AI presets). Same
+  // fail-closed rollout gate, otherwise this selector would hand every user a
+  // coding-agent provider the settings page deliberately hides.
+  const acpRolloutEnabled = useAcpRolloutEnabled();
+  const acpEnabled = allowAgentPresets && acpRolloutEnabled;
+  const acpAdapters = useSelectableAcpAdapters(formData.acpAgent?.id);
+  const primaryAcpAdapters = primaryAcpAdapterChoices(acpAdapters);
+  const customAcpAdapter = acpAdapters.find(
+    (adapter) => adapter.id === "custom",
+  );
+
+  // A preset saved while the flag was on must not leave this editor stuck on a
+  // provider whose picker is no longer rendered.
+  useEffect(() => {
+    if (!acpEnabled && selectedProvider === "acp") {
+      setSelectedProvider("screenpipe-cloud");
+    }
+  }, [acpEnabled, selectedProvider]);
+
+  // Last name this dialog generated itself. While the field still holds it
+  // (or is empty) selection changes keep regenerating it; a name the user
+  // typed is never overwritten. Empty names get generated on submit.
+  const lastAutoNameRef = useRef<string | null>(null);
+
+  // Live auto-naming: write the generated name straight into the name field
+  // whenever the selection (provider, model, agent) changes. Name-field
+  // edits themselves never trigger this, so typing is never fought.
+  useEffect(() => {
+    if (defaultPreset?.id) return;
+    const currentName = formData.id || "";
+    if (currentName && currentName !== lastAutoNameRef.current) return;
+    const autoName = generatePresetName(
+      {
+        provider: formData.provider,
+        acpAgentId: formData.acpAgent?.id,
+        model: formData.model,
+      },
+      (settings?.aiPresets ?? []).map((preset) => preset.id),
+    );
+    if (autoName === currentName) return;
+    lastAutoNameRef.current = autoName;
+    setFormData((prev) => ({ ...prev, id: autoName }));
+    setIdError(null);
+    // formData.id is read but intentionally not a dependency: clearing or
+    // retyping the name must not refill it mid-edit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    formData.provider,
+    formData.model,
+    formData.acpAgent?.id,
+    defaultPreset?.id,
+    settings?.aiPresets,
+  ]);
+
+  // A cleared name refills when the field loses focus, so it never sits
+  // empty even when the selection itself does not change again.
+  const refillEmptyName = () => {
+    if (defaultPreset?.id || formData.id?.trim()) return;
+    const autoName = generatePresetName(
+      {
+        provider: formData.provider,
+        acpAgentId: formData.acpAgent?.id,
+        model: formData.model,
+      },
+      (settings?.aiPresets ?? []).map((preset) => preset.id),
+    );
+    lastAutoNameRef.current = autoName;
+    setFormData((prev) => ({ ...prev, id: autoName }));
+    setIdError(null);
+  };
 
   const validateId = (id: string | undefined): boolean => {
     if (!id?.trim()) {
-      setIdError("name is required");
-      return false;
+      // Empty is fine: a name is generated from the selection on submit.
+      setIdError(null);
+      return true;
     }
 
     // Check if ID ends with 'copy' (case insensitive)
@@ -264,14 +439,14 @@ export function AIProviderConfig({
     validateId(value);
   };
 
-  const fetchOpenAIModels = async (baseUrl: string, apiKey: string) => {
-    setIsLoadingModels(true);
+  const fetchOpenAIModels = async (baseUrl: string, apiKey?: string | null) => {
+    setModelDiscoveryStatus("loading");
+    setModelDiscoveryError(null);
     try {
-      const response = await fetch(aiEndpointUrl(baseUrl, "models"), {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
+      const response = await tauriFetchWithDeadline(aiEndpointUrl(baseUrl, "models"), {
+        headers: apiKey
+          ? { Authorization: `Bearer ${apiKey}` }
+          : {},
       });
 
       if (!response.ok) {
@@ -280,16 +455,20 @@ export function AIProviderConfig({
 
       const data = await response.json();
       setOpenAIModels(data.data || []);
+      setModelDiscoveryStatus("ready");
     } catch (error) {
       console.error("error fetching models:", error);
       setOpenAIModels([]);
-    } finally {
-      setIsLoadingModels(false);
+      setModelDiscoveryStatus("error");
+      setModelDiscoveryError(
+        "couldn't discover models — type a model name manually",
+      );
     }
   };
 
   const fetchOllamaModels = async (baseUrl: string) => {
-    setIsLoadingModels(true);
+    setModelDiscoveryStatus("loading");
+    setModelDiscoveryError(null);
     try {
       // native HTTP (Rust-side): a browser fetch from the tauri://localhost
       // webview to a local Ollama server is blocked by WKWebView (mixed-content).
@@ -303,16 +482,22 @@ export function AIProviderConfig({
         data: OpenAIModel[];
       };
       setOpenAIModels(data.data || []);
+      setModelDiscoveryStatus("ready");
     } catch (error) {
       console.error("error fetching ollama models:", error);
       setOpenAIModels([]);
-    } finally {
-      setIsLoadingModels(false);
+      setModelDiscoveryStatus("error");
+      setModelDiscoveryError(
+        "couldn't reach Ollama — type a model name manually",
+      );
     }
   };
 
   useEffect(() => {
+    let cancelled = false;
     setOpenAIModels([]);
+    setModelDiscoveryStatus("idle");
+    setModelDiscoveryError(null);
     if (selectedProvider === "openai" && formData.apiKey) {
       // Fetch the live model catalog from the user's OpenAI account so the
       // dropdown reflects whatever they actually have access to (gpt-5*,
@@ -320,9 +505,9 @@ export function AIProviderConfig({
       // request fails (offline / bad key) so the dropdown still has
       // something usable instead of an empty menu.
       (async () => {
-        setIsLoadingModels(true);
+        setModelDiscoveryStatus("loading");
         try {
-          const resp = await fetch("https://api.openai.com/v1/models", {
+          const resp = await tauriFetchWithDeadline("https://api.openai.com/v1/models", {
             headers: {
               Authorization: `Bearer ${formData.apiKey}`,
               "Content-Type": "application/json",
@@ -330,11 +515,9 @@ export function AIProviderConfig({
           });
           if (resp.ok) {
             const data = await resp.json();
-            if (data?.data?.length > 0) {
-              setOpenAIModels(data.data);
-              setIsLoadingModels(false);
-              return;
-            }
+            setOpenAIModels(data?.data || []);
+            setModelDiscoveryStatus("ready");
+            return;
           }
         } catch {
           /* fall through to fallback */
@@ -352,7 +535,10 @@ export function AIProviderConfig({
           { id: "gpt-4" },
           { id: "gpt-3.5-turbo" },
         ]);
-        setIsLoadingModels(false);
+        setModelDiscoveryStatus("error");
+        setModelDiscoveryError(
+          "couldn't load live models — showing known models",
+        );
       })();
     } else if (selectedProvider === "native-ollama") {
       const baseUrl = "http://localhost:11434/v1";
@@ -360,47 +546,102 @@ export function AIProviderConfig({
     } else if (
       selectedProvider === "custom" &&
       formData.url &&
-      formData.apiKey
+      !connectionFieldErrors.url
     ) {
       fetchOpenAIModels(formData.url, formData.apiKey);
     } else if (selectedProvider === "openai-chatgpt") {
-      // Try fetching from API, fall back to known models
+      const fallbackModels = CHATGPT_FALLBACK_MODELS.map((id) => ({ id }));
       (async () => {
-        setIsLoadingModels(true);
+        setModelDiscoveryStatus("loading");
         try {
-          const tokenResult = await commands.chatgptOauthGetToken();
-          if (tokenResult.status === "ok") {
-            const resp = await fetch("https://api.openai.com/v1/models", {
-              headers: { Authorization: `Bearer ${tokenResult.data}` },
-            });
-            if (resp.ok) {
-              const data = await resp.json();
-              const uniqueModels = (data.data as { id: string }[]).filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx);
-              if (uniqueModels.length > 0) {
-                setOpenAIModels(uniqueModels);
-                setIsLoadingModels(false);
-                return;
-              }
-            }
+          const result = await commands.chatgptOauthModels();
+          if (cancelled) return;
+          if (result.status === "ok" && result.data.length > 0) {
+            setOpenAIModels(result.data.map((id) => ({ id })));
+            setModelDiscoveryStatus("ready");
+            return;
           }
         } catch { /* ignore */ }
+        if (cancelled) return;
         // Fallback: known models for ChatGPT connections when model discovery fails.
-        setOpenAIModels([
-          { id: "gpt-5.6-terra" }, { id: "gpt-5.6" }, { id: "gpt-5.6-sol" }, { id: "gpt-5.6-luna" },
-          { id: "gpt-5.5" }, { id: "gpt-5.5-codex" },
-          { id: "gpt-5.4" }, { id: "gpt-5.3-codex" },
-          { id: "gpt-5.2-codex" }, { id: "gpt-5.2" }, { id: "gpt-5.1-codex-max" },
-          { id: "gpt-5.1" }, { id: "gpt-5.1-codex-mini" },
-        ]);
-        setIsLoadingModels(false);
+        setOpenAIModels(fallbackModels);
+        setModelDiscoveryStatus("error");
+        setModelDiscoveryError(
+          "couldn't load live ChatGPT models — showing known models",
+        );
       })();
     }
-  }, [selectedProvider, formData.apiKey, formData.url]);
+    return () => { cancelled = true; };
+  }, [selectedProvider, formData.apiKey, formData.url, connectionFieldErrors.url, chatgptAuthRevision]);
+
+  useEffect(() => {
+    if (selectedProvider !== "native-ollama" || !formData.model) return;
+    let cancelled = false;
+    const ollamaBaseUrl = (formData.url || "http://localhost:11434/v1")
+      .replace(/\/v1\/?$/, "")
+      .replace(/\/$/, "");
+    void tauriFetchWithDeadline(`${ollamaBaseUrl}/api/show`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: formData.model }),
+    }).then(async (response) => {
+      if (!response.ok || cancelled) return;
+      const contextWindow = ollamaContextWindowFromShow(await response.json());
+      if (!contextWindow || cancelled) return;
+      setOpenAIModels((current) => current.some((model) => model.id === formData.model)
+        ? current.map((model) => model.id === formData.model
+          ? { ...model, context_window: contextWindow }
+          : model)
+        : [...current, { id: formData.model!, context_window: contextWindow }]);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedProvider, formData.model, formData.url]);
+
+  const selectedModelMetadata = useMemo(
+    () => selectedProvider === "screenpipe-cloud"
+      ? piModels.find((candidate) => candidate.id === formData.model)
+      : openaiModels.find((candidate) => candidate.id === formData.model),
+    [selectedProvider, piModels, openaiModels, formData.model],
+  );
+  const resolvedModelLimits = useMemo(
+    () => resolveModelLimits(formData.provider, formData.model, selectedModelMetadata),
+    [formData.provider, formData.model, selectedModelMetadata],
+  );
+
+  useEffect(() => {
+    if (!resolvedModelLimits) return;
+    setFormData((current) => {
+      const resolved = applyResolvedModelLimits(current, selectedModelMetadata);
+      return resolved.maxContextChars === current.maxContextChars &&
+        resolved.maxTokens === current.maxTokens
+        ? current
+        : resolved as AIPreset;
+    });
+  }, [resolvedModelLimits, selectedModelMetadata]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    if (!selectedProvider) {
+      toast({ title: ui("Choose an AI before continuing"), variant: "destructive" });
+      return;
+    }
+
     if (!validateId(formData.id)) {
+      return;
+    }
+
+    if (Object.keys(connectionFieldErrors).length > 0) {
+      toast({
+        title: ui("Fix the connection fields"),
+        description: Object.values(connectionFieldErrors)[0],
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (connectionTestRequired && !connectionTestPassed) {
+      toast({ title: ui("Test the connection before saving"), variant: "destructive" });
       return;
     }
 
@@ -408,7 +649,17 @@ export function AIProviderConfig({
     try {
       onSubmit({
         ...formData,
-        id: formData.id?.trim() || "",
+        id:
+          formData.id?.trim() ||
+          generatePresetName(
+            {
+              provider: formData.provider,
+              acpAgentId: formData.acpAgent?.id,
+              model: formData.model,
+            },
+            (settings?.aiPresets ?? []).map((preset) => preset.id),
+            defaultPreset?.id,
+          ),
       });
     } finally {
       setIsLoading(false);
@@ -416,53 +667,29 @@ export function AIProviderConfig({
   };
 
 
-
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(
+    selectedProvider === "custom" ||
+      selectedProvider === "openai-chatgpt" ||
+      selectedProvider === "anthropic" ||
+      selectedProvider === "native-ollama" ||
+      (selectedProvider === "acp" && formData.acpAgent?.id === "custom"),
+  );
 
   return (
     <div className="w-full space-y-3 rounded-lg bg-card p-4">
       <div>
         <h2 className="text-base font-semibold">
-          {defaultPreset?.id ? "edit ai provider" : "ai provider"}
+          {{
+            create: ui("Choose your AI"),
+            edit: ui("Edit AI"),
+            copy: ui("Duplicate AI"),
+          }[mode]}
         </h2>
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-3">
-        <div className="space-y-1">
-          <Label htmlFor="name" className="flex items-center gap-2 text-xs">
-            name
-            {idError && (
-              <span className="text-xs text-destructive font-normal">
-                {idError}
-              </span>
-            )}
-          </Label>
-          <Input
-            id="name"
-            type="text"
-            placeholder="enter preset name"
-            value={formData.id || undefined}
-            onChange={(e) => handleIdChange(e.target.value)}
-            className={cn(
-              "font-mono h-8 text-sm",
-              idError && "border-destructive focus-visible:ring-destructive",
-            )}
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            disabled={
-              Boolean(defaultPreset?.id) &&
-              settings.aiPresets.some((p) => p.id === defaultPreset?.id)
-            }
-          />
-        </div>
-
-        <div className={cn(
-          "grid gap-2",
-          piAvailable ? "grid-cols-3" : "grid-cols-4"
-        )}>
-          {piAvailable && (
+        <div className="grid grid-cols-3 gap-2">
+          {showScreenpipeCloud && (
             <Button
               type="button"
               disabled={!settings?.user?.token}
@@ -479,90 +706,75 @@ export function AIProviderConfig({
               }}
             >
               <Icons.terminal className="h-3.5 w-3.5" />
-              <span>screenpipe cloud</span>
+              <span>Screenpipe</span>
             </Button>
           )}
 
-          <Button
-            type="button"
-            variant={selectedProvider === "openai-chatgpt" ? "default" : "outline"}
-            className="flex h-8 items-center justify-center gap-1.5 text-xs px-3"
-            onClick={() => {
-              setSelectedProvider("openai-chatgpt");
-              setFormData({
-                ...formData,
-                provider: "openai-chatgpt",
-                url: "https://api.openai.com/v1",
-                model: "gpt-5.6-terra",
-              });
-            }}
-          >
-            <Icons.openai className="h-3.5 w-3.5" />
-            <span>chatgpt</span>
-          </Button>
+          {acpEnabled && primaryAcpAdapters.map((adapter) => {
+            const isSelected =
+              selectedProvider === "acp" &&
+              (formData.acpAgent?.id || "pi-acp") === adapter.id;
+            return (
+              <Button
+                key={adapter.id}
+                type="button"
+                variant={isSelected ? "default" : "outline"}
+                className="flex h-8 items-center justify-center gap-1.5 text-xs px-3"
+                onClick={() => {
+                  const nextAgent = acpAgentForSelection(
+                    formData.acpAgent,
+                    adapter.id,
+                  );
+                  setSelectedProvider("acp");
+                  setFormData({
+                    ...formData,
+                    provider: "acp",
+                    url: "",
+                    model: nextAgent.id,
+                    acpAgent: nextAgent,
+                  });
+                }}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={adapter.imageSrc}
+                  alt=""
+                  className={cn(
+                    "h-3.5 w-3.5 rounded-sm",
+                    adapter.invertInDark && "dark:invert",
+                  )}
+                />
+                <span>{adapter.name}</span>
+              </Button>
+            );
+          })}
 
-          <Button
-            type="button"
-            variant={
-              selectedProvider === "native-ollama" ? "default" : "outline"
-            }
-            className="flex h-8 items-center justify-center gap-1.5 text-xs px-3"
-            onClick={() => {
-              setSelectedProvider("native-ollama");
-              setFormData({
-                ...formData,
-                provider: "native-ollama",
-                url: "http://localhost:11434/v1",
-              });
-            }}
-          >
-            <Icons.terminal className="h-3.5 w-3.5" />
-            <span>ollama</span>
-          </Button>
-
-          <Button
-            type="button"
-            variant={selectedProvider === "custom" ? "default" : "outline"}
-            className="flex h-8 items-center justify-center gap-1.5 text-xs px-3"
-            onClick={() => {
-              setSelectedProvider("custom");
-              setFormData({
-                ...formData,
-                provider: "custom",
-                url: "http://localhost:11434/v1",
-              });
-            }}
-          >
-            <Icons.settings className="h-3.5 w-3.5" />
-            <span>custom</span>
-          </Button>
-
-          <Button
-            type="button"
-            variant={(selectedProvider as string) === "anthropic" ? "default" : "outline"}
-            className="flex h-8 items-center justify-center gap-1.5 text-xs px-3"
-            onClick={() => {
-              if ((selectedProvider as string) !== "anthropic") {
-                setSelectedProvider("anthropic");
-                setFormData({
-                  ...formData,
-                  provider: "anthropic",
-                  url: "",
-                  model: "claude-sonnet-5",
-                });
-              }
-            }}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/images/claude-ai.svg" alt="Claude API" className="h-3.5 w-3.5 rounded-sm" />
-            <span>claude api</span>
-          </Button>
         </div>
+
+        {!selectedProvider && (
+          <p className="text-xs text-muted-foreground">
+            Choose one to continue
+          </p>
+        )}
+
+        {acpEnabled && selectedProvider === "acp" && (
+          <AcpAgentPicker
+            compact
+            showAgentChoices={false}
+            agent={formData.acpAgent}
+            onChange={(next) =>
+              setFormData({ ...formData, provider: "acp", model: next.id, acpAgent: next })
+            }
+            onInstallBlockedChange={setAcpInstallBlocked}
+          />
+        )}
 
         {selectedProvider === "openai" && (
           <div className="space-y-1">
             <div className="space-y-1">
-              <Label htmlFor="apiKey" className="text-xs">api key</Label>
+              <Label htmlFor="apiKey" className="text-xs">
+                API key{apiKeyRequired && <span className="text-destructive"> *</span>}
+              </Label>
               <div className="relative">
                 <Input
                   id="apiKey"
@@ -590,34 +802,18 @@ export function AIProviderConfig({
               </div>
             </div>
             <div className="space-y-1">
-              <Label htmlFor="model" className="text-xs">model</Label>
-              <Select
+              <Label htmlFor="model" className="text-xs">Model</Label>
+              <ModelPicker
+                id="model"
                 value={formData.model}
-                onValueChange={(value) =>
-                  setFormData({ ...formData, model: value })
-                }
-              >
-                <SelectTrigger className="h-8 text-sm">
-                  <SelectValue
-                    placeholder={
-                      isLoadingModels ? "loading models..." : "select model"
-                    }
-                  />
-                </SelectTrigger>
-                <SelectContent>
-                  {openaiModels.length > 0 ? (
-                    openaiModels.map((model) => (
-                      <SelectItem key={model.id} value={model.id}>
-                        {model.id}
-                      </SelectItem>
-                    ))
-                  ) : (
-                    <SelectItem value="no-models" disabled>
-                      {isLoadingModels ? "loading..." : "no models found"}
-                    </SelectItem>
-                  )}
-                </SelectContent>
-              </Select>
+                models={openaiModels.map((model) => model.id)}
+                onValueChange={(model) => setFormData({ ...formData, model })}
+                status={modelDiscoveryStatus}
+                errorMessage={modelDiscoveryError}
+                idleMessage="enter an API key to discover models"
+                emptyMessage={ui("No models available for this API key")}
+                disabled={!formData.apiKey}
+              />
             </div>
           </div>
         )}
@@ -625,7 +821,7 @@ export function AIProviderConfig({
         {selectedProvider === "native-ollama" && (
           <div className="space-y-1">
             <div className="space-y-1">
-              <Label htmlFor="baseUrl" className="text-xs">base url</Label>
+              <Label htmlFor="baseUrl" className="text-xs">Base URL</Label>
               <Input
                 id="baseUrl"
                 type="text"
@@ -638,34 +834,20 @@ export function AIProviderConfig({
               />
             </div>
             <div className="space-y-1">
-              <Label htmlFor="model" className="text-xs">model</Label>
-              <div className="relative">
-                <Input
-                  id="model"
-                  type="text"
-                  list="ollama-models"
-                  placeholder={isLoadingModels ? "loading..." : "e.g. qwen3.5:9b"}
-                  value={formData.model || ""}
-                  onChange={(e) =>
-                    setFormData({ ...formData, model: e.target.value })
-                  }
-                  className="h-8 text-sm"
-                />
-                {openaiModels.length > 0 && (
-                  <datalist id="ollama-models">
-                    {openaiModels.map((model) => (
-                      <option key={model.id} value={model.id} />
-                    ))}
-                  </datalist>
-                )}
-              </div>
-              {!isLoadingModels && openaiModels.length === 0 && (
-                <p className="text-[10px] text-muted-foreground">
-                  ollama not detected — type model name manually
-                </p>
-              )}
+              <Label htmlFor="model" className="text-xs">Model</Label>
+              <ModelPicker
+                id="model"
+                value={formData.model}
+                models={openaiModels.map((model) => model.id)}
+                onValueChange={(model) => setFormData({ ...formData, model })}
+                status={modelDiscoveryStatus}
+                errorMessage={modelDiscoveryError}
+                placeholder={ui("E.g. qwen3.5:9b")}
+                emptyMessage={ui("No Ollama models installed — type a model name manually")}
+                allowManualEntry
+              />
               <p className="text-[10px] text-muted-foreground">
-                recommended: qwen3.5:9b, glm-4.7:9b, qwen3.5:4b (tool calling). GPU required.
+                Recommended: qwen3.5:9b, glm-4.7:9b, qwen3.5:4b (tool calling). GPU required.
               </p>
             </div>
           </div>
@@ -674,7 +856,7 @@ export function AIProviderConfig({
         {selectedProvider === "custom" && (
           <div className="space-y-1">
             <div className="space-y-1">
-              <Label htmlFor="baseUrl" className="text-xs">base url</Label>
+              <Label htmlFor="baseUrl" className="text-xs">Base URL</Label>
               <Input
                 id="baseUrl"
                 type="text"
@@ -687,12 +869,12 @@ export function AIProviderConfig({
               />
             </div>
             <div className="space-y-1">
-              <Label htmlFor="apiKey" className="text-xs">api key</Label>
+              <Label htmlFor="apiKey" className="text-xs">API key</Label>
               <div className="relative">
                 <Input
                   id="apiKey"
                   type={showApiKey ? "text" : "password"}
-                  placeholder="your-api-key"
+                  placeholder={ui("your-api-key")}
                   value={formData.apiKey || ""}
                   onChange={(e) =>
                     setFormData({ ...formData, apiKey: e.target.value })
@@ -715,27 +897,19 @@ export function AIProviderConfig({
               </div>
             </div>
             <div className="space-y-1">
-              <Label htmlFor="model" className="text-xs">model</Label>
-              <div className="relative">
-                <Input
-                  id="model"
-                  type="text"
-                  list="custom-models"
-                  placeholder={isLoadingModels ? "loading..." : "type or select model"}
-                  value={formData.model || ""}
-                  onChange={(e) =>
-                    setFormData({ ...formData, model: e.target.value })
-                  }
-                  className="h-8 text-sm"
-                />
-                {openaiModels.length > 0 && (
-                  <datalist id="custom-models">
-                    {openaiModels.map((model) => (
-                      <option key={model.id} value={model.id} />
-                    ))}
-                  </datalist>
-                )}
-              </div>
+              <Label htmlFor="model" className="text-xs">Model</Label>
+              <ModelPicker
+                id="model"
+                value={formData.model}
+                models={openaiModels.map((model) => model.id)}
+                onValueChange={(model) => setFormData({ ...formData, model })}
+                status={modelDiscoveryStatus}
+                errorMessage={modelDiscoveryError}
+                idleMessage="enter a valid base URL to discover models"
+                placeholder={ui("Type or select model")}
+                emptyMessage={ui("No models discovered — type a model name manually")}
+                allowManualEntry
+              />
             </div>
           </div>
         )}
@@ -743,29 +917,22 @@ export function AIProviderConfig({
         {selectedProvider === "openai-chatgpt" && (
           <div className="space-y-1">
             <div className="space-y-1">
-              <Label className="text-xs">chatgpt account</Label>
-              <ChatGptSignInButton />
+              <Label className="text-xs">Chatgpt account</Label>
+              <ChatGptSignInButton onAuthChange={() => setChatgptAuthRevision((revision) => revision + 1)} />
             </div>
             <div className="space-y-1">
-              <Label htmlFor="model" className="text-xs">model</Label>
-              <Input
+              <Label htmlFor="model" className="text-xs">Model</Label>
+              <ModelPicker
                 id="model"
-                type="text"
-                list="chatgpt-models"
+                value={formData.model}
+                models={openaiModels.map((model) => model.id)}
+                onValueChange={(model) => setFormData({ ...formData, model })}
+                status={modelDiscoveryStatus}
+                errorMessage={modelDiscoveryError}
                 placeholder="gpt-5.6-terra"
-                value={formData.model || ""}
-                onChange={(e) =>
-                  setFormData({ ...formData, model: e.target.value })
-                }
-                className="h-8 text-sm"
+                emptyMessage={ui("No ChatGPT models discovered — type a model name manually")}
+                allowManualEntry
               />
-              {openaiModels.length > 0 && (
-                <datalist id="chatgpt-models">
-                  {openaiModels.map((model) => (
-                    <option key={model.id} value={model.id} />
-                  ))}
-                </datalist>
-              )}
             </div>
           </div>
         )}
@@ -774,7 +941,7 @@ export function AIProviderConfig({
           <div className="space-y-1">
             {selectedProvider === "anthropic" && (
               <div className="space-y-1 pt-1">
-                <Label htmlFor="anthropicApiKey" className="text-xs">api key</Label>
+                <Label htmlFor="anthropicApiKey" className="text-xs">API key</Label>
                 <div className="relative">
                   <Input
                     id="anthropicApiKey"
@@ -798,19 +965,19 @@ export function AIProviderConfig({
             )}
 
             <div className="space-y-1">
-              <Label htmlFor="model" className="text-xs">model</Label>
+              <Label htmlFor="model" className="text-xs">Model</Label>
               <Select
                 value={formData.model}
                 onValueChange={(value) => setFormData({ ...formData, model: value })}
               >
                 <SelectTrigger className="h-8 text-sm">
-                  <SelectValue placeholder="select model" />
+                  <SelectValue placeholder={ui("Select model")} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="claude-opus-5">claude opus 5</SelectItem>
-                  <SelectItem value="claude-fable-5">claude fable 5</SelectItem>
-                  <SelectItem value="claude-opus-4-8">claude opus 4.8</SelectItem>
-                  <SelectItem value="claude-sonnet-5">claude sonnet 5</SelectItem>
+                  <SelectItem value="claude-opus-5">Claude opus 5</SelectItem>
+                  <SelectItem value="claude-fable-5">Claude fable 5</SelectItem>
+                  <SelectItem value="claude-opus-4-8">Claude opus 4.8</SelectItem>
+                  <SelectItem value="claude-sonnet-5">Claude sonnet 5</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -819,7 +986,7 @@ export function AIProviderConfig({
 
         {selectedProvider === "screenpipe-cloud" && (
           <div className="space-y-1">
-            <Label htmlFor="model" className="text-xs">model</Label>
+            <Label htmlFor="model" className="text-xs">Model</Label>
             <Select
               value={formData.model}
               onValueChange={async (value) => {
@@ -827,7 +994,7 @@ export function AIProviderConfig({
               }}
             >
               <SelectTrigger className="h-8 text-sm">
-                <SelectValue placeholder="select model" />
+                <SelectValue placeholder={ui("Select model")} />
               </SelectTrigger>
               <SelectContent>
                 {piModels.map((m) => {
@@ -836,13 +1003,13 @@ export function AIProviderConfig({
                   return (
                   <SelectItem key={m.id} value={m.id} disabled={locked} className={locked ? "opacity-60" : undefined}>
                     <span className="flex items-center gap-1.5">
-                      {m.health?.status === 'down' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-red-500" title="overloaded" />}
-                      {m.health?.status === 'degraded' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-yellow-500" title="degraded" />}
-                      {m.name}{m.free ? " (free)" : ""}
-                      {locked && <span className="text-[9px] font-medium text-muted-foreground border rounded px-1">business</span>}
+                      {m.health?.status === 'down' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-red-500" title={ui("Overloaded")} />}
+                      {m.health?.status === 'degraded' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-yellow-500" title={ui("Degraded")} />}
+                      {m.name}{m.free ? ui(" (free)") : ""}
+                      {locked && <span className="text-[9px] font-medium text-muted-foreground border rounded px-1">Business</span>}
                       {!locked && costLabel && <span className="text-[9px] font-medium text-muted-foreground">{costLabel}</span>}
-                      {m.recommended_for?.includes('pipes') && <span className="text-[9px] text-muted-foreground bg-muted rounded px-1">pipes</span>}
-                      {m.health?.status === 'down' && <span className="text-[9px] text-red-400 ml-1">overloaded</span>}
+                      {m.recommended_for?.includes('pipes') && <span className="text-[9px] text-muted-foreground bg-muted rounded px-1">Tasks</span>}
+                      {m.health?.status === 'down' && <span className="text-[9px] text-red-400 ml-1">Overloaded</span>}
                     </span>
                   </SelectItem>
                   );
@@ -863,67 +1030,273 @@ export function AIProviderConfig({
           </div>
         )}
 
+        {selectedProvider && requiresAiPresetConnectionTest(selectedProvider) && (
+          <div className="space-y-2 border p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-medium">Connection test</p>
+                <p className={cn(
+                  "text-[10px]",
+                  (connectionTestStatus === "fail" && connectionTestResultIsCurrent) ||
+                    (connectionTestRequired && !connectionTestPassed)
+                    ? "text-destructive"
+                    : "text-muted-foreground",
+                )}>
+                  {Object.values(connectionFieldErrors)[0] ||
+                    (connectionTestPassed
+                      ? connectionTestMessage
+                      : connectionTestStatus === "testing"
+                      ? connectionTestMessage
+                      : connectionTestStatus === "fail" && connectionTestResultIsCurrent
+                      ? connectionTestMessage
+                      : connectionTestRequired
+                      ? ui("Required before saving")
+                      : ui("Optional for unchanged settings"))}
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={handleConnectionTest}
+                disabled={
+                  connectionTestStatus === "testing" ||
+                  Object.keys(connectionFieldErrors).length > 0
+                }
+              >
+                {connectionTestStatus === "testing" && (
+                  <Loader2 className="mr-1.5 h-3 w-3 animate-spin" />
+                )}
+                {connectionTestPassed ? ui("retest") : ui("test connection")}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {selectedProvider && (
+          <div className="space-y-1">
+            <Label htmlFor="name" className="flex items-center gap-2 text-xs">
+              Name
+              {idError && (
+                <span className="text-xs text-destructive font-normal">
+                  {idError}
+                </span>
+              )}
+            </Label>
+            <Input
+              id="name"
+              type="text"
+              placeholder={ui("Generated automatically")}
+              value={formData.id ?? ""}
+              onChange={(e) => handleIdChange(e.target.value)}
+              onBlur={refillEmptyName}
+              className={cn(
+                "font-mono h-8 text-sm",
+                idError && "border-destructive focus-visible:ring-destructive",
+              )}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              disabled={
+                Boolean(defaultPreset?.id) &&
+                settings.aiPresets.some((p) => p.id === defaultPreset?.id)
+              }
+            />
+          </div>
+        )}
+
         <button
           type="button"
           className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
           onClick={() => setShowAdvanced(!showAdvanced)}
         >
           <span>{showAdvanced ? "▾" : "▸"}</span>
-          <span>advanced</span>
+          <span>Advanced</span>
         </button>
 
         {showAdvanced && (
           <div className="space-y-1.5">
-            {selectedProvider !== "screenpipe-cloud" && (
-              <>
-                <div className="space-y-1">
-                  <Label htmlFor="maxContextTokens" className="text-xs">model context tokens</Label>
-                  <Input
-                    id="maxContextTokens"
-                    type="number"
-                    min={32768}
-                    max={500000}
-                    step={1024}
-                    value={Math.ceil((formData.maxContextChars || 512000) / 4)}
-                    onChange={(e) => {
-                      const tokens = parseInt(e.target.value) || 128000;
-                      setFormData({ ...formData, maxContextChars: tokens * 4 });
-                    }}
-                    className="h-6 text-[10px]"
+            <div className="space-y-1">
+              <p className="text-xs font-medium">Use a model directly</p>
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  type="button"
+                  variant={selectedProvider === "openai-chatgpt" ? "default" : "outline"}
+                  className="flex h-8 items-center justify-center gap-1.5 px-3 text-xs"
+                  onClick={() => {
+                    setSelectedProvider("openai-chatgpt");
+                    setFormData({
+                      ...formData,
+                      provider: "openai-chatgpt",
+                      url: "https://api.openai.com/v1",
+                      model: "gpt-5.6-terra",
+                    });
+                  }}
+                >
+                  <Icons.openai className="h-3.5 w-3.5" />
+                  <span>Chatgpt</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant={selectedProvider === "anthropic" ? "default" : "outline"}
+                  className="flex h-8 items-center justify-center gap-1.5 px-3 text-xs"
+                  onClick={() => {
+                    setSelectedProvider("anthropic");
+                    setFormData({
+                      ...formData,
+                      provider: "anthropic",
+                      url: "",
+                      model: "claude-sonnet-5",
+                    });
+                  }}
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/images/claude-ai.svg" alt="" className="h-3.5 w-3.5 rounded-sm" />
+                  <span>Claude API</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant={selectedProvider === "native-ollama" ? "default" : "outline"}
+                  className="flex h-8 items-center justify-center gap-1.5 px-3 text-xs"
+                  onClick={() => {
+                    setSelectedProvider("native-ollama");
+                    setFormData({
+                      ...formData,
+                      provider: "native-ollama",
+                      url: "http://localhost:11434/v1",
+                    });
+                  }}
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/images/ollama.png"
+                    alt=""
+                    className="h-3.5 w-3.5 object-contain dark:invert"
                   />
-                  <p className="text-[10px] text-muted-foreground">
-                    match your provider&apos;s context window (for example, Ollama num_ctx); Screenpipe agents need at least 32,768
-                  </p>
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="maxTokens" className="text-xs">max output tokens</Label>
-                  <Input
-                    id="maxTokens"
-                    type="number"
-                    min={256}
-                    max={128000}
-                    step={256}
-                    value={(formData as any).maxTokens ?? 4096}
-                    onChange={(e) =>
-                      setFormData({ ...formData, maxTokens: parseInt(e.target.value) || 4096 } as any)
+                  <span>Ollama</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant={selectedProvider === "custom" ? "default" : "outline"}
+                  className="flex h-8 items-center justify-center gap-1.5 px-3 text-xs"
+                  onClick={() => {
+                    setSelectedProvider("custom");
+                    setFormData({
+                      ...formData,
+                      provider: "custom",
+                      url: "",
+                    });
+                  }}
+                >
+                  <Icons.settings className="h-3.5 w-3.5" />
+                  <span>Use an API key</span>
+                </Button>
+              </div>
+            </div>
+            {acpEnabled && customAcpAdapter && (
+              <div className="space-y-1">
+                <p className="text-xs font-medium">Connect another agent</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    variant={
+                      selectedProvider === "acp" &&
+                      formData.acpAgent?.id === customAcpAdapter.id
+                        ? "default"
+                        : "outline"
                     }
-                    className="h-6 text-[10px]"
-                  />
+                    className="flex h-8 items-center justify-center gap-1.5 px-3 text-xs"
+                    onClick={() => {
+                      const nextAgent = acpAgentForSelection(
+                        formData.acpAgent,
+                        customAcpAdapter.id,
+                      );
+                      setSelectedProvider("acp");
+                      setFormData({
+                        ...formData,
+                        provider: "acp",
+                        url: "",
+                        model: nextAgent.id,
+                        acpAgent: nextAgent,
+                      });
+                    }}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={customAcpAdapter.imageSrc}
+                      alt=""
+                      className="h-3.5 w-3.5 rounded-sm"
+                    />
+                    <span>Use a command</span>
+                  </Button>
                 </div>
-              </>
+              </div>
+            )}
+            {selectedProvider && (
+              <>
+            {resolvedModelLimits && (
+              <p className="text-[10px] text-muted-foreground">
+                Known model limits are configured automatically
+              </p>
+            )}
+            {selectedProvider !== "screenpipe-cloud" &&
+              selectedProvider !== "acp" &&
+              !resolvedModelLimits?.contextWindow && (
+              <div className="space-y-1">
+                <Label htmlFor="maxContextTokens" className="text-xs">Model context tokens</Label>
+                <Input
+                  id="maxContextTokens"
+                  type="number"
+                  min={32768}
+                  max={2000000}
+                  step={1024}
+                  value={Math.ceil((formData.maxContextChars || 512000) / 4)}
+                  onChange={(e) => {
+                    const tokens = parseInt(e.target.value) || 128000;
+                    setFormData({ ...formData, maxContextChars: tokens * 4 });
+                  }}
+                  className="h-6 text-[10px]"
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Use this only when the endpoint does not publish a context window; Screenpipe agents need at least 32,768
+                </p>
+              </div>
+            )}
+            {selectedProvider !== "screenpipe-cloud" &&
+              selectedProvider !== "acp" &&
+              !resolvedModelLimits?.maxOutputTokens && (
+              <div className="space-y-1">
+                <Label htmlFor="maxTokens" className="text-xs">Max output tokens</Label>
+                <Input
+                  id="maxTokens"
+                  type="number"
+                  min={256}
+                  max={128000}
+                  step={256}
+                  value={formData.maxTokens ?? 4096}
+                  onChange={(e) =>
+                    setFormData({ ...formData, maxTokens: parseInt(e.target.value) || 4096 })
+                  }
+                  className="h-6 text-[10px]"
+                />
+              </div>
             )}
             <div className="space-y-1">
-              <Label htmlFor="prompt" className="text-xs">prompt</Label>
+              <Label htmlFor="prompt" className="text-xs">Prompt</Label>
               <Textarea
                 id="prompt"
                 value={formData.prompt || DEFAULT_PROMPT}
                 onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
                   setFormData({ ...formData, prompt: e.target.value })
                 }
-                placeholder="enter your custom prompt here"
+                placeholder={ui("Enter your custom prompt here")}
                 className="min-h-[60px] max-h-[100px] text-xs resize-none"
               />
             </div>
+              </>
+            )}
           </div>
         )}
 
@@ -932,13 +1305,26 @@ export function AIProviderConfig({
           className="w-full h-7 text-xs"
           disabled={
             isLoading ||
-            Boolean(!formData.id?.length || !formData.model?.length)
+            !selectedProvider ||
+            Boolean(idError) ||
+            !formData.id?.length ||
+            !formData.model?.length ||
+            Object.keys(connectionFieldErrors).length > 0 ||
+            (connectionTestRequired && !connectionTestPassed) ||
+            (formData.provider === "acp" &&
+              formData.acpAgent?.id === "custom" &&
+              !formData.acpAgent?.command?.trim()) ||
+            (formData.provider === "acp" && acpInstallBlocked)
           }
         >
           {isLoading ? (
             <Icons.spinner className="mr-2 h-3 w-3 animate-spin" />
           ) : null}
-          {defaultPreset ? "save changes" : "continue"}
+          {{
+            create: ui("continue"),
+            edit: ui("save changes"),
+            copy: ui("create copy"),
+          }[mode]}
         </Button>
       </form>
     </div>
@@ -946,14 +1332,30 @@ export function AIProviderConfig({
 }
 
 interface AIPresetDialogProps {
+  allowAgentPresets?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSave: (preset: Partial<AIPreset>) => void;
   preset?: AIPreset;
   showLoginCta?: boolean;
+  mode: PresetDialogMode;
 }
 
 interface AIPresetsSelectorProps {
+  allowAgentPresets?: boolean;
+  /** Host-owned choices rendered alongside saved presets without changing chat defaults. */
+  builtinOptions?: {
+    id: string;
+    label: string;
+    icon?: ReactNode;
+    badge?: string;
+    description?: string;
+    selected: boolean;
+    onSelect: () => void;
+  }[];
+  selectionLabel?: ReactNode;
+  presetFilter?: (preset: AIPreset) => boolean;
+  disabled?: boolean;
   recommendedPresets?: RecommendedPreset[];
   shortcutKey?: string;
   onPresetChange?: (preset: AIPreset) => void;
@@ -962,8 +1364,8 @@ interface AIPresetsSelectorProps {
   showLoginCta?: boolean;
   /** Controlled mode: override which preset id is shown as selected */
   controlledPresetId?: string | null;
-  /** Controlled mode: callback when user picks a preset (null = "none") */
-  onControlledSelect?: (presetId: string | null) => void;
+  /** Controlled mode: callback when user picks or creates a preset (null = "none") */
+  onControlledSelect?: (preset: AIPreset | null) => void;
   /** Show a "none" option at the top of the list */
   allowNone?: boolean;
   /** Label shown for the none option */
@@ -974,19 +1376,29 @@ interface AIPresetsSelectorProps {
   containerClassName?: string;
   /** Class applied to the trigger button. */
   triggerClassName?: string;
+  /** Accessible label for surfaces where the visible model name needs context. */
+  triggerAriaLabel?: string;
   /** For tight composer UIs, show the active model instead of preset details. */
   showModelOnly?: boolean;
+  /** ACP composers expose the live model in a separate control, so the preset
+   *  switcher can collapse to the provider mark instead of repeating its name. */
+  providerIconOnly?: boolean;
   /** Notify parent surfaces when the preset popover opens or closes. */
   onOpenChange?: (open: boolean) => void;
+  /** Optional controls that belong with model selection in the same popover. */
+  popoverFooter?: ReactNode;
 }
 
 export const AIPresetDialog = ({
+  allowAgentPresets = true,
   open,
   onOpenChange,
   onSave,
   preset,
   showLoginCta = true,
+  mode,
 }: AIPresetDialogProps) => {
+  const ui = useGT();
   const handleProviderSubmit = (providerData: any) => {
     const newPreset: Partial<AIPreset> = {
       ...preset,
@@ -996,10 +1408,13 @@ export const AIPresetDialog = ({
       id: providerData.id,
       maxContextChars: providerData.maxContextChars,
       prompt: providerData.prompt,
+      // Coding agent presets are defined by their agent config; dropping it
+      // here saved presets with provider "acp" but no agent.
+      acpAgent: providerData.provider === "acp" ? providerData.acpAgent : undefined,
     };
 
-    // Screenpipe Cloud: max output is defined per model in the gateway catalog (see screenpipe_cloud_models in Rust).
-    // Do not persist or override maxTokens from this dialog — avoids defaulting to 4096 and matches Settings.
+    // Screenpipe Cloud gets its output budget from the gateway catalog. Direct
+    // providers retain the resolved value or the user's unknown-model fallback.
     if (providerData.provider !== "screenpipe-cloud") {
       (newPreset as any).maxTokens = (providerData as any).maxTokens ?? 4096;
     }
@@ -1022,6 +1437,7 @@ export const AIPresetDialog = ({
         provider: preset.provider,
         url: preset.url,
         model: preset.model,
+        acpAgent: preset.acpAgent,
         maxContextChars: preset.maxContextChars,
         ...(preset.provider !== "screenpipe-cloud"
           ? { maxTokens: (preset as any).maxTokens ?? 4096 }
@@ -1037,18 +1453,26 @@ export const AIPresetDialog = ({
       <DialogContent className="w-full max-w-md sm:max-w-lg max-h-[80vh] overflow-y-auto p-0">
         <DialogHeader className="sr-only">
           <DialogTitle>
-            {preset ? "Edit Preset" : "Create New Preset"}
+            {{
+              create: ui("Create New Preset"),
+              edit: ui("Edit Preset"),
+              copy: ui("Duplicate Preset"),
+            }[mode]}
           </DialogTitle>
           <DialogDescription>
-            {preset
-              ? "Modify your AI preset settings here. Click save when you're done."
-              : "Configure your AI preset settings here. Click continue when you're done."}
+            {{
+              create: ui("Configure your AI preset settings here. Click continue when you're done."),
+              edit: ui("Modify your AI preset settings here. Click save when you're done."),
+              copy: ui("Create a new preset from these settings. The original stays unchanged."),
+            }[mode]}
           </DialogDescription>
         </DialogHeader>
         <AIProviderConfig
+          allowAgentPresets={allowAgentPresets}
           onSubmit={handleProviderSubmit}
           defaultPreset={defaultPreset}
           showLoginCta={showLoginCta}
+          mode={mode}
         />
       </DialogContent>
     </Dialog>
@@ -1056,6 +1480,8 @@ export const AIPresetDialog = ({
 };
 
 export const AIPresetsSelector = ({
+  allowAgentPresets = true,
+  builtinOptions, selectionLabel, presetFilter, disabled = false,
   recommendedPresets,
   shortcutKey = "/",
   onPresetChange,
@@ -1068,15 +1494,21 @@ export const AIPresetsSelector = ({
   compact = false,
   containerClassName,
   triggerClassName,
+  triggerAriaLabel,
   showModelOnly = false,
+  providerIconOnly = false,
   onOpenChange,
+  popoverFooter,
 }: AIPresetsSelectorProps) => {
+
+  const ui = useGT();
   const { settings, updateSettings } = useSettings();
   const [open, setOpen] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedPresetToEdit, setSelectedPresetToEdit] = useState<
     AIPreset | undefined
   >();
+  const [dialogMode, setDialogMode] = useState<PresetDialogMode>("create");
   const isControlled = onControlledSelect !== undefined;
   const { isManagedDeployment, policy: enterprisePolicy } = useManagedPolicy();
   const aiPresetPolicy = enterprisePolicy.aiPresetPolicy ?? DEFAULT_ENTERPRISE_AI_PRESET_POLICY;
@@ -1094,12 +1526,18 @@ export const AIPresetsSelector = ({
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const aiPresets = useMemo(() => {
-    const presets = (settings?.aiPresets || []) as AIPreset[];
-    return isManagedDeployment ? filterPresetsForEnterprisePolicy(presets, aiPresetPolicy) : presets;
-  }, [settings?.aiPresets, isManagedDeployment, aiPresetPolicy]);
+    const presets = ((settings?.aiPresets || []) as AIPreset[]).filter(preset => !presetFilter || presetFilter(preset));
+    return isManagedDeployment
+      ? filterPresetsForEnterprisePolicy(presets, aiPresetPolicy)
+      : presets;
+  }, [settings?.aiPresets, isManagedDeployment, aiPresetPolicy, presetFilter]);
 
   const selectedPreset = useMemo(() => {
-    if (isControlled) return controlledPresetId ?? undefined;
+    if (isControlled) {
+      return aiPresets.some((preset) => preset.id === controlledPresetId)
+        ? controlledPresetId ?? undefined
+        : undefined;
+    }
     // Use the first preset or default preset
     const defaultPreset = aiPresets.find(
       (preset) => preset.defaultPreset,
@@ -1118,6 +1556,18 @@ export const AIPresetsSelector = ({
     [aiPresets, selectedPreset]
   );
 
+  // Hosted frontier models burn the monthly AI allowance several times faster
+  // than the efficient lane. Surface that next to the model name so the user
+  // learns it before sending, not from a limit error days later.
+  const selectedModelAllowanceNotice = useMemo(
+    () =>
+      modelAllowanceNotice(
+        selectedPresetData?.provider,
+        selectedPresetData?.model,
+      ),
+    [selectedPresetData?.provider, selectedPresetData?.model]
+  );
+
   useEffect(() => {
     if (onPresetChange) {
       onPresetChange(aiPresets.find((p) => p.id === selectedPreset) as AIPreset);
@@ -1126,7 +1576,9 @@ export const AIPresetsSelector = ({
   }, [selectedPreset, onPresetChange]);
 
   useEffect(() => {
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!shortcutKey || disabled) return;
       // Check for Cmd/Ctrl + /
       if ((e.metaKey || e.ctrlKey) && e.key === shortcutKey) {
         e.preventDefault();
@@ -1141,7 +1593,7 @@ export const AIPresetsSelector = ({
         if (isControlled) {
           // Controlled (e.g. chat composer): cycle the host's local selection
           // without rewriting the user's default preset in settings.
-          onControlledSelect?.(nextPreset.id);
+          onControlledSelect?.(nextPreset);
         } else {
           const updatedPresets = aiPresets.map((p) => ({
             ...p,
@@ -1151,43 +1603,52 @@ export const AIPresetsSelector = ({
           onPresetSaved?.(nextPreset);
         }
 
-        toast.success("Preset changed", {
-          description: `Switched to ${nextPreset.id} (${nextPreset.model})`,
+        toast({
+          title: ui("Preset changed"),
+          description: ui("Switched to {value1} ({value2})", { value1: nextPreset.id, value2: nextPreset.model }),
         });
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [aiPresets, selectedPreset, updateSettings, shortcutKey, onPresetSaved, isControlled, onControlledSelect]);
+  }, [aiPresets, selectedPreset, updateSettings, shortcutKey, disabled, onPresetSaved, isControlled, onControlledSelect]);
 
   const handleSavePreset = (preset: Partial<AIPreset>) => {
     if (!canManageEmployeePresets) {
-      toast.error("Managed by your organization", {
-        description: "Your admin controls which AI presets are available",
+      toast({
+        title: ui("Managed by your organization"),
+        description: ui("Your admin controls which AI presets are available"),
+        variant: "destructive",
       });
       return;
     }
 
     if (!preset.id) {
-      toast.error("Please enter a name for this preset", {
-        description: "Name is required",
+      toast({
+        title: ui("Please enter a name for this preset"),
+        description: ui("Name is required"),
+        variant: "destructive",
       });
       return;
     }
 
     if (!settings?.aiPresets) {
-      toast.error("Error", {
-        description: "Settings not initialized",
+      toast({
+        title: ui("Error"),
+        description: ui("Settings not initialized"),
+        variant: "destructive",
       });
       return;
     }
 
+    let createdPreset: AIPreset | undefined;
+
     // If we're editing an existing preset
     if (selectedPresetToEdit) {
-      // If this is a copy/duplicate operation, treat it as a new preset
+      // A copy (or a preset that no longer exists) is saved as a new preset
       if (
-        preset.id !== selectedPresetToEdit.id ||
+        dialogMode === "copy" ||
         !settings.aiPresets.some((p) => p.id === preset.id)
       ) {
         // Check for duplicate ID
@@ -1196,8 +1657,10 @@ export const AIPresetsSelector = ({
         );
 
         if (existingPreset) {
-          toast.error("Name already exists", {
-            description: "Please choose a different name",
+          toast({
+            title: ui("Name already exists"),
+            description: ui("Please choose a different name"),
+            variant: "destructive",
           });
           return;
         }
@@ -1213,8 +1676,9 @@ export const AIPresetsSelector = ({
           ],
         });
 
-        toast.success("Preset copied", {
-          description: "New preset has been created from copy",
+        toast({
+          title: ui("Preset copied"),
+          description: ui("New preset has been created from copy"),
         });
       } else {
         // Normal edit operation
@@ -1236,8 +1700,9 @@ export const AIPresetsSelector = ({
           });
         }
 
-        toast.success("Preset updated", {
-          description: "Your changes have been saved",
+        toast({
+          title: ui("Preset updated"),
+          description: ui("Your changes have been saved"),
         });
       }
     } else {
@@ -1247,39 +1712,50 @@ export const AIPresetsSelector = ({
       );
 
       if (existingPreset) {
-        toast.error("Name already exists", {
-          description: "Please choose a different name",
+        toast({
+          title: ui("Name already exists"),
+          description: ui("Please choose a different name"),
+          variant: "destructive",
         });
         return;
       }
 
       // Handle first preset creation
       if (settings.aiPresets.length === 0) {
-        const newPreset = {
+        createdPreset = {
           ...preset,
           defaultPreset: true,
         } as AIPreset;
 
         updateSettings({
-          aiPresets: [newPreset],
-         
+          aiPresets: [createdPreset],
+
         });
       } else {
         // Adding a new preset
+        createdPreset = {
+          ...preset,
+          defaultPreset: false,
+        } as AIPreset;
         updateSettings({
           aiPresets: [
             ...settings.aiPresets,
-            {
-              ...preset,
-              defaultPreset: false,
-            } as AIPreset,
+            createdPreset,
           ],
         });
       }
 
-      toast.success("Preset created", {
-        description: "New preset has been added",
+      toast({
+        title: ui("Preset created"),
+        description: ui("New preset has been added"),
       });
+    }
+
+    // A newly created preset belongs to the controlled surface that created
+    // it. Pass the full value so the host can activate it immediately without
+    // waiting for the settings store to publish the updated preset list.
+    if (isControlled && createdPreset) {
+      onControlledSelect(createdPreset);
     }
 
     // Notify parent to restart Pi only when the edited preset is the one in use.
@@ -1302,8 +1778,10 @@ export const AIPresetsSelector = ({
 
   const handleDuplicatePreset = (preset: AIPreset) => {
     if (!canManageEmployeePresets || isEnterpriseManagedPreset(preset)) {
-      toast.error("Managed by your organization", {
-        description: "Your admin controls which AI presets are available",
+      toast({
+        title: ui("Managed by your organization"),
+        description: ui("Your admin controls which AI presets are available"),
+        variant: "destructive",
       });
       return;
     }
@@ -1320,18 +1798,22 @@ export const AIPresetsSelector = ({
       id: newName,
       defaultPreset: false,
     });
+    setDialogMode("copy");
     setDialogOpen(true);
   };
 
   const handleEditPreset = (preset: AIPreset) => {
     if (!canManageEmployeePresets || isEnterpriseManagedPreset(preset)) {
-      toast.error("Managed by your organization", {
-        description: "Your admin controls which AI presets are available",
+      toast({
+        title: ui("Managed by your organization"),
+        description: ui("Your admin controls which AI presets are available"),
+        variant: "destructive",
       });
       return;
     }
 
     setSelectedPresetToEdit(preset);
+    setDialogMode("edit");
     setDialogOpen(true);
   };
 
@@ -1339,8 +1821,10 @@ export const AIPresetsSelector = ({
     if (!settings?.aiPresets) return;
     if (preset.defaultPreset) return;
     if (isManagedDeployment && aiPresetPolicy.lock_default_preset) {
-      toast.error("Default preset is locked", {
-        description: "Your admin controls the default AI preset",
+      toast({
+        title: ui("Default preset is locked"),
+        description: ui("Your admin controls the default AI preset"),
+        variant: "destructive",
       });
       return;
     }
@@ -1359,52 +1843,58 @@ export const AIPresetsSelector = ({
       onPresetSaved(preset);
     }
 
-    toast.success("Default preset updated", {
-      description: `${preset.id} is now the default preset`,
+    toast({
+      title: ui("Default preset updated"),
+      description: ui("{value1} is now the default preset", { value1: preset.id }),
     });
   };
 
-  const handleRemovePreset = (preset: AIPreset) => {
+  const handleRemovePreset = async (preset: AIPreset) => {
     if (!settings?.aiPresets) return;
     if (!canManageEmployeePresets || isEnterpriseManagedPreset(preset)) {
-      toast.error("Managed by your organization", {
-        description: "Your admin controls which AI presets are available",
+      toast({
+        title: ui("Managed by your organization"),
+        description: ui("Your admin controls which AI presets are available"),
+        variant: "destructive",
       });
       return;
     }
 
-    // Safety net: prevent deletion of the last screenpipe-cloud preset for subscribers
-    if (preset.provider === "screenpipe-cloud" && settings.user?.cloud_subscribed) {
-      const cloudPresets = settings.aiPresets.filter((p) => p.provider === "screenpipe-cloud");
-      if (cloudPresets.length <= 1) {
-        return;
-      }
-    }
-
-    if (preset.defaultPreset) {
-      toast.error("Cannot delete default preset", {
-        description: "Please set another preset as default first",
+    if (settings.aiPresets.length <= 1) {
+      toast({
+        title: ui("Cannot delete preset"),
+        description: ui("At least one AI preset is required"),
+        variant: "destructive",
       });
       return;
     }
 
-    const updatedPresets = settings.aiPresets.filter((p) => p.id !== preset.id);
-    updateSettings({
-      aiPresets: updatedPresets,
-    });
-
-    toast.success("Preset removed", {
-      description: `${preset.id} has been removed`,
-    });
+    let updatedPresets = settings.aiPresets.filter((p) => p.id !== preset.id);
+    // Deleting the default is allowed; promote the first remaining preset so
+    // there is always exactly one default and the user is never stuck.
+    if (preset.defaultPreset && updatedPresets.length > 0 && !updatedPresets.some((p) => p.defaultPreset)) {
+      updatedPresets = updatedPresets.map((p, index) => ({ ...p, defaultPreset: index === 0 }));
+    }
+    try {
+      await updateSettings({ aiPresets: updatedPresets });
+      toast({
+        title: ui("Preset removed"),
+        description: ui("{value1} has been removed", { value1: preset.id }),
+      });
+    } catch (error) {
+      toast({
+        title: ui("Cannot delete preset"),
+        description: error instanceof Error ? error.message : ui("Preset changes could not be saved"),
+        variant: "destructive",
+      });
+    }
   };
 
-  // Hide delete button on the last remaining screenpipe-cloud preset for subscribers
-  const cloudPresetCount = useMemo(
-    () => (settings?.aiPresets || []).filter((p) => p.provider === "screenpipe-cloud").length,
-    [settings?.aiPresets]
-  );
-  const isLastCloudPreset = (preset: AIPreset) =>
-    preset.provider === "screenpipe-cloud" && settings.user?.cloud_subscribed && cloudPresetCount <= 1;
+  const isOnlyPreset = (settings?.aiPresets || []).length <= 1;
+  const selectedProviderName =
+    selectedPresetData?.provider === "acp"
+      ? acpAdapterInfo(selectedPresetData.acpAgent?.id).name
+      : selectedPresetData?.provider || "AI";
 
   return (
     <>
@@ -1439,6 +1929,13 @@ export const AIPresetsSelector = ({
                   type="button"
                   variant="outline"
                   role="combobox"
+                  disabled={disabled}
+                  aria-label={
+                    triggerAriaLabel ??
+                    (providerIconOnly
+                      ? ui("AI provider: {value1}. Change provider", { value1: selectedProviderName })
+                      : undefined)
+                  }
                   aria-expanded={open}
                   className={cn(
                     "w-full justify-between hover:bg-accent hover:text-accent-foreground",
@@ -1447,22 +1944,83 @@ export const AIPresetsSelector = ({
                     triggerClassName
                   )}
                 >
-                  {selectedPreset ? (
+                  {selectionLabel ? <span>{selectionLabel}</span> : selectedPreset ? (
                     showModelOnly ? (
-                      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                      <div className={cn(
+                        "flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden",
+                        providerIconOnly && "justify-center",
+                      )}>
                         {selectedPresetRequiresLogin && (
                           <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
                         )}
-                        <span
-                          className="truncate text-left font-medium"
-                          title={
-                            selectedPresetData
-                              ? `${selectedPresetData.id} (${selectedPresetData.model})`
-                              : undefined
-                          }
-                        >
-                          {selectedPresetData?.model || formatPresetName(selectedPreset)}
-                        </span>
+                        {/* The model name tells people what is selected; the
+                            real colored mark makes the provider scannable when
+                            cycling presets. Decorative because the label is the
+                            accessible name. */}
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={presetImageSrc(
+                            selectedPresetData?.provider,
+                            selectedPresetData?.acpAgent?.id,
+                            selectedPresetData?.model,
+                            selectedPresetData?.url,
+                          )}
+                          alt=""
+                          data-testid="active-model-provider-icon"
+                          className={cn(
+                            "h-4 w-4 shrink-0 object-contain",
+                            presetImageClass(
+                              selectedPresetData?.provider,
+                              selectedPresetData?.acpAgent?.id,
+                              selectedPresetData?.model,
+                              selectedPresetData?.url,
+                            ),
+                          )}
+                        />
+                        {!providerIconOnly && (
+                          <span
+                            className="truncate text-left font-medium"
+                            title={
+                              selectedPresetData
+                                ? `${selectedPresetData.id} (${selectedPresetData.model})`
+                                : undefined
+                            }
+                          >
+                            {/* ACP presets store the adapter id in `model`, so the
+                                raw slug ("claude-acp") is what showed here. Name
+                                the agent instead; the config control beside it
+                                names the model the agent is running. */}
+                            {selectedPresetData?.provider === "acp"
+                              ? acpAdapterInfo(selectedPresetData.acpAgent?.id).name
+                              : compactModelLabel(selectedPresetData?.model || "") ||
+                                formatPresetName(selectedPreset)}
+                          </span>
+                        )}
+                        {!providerIconOnly && selectedModelAllowanceNotice && (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span
+                                  data-testid="model-allowance-notice"
+                                  aria-label={selectedModelAllowanceNotice.description}
+                                  className={cn(
+                                    "shrink-0 rounded-sm px-1 py-px text-[10px] font-medium leading-none",
+                                    selectedModelAllowanceNotice.tier === "highest"
+                                      ? "bg-amber-500/15 text-amber-600 dark:text-amber-500"
+                                      : "bg-muted text-muted-foreground",
+                                  )}
+                                >
+                                  {selectedModelAllowanceNotice.tier === "highest"
+                                    ? "$$"
+                                    : "$"}
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top" className="max-w-[260px]">
+                                {selectedModelAllowanceNotice.description}
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        )}
                       </div>
                     ) : (
                       <div className="flex w-full items-center justify-between gap-2 overflow-hidden min-w-0">
@@ -1487,13 +2045,17 @@ export const AIPresetsSelector = ({
                   ) : allowNone && isControlled ? (
                     <span className="text-muted-foreground">{noneLabel}</span>
                   ) : (
-                    "select ai preset..."
+                    ui("Select AI preset...")
                   )}
-                  <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+                  {!providerIconOnly && (
+                    <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+                  )}
                 </Button>
               </PopoverTrigger>
               <TooltipContent>
-                {selectedPresetRequiresLogin ? (
+                {providerIconOnly ? (
+                  <p>{selectedProviderName} · switch provider</p>
+                ) : selectedPresetRequiresLogin ? (
                   <p className="text-muted-foreground">
                     Login required to use this preset
                   </p>
@@ -1503,7 +2065,7 @@ export const AIPresetsSelector = ({
                     <kbd className="px-1.5 py-0.5 text-xs font-semibold bg-muted rounded">
                       ⌘/
                     </kbd>
-                    <span>to cycle presets</span>
+                    <span>To cycle presets</span>
                   </p>
                 )}
               </TooltipContent>
@@ -1517,9 +2079,9 @@ export const AIPresetsSelector = ({
             className="min-w-[500px] w-[--radix-popover-trigger-width] p-0"
           >
             <Command>
-              <CommandInput placeholder="search presets..." />
+              <CommandInput placeholder={ui("Search presets...")} />
               <CommandList>
-                <CommandEmpty>no presets found.</CommandEmpty>
+                <CommandEmpty>No presets found.</CommandEmpty>
                 {allowNone && (
                   <CommandGroup>
                     <CommandItem
@@ -1563,7 +2125,7 @@ export const AIPresetsSelector = ({
                               {preset.id}
                             </span>
                             <span className="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-xs font-medium shrink-0">
-                              recommended
+                              Recommended
                             </span>
                           </div>
                           <div className="flex items-center justify-end gap-2 text-xs text-muted-foreground shrink-0">
@@ -1595,6 +2157,7 @@ export const AIPresetsSelector = ({
                                     defaultPreset: false,
                                   } as AIPreset;
                                   setSelectedPresetToEdit(fullPreset);
+                                  setDialogMode("copy");
                                   setDialogOpen(true);
                                 }}
                               >
@@ -1608,7 +2171,27 @@ export const AIPresetsSelector = ({
                   </CommandGroup>
                 )}
                 <CommandGroup>
+                  {builtinOptions?.map(option => (
+                    <CommandItem
+                      key={option.id}
+                      value={option.id}
+                      aria-label={option.badge ? `${option.label} (${option.badge})` : option.label}
+                      onSelect={() => { option.onSelect(); handleOpenChange(false); }}
+                      className="flex min-h-10 py-2"
+                    >
+                      <div className="flex w-full items-center justify-between gap-2 overflow-hidden">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Check className={cn("h-4 w-4 shrink-0", option.selected ? "opacity-100" : "opacity-0")} />
+                          {option.icon && <span className="h-4 w-4 shrink-0 opacity-80">{option.icon}</span>}
+                          <span className="truncate font-medium">{option.label}</span>
+                          {option.badge && <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs font-medium">{option.badge}</span>}
+                        </div>
+                        {option.description && <span className="truncate text-xs text-muted-foreground">{option.description}</span>}
+                      </div>
+                    </CommandItem>
+                  ))}
                   {aiPresets.map((preset) => {
+
                     const isCloud = preset.provider === "screenpipe-cloud";
                     const piModel = isCloud ? piModels.find(m => m.id === preset.model) : null;
                     const isGated = showUpsell && piModel?.locked;
@@ -1623,7 +2206,7 @@ export const AIPresetsSelector = ({
                         // so string comparison against preset.id would fail
                         if (isGated) return;
                         if (isControlled) {
-                          onControlledSelect(preset.id);
+                          onControlledSelect(preset);
                         } else if (preset.id !== selectedPreset && !aiPresetPolicy.lock_default_preset) {
                           const updatedPresets = (settings.aiPresets || []).map((p) => ({
                             ...p,
@@ -1636,13 +2219,15 @@ export const AIPresetsSelector = ({
 
                           onPresetSaved?.(preset);
 
-                          toast.success("Preset selected", {
-                            description: `${preset.id} is now active`,
+                          toast({
+                            title: ui("Preset selected"),
+                            description: ui("{value1} is now active", { value1: preset.id }),
                           });
                         }
                         handleOpenChange(false);
                       }}
                       className="flex py-2"
+                      data-testid={`ai-preset-option-${preset.id}`}
                     >
                       <div className="flex w-full items-center justify-between gap-2 overflow-hidden">
                         <div className="flex items-center gap-2 min-w-0">
@@ -1654,17 +2239,36 @@ export const AIPresetsSelector = ({
                                 : "opacity-0",
                             )}
                           />
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={presetImageSrc(
+                              preset.provider,
+                              preset.acpAgent?.id,
+                              preset.model,
+                              preset.url,
+                            )}
+                            alt=""
+                            className={cn(
+                              "h-4 w-4 rounded-sm shrink-0 opacity-80",
+                              presetImageClass(
+                                preset.provider,
+                                preset.acpAgent?.id,
+                                preset.model,
+                                preset.url,
+                              ),
+                            )}
+                          />
                           <span className="font-medium truncate max-w-[120px]" title={preset.id}>
                             {formatPresetName(preset.id)}
                           </span>
                           {isGated && (
                             <span className="rounded bg-muted text-muted-foreground px-1.5 py-0.5 text-[10px] font-medium shrink-0 ml-1 border border-border/50">
-                              business plan only
+                              Business plan only
                             </span>
                           )}
                           {preset.defaultPreset && (
                             <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-medium shrink-0">
-                              default
+                              Default
                             </span>
                           )}
                         </div>
@@ -1674,7 +2278,9 @@ export const AIPresetsSelector = ({
                               {preset.provider}
                             </span>
                             <span className="truncate max-w-[120px]">
-                              {preset.model}
+                              {preset.provider === "acp"
+                                ? acpAdapterInfo(preset.acpAgent?.id).name
+                                : preset.model}
                             </span>
                           </div>
                           <div className="flex items-center gap-1">
@@ -1684,6 +2290,7 @@ export const AIPresetsSelector = ({
                                   variant="ghost"
                                   size="icon"
                                   className="h-6 w-6 shrink-0"
+                                  aria-label={ui("Edit {value1}", { value1: preset.id })}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     handleEditPreset(preset);
@@ -1695,6 +2302,7 @@ export const AIPresetsSelector = ({
                                   variant="ghost"
                                   size="icon"
                                   className="h-6 w-6 shrink-0"
+                                  aria-label={ui("Duplicate {value1}", { value1: preset.id })}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     handleDuplicatePreset(preset);
@@ -1717,10 +2325,11 @@ export const AIPresetsSelector = ({
                                 <Star className="h-3.5 w-3.5" />
                               </Button>
                             )}
-                            {!preset.defaultPreset && canManageEmployeePresets && !isEnterpriseManagedPreset(preset) && !isLastCloudPreset(preset) && (
+                            {canManageEmployeePresets && !isEnterpriseManagedPreset(preset) && !isOnlyPreset && (
                               <Button
                                 variant="ghost"
                                 size="icon"
+                                aria-label={ui("Delete {value1}", { value1: preset.id })}
                                 className="h-6 w-6 shrink-0"
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -1743,26 +2352,37 @@ export const AIPresetsSelector = ({
                       onSelect={() => {
                         handleOpenChange(false);
                         setSelectedPresetToEdit(undefined);
+                        setDialogMode("create");
                         setDialogOpen(true);
                       }}
                     >
                       <Plus className="mr-2 h-4 w-4" />
-                      create new preset
+                      Create new preset
                     </CommandItem>
                   </CommandGroup>
                 )}
               </CommandList>
             </Command>
+            {popoverFooter && (
+              <div
+                className="border-t border-border p-3"
+                data-testid="ai-preset-popover-footer"
+              >
+                {popoverFooter}
+              </div>
+            )}
           </PopoverContent>
         </Popover>
         </div>
       </div>
       <AIPresetDialog
+        allowAgentPresets={allowAgentPresets}
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         onSave={handleSavePreset}
         preset={selectedPresetToEdit}
         showLoginCta={showLoginCta}
+        mode={dialogMode}
       />
     </>
   );

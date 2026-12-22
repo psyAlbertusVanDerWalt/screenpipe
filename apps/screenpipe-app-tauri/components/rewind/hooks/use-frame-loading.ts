@@ -4,7 +4,6 @@
 
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { StreamTimeSeriesResponse } from "@/components/rewind/timeline";
-import posthog from "posthog-js";
 import { getApiBaseUrl, appendAuthToken } from "@/lib/api";
 
 // Debounce delay for frame loading (ms) — reduced for arrow keys
@@ -42,6 +41,11 @@ function markChunkFailed(path: string): void {
 // Cache calibrated fps per video file path so we only compute once
 const calibratedFpsCache = new Map<string, number>();
 
+export interface FrameLoadSuccessDetails {
+	frameId: string;
+	mode: "video_seek" | "snapshot_direct" | "search_nav_fallback" | "ffmpeg_fallback";
+}
+
 export function useFrameLoading(opts: {
 	currentFrame: StreamTimeSeriesResponse;
 	adjacentFrames?: StreamTimeSeriesResponse[];
@@ -50,6 +54,7 @@ export function useFrameLoading(opts: {
 	onSearchNavComplete?: () => void;
 	onFrameUnavailable?: () => void;
 	onFrameLoadError?: () => void;
+	onFrameLoadSuccess?: (details: FrameLoadSuccessDetails) => void;
 	videoRef: React.RefObject<HTMLVideoElement | null>;
 	/** Timeline is playing — lets HD chunks play natively instead of seek-stepping */
 	isPlaying?: boolean;
@@ -64,6 +69,7 @@ export function useFrameLoading(opts: {
 		onSearchNavComplete,
 		onFrameUnavailable,
 		onFrameLoadError,
+		onFrameLoadSuccess,
 		videoRef,
 		isPlaying,
 		playbackSpeed,
@@ -100,9 +106,6 @@ export function useFrameLoading(opts: {
 
 	const containerRef = useRef<HTMLDivElement>(null);
 	const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const frameLoadStartTimeRef = useRef<number | null>(null);
-	const framesSkippedRef = useRef<number>(0);
-	const lastFrameIdRef = useRef<string | null>(null);
 	// Track currently loaded video chunk to avoid reloading same file
 	const loadedChunkRef = useRef<string | null>(null);
 	// Generation counter to discard stale events
@@ -113,16 +116,6 @@ export function useFrameLoading(opts: {
 	const filePath = device?.metadata?.file_path;
 	const offsetIndex = device?.offset_index ?? 0;
 	const fpsFromServer = device?.fps ?? 0.5;
-
-	// Track skipped frames for analytics
-	useEffect(() => {
-		if (frameId && lastFrameIdRef.current && frameId !== lastFrameIdRef.current) {
-			if (frameLoadStartTimeRef.current !== null) {
-				framesSkippedRef.current += 1;
-			}
-		}
-		lastFrameIdRef.current = frameId;
-	}, [frameId]);
 
 	// Debounce frame changes — skip debounce for arrow key navigation
 	useEffect(() => {
@@ -229,7 +222,6 @@ export function useFrameLoading(opts: {
 		}
 
 		const gen = ++seekGenRef.current;
-		frameLoadStartTimeRef.current = performance.now();
 
 		const doSeek = async () => {
 			const video = videoRef.current;
@@ -302,6 +294,7 @@ export function useFrameLoading(opts: {
 				setIsLoading(false);
 				setHasError(false);
 				setNaturalDimensions({ width: video.videoWidth, height: video.videoHeight });
+				onFrameLoadSuccess?.({ frameId: fid, mode: "video_seek" });
 				return;
 			}
 
@@ -332,24 +325,7 @@ export function useFrameLoading(opts: {
 				width: video.videoWidth,
 				height: video.videoHeight,
 			});
-
-			// Analytics
-			if (frameLoadStartTimeRef.current !== null) {
-				const loadTime = performance.now() - frameLoadStartTimeRef.current;
-				posthog.capture("timeline_frame_load_time", {
-					duration_ms: Math.round(loadTime),
-					frame_id: fid,
-					success: true,
-					mode: "video_seek",
-					fps_source: calibratedFpsCache.has(path) ? "calibrated" : "server",
-					effective_fps: effectiveFps,
-					frames_skipped: framesSkippedRef.current,
-					image_width: video.videoWidth,
-					image_height: video.videoHeight,
-				});
-				frameLoadStartTimeRef.current = null;
-				framesSkippedRef.current = 0;
-			}
+			onFrameLoadSuccess?.({ frameId: fid, mode: "video_seek" });
 		};
 
 		doSeek().catch((err) => {
@@ -360,7 +336,7 @@ export function useFrameLoading(opts: {
 			loadedChunkRef.current = null;
 			setUseVideoMode(false);
 		});
-	}, [debouncedFrame, useVideoMode, getVideoUrl, resolveEffectiveFps, isSnapshotFrame, searchNavFrame, isPlaying, playbackSpeed]);
+	}, [debouncedFrame, useVideoMode, getVideoUrl, resolveEffectiveFps, isSnapshotFrame, searchNavFrame, isPlaying, playbackSpeed, onFrameLoadSuccess]);
 
 	// Safety net: the <video> must only ever be *playing* during HD native
 	// playback. Pause it in every other state (paused, scrubbing, normal
@@ -384,7 +360,6 @@ export function useFrameLoading(opts: {
 	useEffect(() => {
 		if (!isSnapshotFrame || snapshotFailed || !debouncedFrame?.filePath) return;
 		let cancelled = false;
-		frameLoadStartTimeRef.current = performance.now();
 
 		getVideoUrl(debouncedFrame.filePath).then((url) => {
 			if (cancelled || !url) return;
@@ -396,18 +371,10 @@ export function useFrameLoading(opts: {
 				setIsLoading(false);
 				setHasError(false);
 				setNaturalDimensions({ width: img.naturalWidth, height: img.naturalHeight });
-				if (frameLoadStartTimeRef.current !== null) {
-					const loadTime = performance.now() - frameLoadStartTimeRef.current;
-					posthog.capture("timeline_frame_load_time", {
-						duration_ms: Math.round(loadTime),
-						frame_id: debouncedFrame.frameId,
-						success: true,
-						mode: "snapshot_direct",
-						frames_skipped: framesSkippedRef.current,
-					});
-					frameLoadStartTimeRef.current = null;
-					framesSkippedRef.current = 0;
-				}
+				onFrameLoadSuccess?.({
+					frameId: debouncedFrame.frameId,
+					mode: "snapshot_direct",
+				});
 			};
 			img.onerror = () => {
 				if (cancelled) return;
@@ -417,7 +384,7 @@ export function useFrameLoading(opts: {
 		});
 
 		return () => { cancelled = true; };
-	}, [isSnapshotFrame, snapshotFailed, debouncedFrame?.filePath, debouncedFrame?.frameId, getVideoUrl]);
+	}, [isSnapshotFrame, snapshotFailed, debouncedFrame?.filePath, debouncedFrame?.frameId, getVideoUrl, onFrameLoadSuccess]);
 
 	// Fallback: ffmpeg <img> mode (same as old behavior)
 	// Skipped for snapshot frames that loaded successfully via asset protocol
@@ -440,7 +407,6 @@ export function useFrameLoading(opts: {
 	// Preload fallback image — only swap displayed URL when the new image loads successfully
 	useEffect(() => {
 		if (!fallbackImageUrl) return;
-		frameLoadStartTimeRef.current = performance.now();
 		const img = new Image();
 		img.onload = () => {
 
@@ -448,17 +414,11 @@ export function useFrameLoading(opts: {
 			setIsLoading(false);
 			setHasError(false);
 			setNaturalDimensions({ width: img.naturalWidth, height: img.naturalHeight });
-			if (frameLoadStartTimeRef.current !== null) {
-				const loadTime = performance.now() - frameLoadStartTimeRef.current;
-				posthog.capture("timeline_frame_load_time", {
-					duration_ms: Math.round(loadTime),
-					frame_id: debouncedFrame?.frameId,
-					success: true,
+			if (debouncedFrame?.frameId) {
+				onFrameLoadSuccess?.({
+					frameId: debouncedFrame.frameId,
 					mode: searchNavFrame ? "search_nav_fallback" : "ffmpeg_fallback",
-					frames_skipped: framesSkippedRef.current,
 				});
-				frameLoadStartTimeRef.current = null;
-				framesSkippedRef.current = 0;
 			}
 			// Clear search nav mode after first frame loads so subsequent scrolling uses video seek
 			if (searchNavFrame) {

@@ -43,6 +43,7 @@
 import {
   mountAgentEventBus,
   registerDefault,
+  hasForegroundHandler,
   onTerminated,
   onEvicted,
   type Unregister,
@@ -59,25 +60,43 @@ import {
   loadConversationFile,
   saveConversationFile,
 } from "@/lib/chat-storage";
-import {
-  getCachedBrowserStateEntry,
-  resolveNewestBrowserState,
-} from "@/lib/browser-state-cache";
 import type { ChatConversation } from "@/lib/hooks/use-settings";
 import {
   extractInjectedUserText,
   isInjectedTitleSourcePrompt,
 } from "@/lib/chat-utils";
 import { deriveFallbackConversationTitle } from "@/lib/utils/chat-title";
-import { isInternalTitleSession } from "@/lib/utils/internal-session";
+import { optimisticAssistantForUserEcho } from "@/lib/chat/cross-window-transcript-sync";
+import { isInternalAgentSession } from "@/lib/utils/internal-session";
+import { useAcpSessionConfig } from "@/lib/stores/acp-session-config";
+import {
+  agentActionMessage,
+  parseAgentActionRequest,
+  stripAgentActionBlocks,
+} from "@/lib/chat/agent-action-card";
+import type { Message } from "@/lib/chat/types";
+import { isPendingAgentActionMessage } from "@/lib/chat/message-rendering";
 import {
   getPersistedViewedAt,
+  isEphemeralSideConversationId,
   useChatStore,
   isSessionForeground,
   sessionRecordFromMeta,
   type SessionStatus,
   type SessionRecord,
 } from "@/lib/stores/chat-store";
+import {
+  connectionActionFromToolResult,
+  incompleteAgentEndError,
+  reportIncompleteAgentEnd,
+} from "@/components/chat/standalone/hooks/pi-event-handlers";
+import { normalizePlanEntries, upsertPlanBlock } from "@/lib/chat/acp-plan";
+import type { ContentBlock } from "@/lib/chat/types";
+import {
+  finalizeAssistantTextPhases,
+  markPendingAssistantTextAsCommentary,
+} from "@/lib/chat/assistant-text-phases";
+import { commands } from "@/lib/utils/tauri";
 
 // Module-level state — the router is a singleton process-wide.
 let mounted = false;
@@ -182,7 +201,41 @@ export async function handlePiEvent(envelope: AgentEventEnvelope) {
   const inner = envelope.event;
   if (!sid || !inner) return; // events without a session id or body can't be routed
   // Internal Pi sessions (title generation, etc.) — never routed to chat store
-  if (isInternalTitleSession(sid)) return;
+  if (isInternalAgentSession(sid)) return;
+  // A closed side chat can still have buffered backend events in flight. The
+  // tombstone blocks those in the creating renderer, while the reserved id
+  // namespace blocks them after reload and in other renderers that never held
+  // the temporary record. Without this guard, the lazy-create path below would
+  // resurrect the chat as a durable "untitled" history row.
+  const initialChatState = useChatStore.getState();
+  if (
+    !initialChatState.sessions[sid] &&
+    isEphemeralSideConversationId(initialChatState, sid)
+  ) {
+    return;
+  }
+  // ACP adapters advertise their model/mode selectors per session. Pure
+  // runtime metadata: capture it for the composer picker and stop — it must
+  // not lazy-create a chat row or touch message content.
+  if ((inner as { type?: string }).type === "acp_session_config") {
+    useAcpSessionConfig.getState().setFromEvent(sid, inner);
+    return;
+  }
+  // Mode/option changes stream as generic acp_update notifications. Like
+  // acp_session_config above, this is pure runtime metadata: capture it for the
+  // composer picker and stop — it must not fall through to the lazy-create
+  // upsert and materialize a phantom "untitled" chat row for a session that has
+  // no content yet.
+  if ((inner as { type?: string }).type === "acp_update") {
+    const update = (inner as { update?: { sessionUpdate?: string } }).update;
+    if (
+      update?.sessionUpdate === "current_mode_update" ||
+      update?.sessionUpdate === "config_option_update"
+    ) {
+      useAcpSessionConfig.getState().applyUpdate(sid, update);
+      return;
+    }
+  }
   // Pipe sessions are only routed when chat-store already has a record
   // for them — i.e. the user clicked into a pipe-watch view, which
   // upserted the session. Unwatched pipes go to the pipe-run-recorder
@@ -195,29 +248,21 @@ export async function handlePiEvent(envelope: AgentEventEnvelope) {
   }
 
   const store = useChatStore.getState();
-  const existing = store.sessions[sid];
+  let existing = store.sessions[sid];
+
+  // ACP lifecycle/metadata events (acp_status / acp_ready / acp_fatal /
+  // acp_external_auth_required / acp_auth_cancelled / acp_authenticated) carry
+  // no chat content. For a session the store hasn't hydrated yet they must not
+  // fall through to the lazy-create below and materialize a phantom "untitled"
+  // row pinned to "streaming" (mirrors the acp_session_config / acp_update
+  // guards above). If the row already exists they proceed to normal handling.
+  if (!existing && (inner as { type?: string }).type?.startsWith("acp_")) {
+    return;
+  }
 
   const nextStatus = statusForEvent(inner);
   const snippet = previewSnippet(inner);
   const err = errorMessage(inner);
-
-  // Phase 3: accumulate full message-content state in the store for
-  // EVERY session (current + background). This is what makes it possible
-  // for the chat panel to switch back to a previously-backgrounded
-  // session and see live tokens that arrived while it was away — the
-  // router has been writing them to the store the whole time. The chat
-  // panel either reads the store directly or syncs its local state from
-  // the store on session switch.
-  //
-  // Pipe-watch sessions are written by `pipe-watch-writer` instead —
-  // pipe streams don't follow chat-shaped lifecycles (missing
-  // message_start between turns, terminal `agent_end` carrying the
-  // canonical messages array), and double-writing here would race
-  // against that writer. Status mirroring (the sidebar dot / preview)
-  // still happens below for both kinds.
-  if (existing?.kind !== "pipe-watch") {
-    applyEventToSessionContent(sid, inner);
-  }
 
   // Lazy-create on first event from a previously-unknown session id.
   // Handles the case where Pi was started outside the chat-storage flow
@@ -235,12 +280,47 @@ export async function handlePiEvent(envelope: AgentEventEnvelope) {
       updatedAt: now,
       pinned: false,
       unread: false,
+      // Born hidden, exactly like the "+ new chat" row. A Pi process exists
+      // for plenty of session ids that are not a conversation yet: the chat
+      // panel spawns one for its mount-time uuid, each window (home + the
+      // pre-created chat panel) prewarms its own, and crashes auto-restart
+      // them. Those processes emit startup/state/lifecycle events, and
+      // lazy-creating a *visible* row for them is what put an empty
+      // "untitled" chat in RECENTS every time the user opened a new chat.
+      // The row is revealed by the paths that prove real content exists:
+      // `applyEventToSessionContent` on a user `message_start`, and
+      // `persistBackgroundSession` after the first save.
+      draft: true,
       // Set lastContentAt on first touch only when there's actual content.
       // isUnread() in the store will compute the correct unread boolean.
       ...(snippet ? { lastContentAt: now } : {}),
     });
     if (snippet) previewLastEmittedAt.set(sid, Date.now());
-    return;
+    existing = useChatStore.getState().sessions[sid];
+    if (!existing) return;
+  }
+
+  // Phase 3: accumulate full message-content state in the store for
+  // EVERY session (current + background). This is what makes it possible
+  // for the chat panel to switch back to a previously-backgrounded
+  // session and see live tokens that arrived while it was away — the
+  // router has been writing them to the store the whole time. The chat
+  // panel either reads the store directly or syncs its local state from
+  // the store on session switch.
+  //
+  // Pipe content has dedicated owners: `pipe-watch-writer` for a watched run
+  // and `pipe-run-recorder` for durable run history. A continued Pipe reuses
+  // its sid, so generic accumulation would duplicate and race those writers.
+  // Status mirroring below still runs for both Pi and Pipe sessions.
+  if (envelope.source === "pi") {
+    applyEventToSessionContent(sid, inner);
+    // Content is the proof a draft row was waiting for. Reveal it as soon as
+    // the session actually holds a message — a backgrounded reply must show
+    // up in RECENTS while it streams, not only after the agent_end save.
+    const afterContent = useChatStore.getState().sessions[sid];
+    if (afterContent?.draft && (afterContent.messages?.length ?? 0) > 0) {
+      store.actions.patch(sid, { draft: false });
+    }
   }
 
   // Decide whether to write a preview update — throttled per session.
@@ -282,13 +362,24 @@ export async function handlePiEvent(envelope: AgentEventEnvelope) {
   store.actions.patch(sid, patch);
 }
 
-function handleSessionEvicted(payload: AgentSessionEvictedPayload) {
-  // The Pi process for this session has been killed by the pool. Drop the
-  // record from the in-memory store so the sidebar reflects reality. The
-  // on-disk transcript is preserved — user can re-open the conversation
-  // and a fresh Pi process will be started for the same id.
-  previewLastEmittedAt.delete(payload.sessionId);
-  useChatStore.getState().actions.drop(payload.sessionId);
+export function handleSessionEvicted(payload: AgentSessionEvictedPayload) {
+  // Pool eviction only kills the Pi process. The conversation still exists
+  // on disk and in the sidebar — dropping the store row made RECENTS jump:
+  // the chat vanished, then the next token lazy-created it as untitled with
+  // createdAt=now (no lastUserMessageAt), so it popped to a new position.
+  // Stay put and go idle, same as a clean process exit. The next send
+  // respawns Pi under this same id.
+  const sid = payload.sessionId;
+  if (!sid) return;
+  previewLastEmittedAt.delete(sid);
+  const store = useChatStore.getState();
+  if (!store.sessions[sid]) return;
+  store.actions.patch(sid, {
+    status: "idle",
+    lastError: undefined,
+    updatedAt: Date.now(),
+  });
+  store.actions.endTurn(sid);
 }
 
 export function handleTerminated(payload: AgentTerminatedPayload) {
@@ -301,8 +392,15 @@ export function handleTerminated(payload: AgentTerminatedPayload) {
   // streaming dot.
   const sid = payload.sessionId;
   if (!sid) return;
+  // Snapshot the ACP resume id BEFORE clearing the live config: the crash
+  // persist below is async/queued and would otherwise read an already-cleared
+  // config, losing the resume id for a chat that crashed before its first
+  // agent_end wrote anything to disk.
+  const acpSessionIdSnapshot = useAcpSessionConfig.getState().sessions[sid]?.sessionId;
+  useAcpSessionConfig.getState().clear(sid);
   const store = useChatStore.getState();
   if (!store.sessions[sid]) return;
+  removeAgentActionsFromSession(sid);
   const isCleanExit = payload.exitCode === 0 || payload.exitCode == null;
   store.actions.patch(sid, {
     status: isCleanExit ? "idle" : "error",
@@ -318,8 +416,13 @@ export function handleTerminated(payload: AgentTerminatedPayload) {
   // crashed mid-stream — without this the user loses everything that
   // was generated after the moment they navigated away. Foreground
   // session has its own pi_terminated handler in standalone-chat.
-  if (store.currentId !== sid) {
-    void persistBackgroundSession(sid);
+  const sessionKind = store.sessions[sid]?.kind;
+  if (
+    store.currentId !== sid &&
+    sessionKind !== "pipe-run" &&
+    sessionKind !== "pipe-watch"
+  ) {
+    void persistBackgroundSession(sid, acpSessionIdSnapshot);
   }
 }
 
@@ -443,6 +546,45 @@ interface MutableMessage {
   [k: string]: unknown;
 }
 
+function removeAgentActionsFromSession(sid: string): void {
+  const store = useChatStore.getState();
+  const session = store.sessions[sid];
+  if (!session?.messages) return;
+  // A backgrounded session's messages all belong to it, so strip every
+  // agent-action block (predicate always true). Shared with the panel.
+  const next = stripAgentActionBlocks(session.messages as unknown as Message[], () => true);
+  // stripAgentActionBlocks returns the SAME array reference when nothing
+  // matched (the common case — most sessions have no agent-action blocks).
+  // Skip the store write then, or we rebuild the session + sessions map and
+  // force redundant subscriber re-renders on every agent_end / terminate.
+  if ((next as unknown) === session.messages) return;
+  store.actions.setMessages(sid, next as unknown as MutableMessage[]);
+}
+
+function appendAgentActionRequest(sid: string, payload: PiInnerEvent): boolean {
+  const parsed = parseAgentActionRequest(payload);
+  if (!parsed) return false;
+
+  const store = useChatStore.getState();
+  const session = store.sessions[sid];
+  if (!session) return false;
+  const messages = (session.messages as MutableMessage[] | undefined) ?? [];
+  const alreadyVisible = messages.some((message) =>
+    message.contentBlocks?.some(
+      (block: any) => block?.type === "agent_action" && block.requestId === parsed.requestId,
+    ),
+  );
+  if (alreadyVisible) return true;
+
+  store.actions.appendMessage(sid, agentActionMessage(parsed, sid) as unknown as MutableMessage);
+  store.actions.patch(sid, {
+    status: "tool",
+    preview: parsed.actionKind === "auth" ? "sign-in needed" : "permission needed",
+    lastContentAt: Date.now(),
+  });
+  return true;
+}
+
 function textFromPiMessageContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -496,6 +638,16 @@ function applyEventToSessionContent(sid: string, payload: PiInnerEvent) {
 
   const t = payload.type;
 
+  if (appendAgentActionRequest(sid, payload)) return;
+  if (
+    t === "agent_end" ||
+    t === "acp_authenticated" ||
+    t === "acp_fatal" ||
+    t === "acp_auth_cancelled"
+  ) {
+    removeAgentActionsFromSession(sid);
+  }
+
   // Queued follow-ups begin with `message_start(role=user)`. When the user has
   // switched away, the foreground panel does not see that event, so the
   // background router must materialize the user bubble and the assistant
@@ -506,6 +658,32 @@ function applyEventToSessionContent(sid: string, payload: PiInnerEvent) {
     const text = extractInjectedUserText(rawText) ?? rawText;
     const images = imageDataUrlsFromPiContent(payload.message?.content);
     if (!text && images.length === 0) return;
+
+    // The panel appends its own optimistic `[user, "Processing..."]` pair the
+    // moment the user hits send. If ownership moved to this router after that
+    // (chat switch mid-turn, or the gap before the panel's foreground handler
+    // registered), Pi's echo of the same prompt arrives here — and blindly
+    // materializing it produced a SECOND copy of the user's message next to
+    // the optimistic one, which then won the switch-back merge because
+    // `snapshotSession` keeps the longer array. Adopt the existing placeholder
+    // instead, exactly as the foreground handler does for the same echo.
+    const optimistic = optimisticAssistantForUserEcho(
+      (existing.messages ?? []) as unknown as Parameters<
+        typeof optimisticAssistantForUserEcho
+      >[0],
+      text,
+    );
+    if (optimistic) {
+      store.actions.setStreaming(sid, {
+        streamingMessageId: optimistic.assistantMessageId,
+        streamingText: "",
+        contentBlocks: [],
+        isStreaming: true,
+        isLoading: true,
+      });
+      store.actions.patch(sid, { draft: false });
+      return;
+    }
 
     const userId = `pi-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const assistantId = `pi-assistant-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -605,18 +783,103 @@ function applyEventToSessionContent(sid: string, payload: PiInnerEvent) {
   // it in place when the result lands. Matches standalone-chat's local
   // logic so the rendered shape is the same whether the panel reads from
   // store (via rehydrate) or from local state.
+  if (t === "plan_update") {
+    // ACP resends the whole plan; keep exactly one block and replace it.
+    const cur = store.sessions[sid];
+    if (!cur?.streamingMessageId) return;
+    const msgId = cur.streamingMessageId;
+    const entries = normalizePlanEntries((payload as any).entries);
+    const blocks = upsertPlanBlock(cur.contentBlocks as ContentBlock[] | undefined, entries);
+    // Identity is preserved when nothing changed — skip the re-render.
+    if (blocks === (cur.contentBlocks as unknown)) return;
+    store.actions.setStreaming(sid, { contentBlocks: blocks });
+    store.actions.patchMessage(sid, msgId, (m: any) => ({ ...m, contentBlocks: blocks }));
+    return;
+  }
+
   if (t === "tool_execution_start") {
     const cur = store.sessions[sid];
     if (!cur?.streamingMessageId) return;
     const msgId = cur.streamingMessageId;
+    const parentToolCallId = (payload as any).parentToolCallId;
+    const agentId = (payload as any).agentId;
+    const toolKind = (payload as any).kind;
     const tool = {
       id: (payload as any).toolCallId || `${Date.now()}`,
       toolName: (payload as any).toolName || "unknown",
       args: (payload as any).args || {},
       isRunning: true,
       startedAtMs: Date.now(),
+      ...(typeof agentId === "string" && agentId ? { agentId } : {}),
+      ...(typeof toolKind === "string" && toolKind ? { kind: toolKind } : {}),
+      ...(typeof parentToolCallId === "string" && parentToolCallId
+        ? { parentToolCallId }
+        : {}),
+      ...((payload as any).subagent === true ? { subagent: true } : {}),
     };
-    const blocks = [...((cur.contentBlocks as any[]) ?? []), { type: "tool", toolCall: tool }];
+    const phasedBlocks = markPendingAssistantTextAsCommentary(
+      (cur.contentBlocks as ContentBlock[] | undefined) ?? [],
+    );
+    const blocks = [...phasedBlocks, { type: "tool" as const, toolCall: tool }];
+    store.actions.setStreaming(sid, { contentBlocks: blocks });
+    store.actions.patchMessage(sid, msgId, (m: any) => ({
+      ...m,
+      contentBlocks: blocks,
+    }));
+    return;
+  }
+
+  // Pi streams the tool's partial output while it runs; store its tail as the
+  // running tool's progress so a long tool visibly advances.
+  if (t === "tool_execution_update") {
+    const cur = store.sessions[sid];
+    if (!cur?.streamingMessageId) return;
+    const msgId = cur.streamingMessageId;
+    const toolCallId = (payload as any).toolCallId;
+    const partial: string =
+      (payload as any).partialResult?.content
+        ?.map((c: any) => c.text || "")
+        .join("\n") || "";
+    if (!partial) return;
+    const progress = partial.length > 4000 ? partial.slice(-4000) : partial;
+    const blocks = ((cur.contentBlocks as any[]) ?? []).map((b: any) =>
+      b.type === "tool" && b.toolCall?.id === toolCallId
+        ? { ...b, toolCall: { ...b.toolCall, progress } }
+        : b
+    );
+    store.actions.setStreaming(sid, { contentBlocks: blocks });
+    store.actions.patchMessage(sid, msgId, (m: any) => ({
+      ...m,
+      contentBlocks: blocks,
+    }));
+    return;
+  }
+
+  // Live progress on a running tool: subagent heartbeats (elapsed, type,
+  // retry), streamed output tails, and mid-run title refinements. Patched in
+  // place so a 30-minute Task visibly advances instead of just pulsing.
+  if (t === "tool_execution_progress") {
+    const cur = store.sessions[sid];
+    if (!cur?.streamingMessageId) return;
+    const msgId = cur.streamingMessageId;
+    const toolCallId = (payload as any).toolCallId;
+    const blocks = ((cur.contentBlocks as any[]) ?? []).map((b: any) => {
+      if (b.type !== "tool" || b.toolCall?.id !== toolCallId) return b;
+      const p = payload as any;
+      const next = { ...b.toolCall };
+      if (typeof p.elapsedSeconds === "number") next.elapsedSeconds = p.elapsedSeconds;
+      if (typeof p.subagentType === "string") next.subagentType = p.subagentType;
+      if (p.retry !== undefined) next.retry = p.retry;
+      if (typeof p.title === "string" && p.title) next.toolName = p.title;
+      if (typeof p.agentId === "string" && p.agentId) next.agentId = p.agentId;
+      if (typeof p.kind === "string" && p.kind) next.kind = p.kind;
+      if (p.args && typeof p.args === "object" && !Array.isArray(p.args)) next.args = p.args;
+      if (typeof p.outputDelta === "string" && p.outputDelta) {
+        const combined = `${next.progress ?? ""}${p.outputDelta}`;
+        next.progress = combined.length > 4000 ? combined.slice(-4000) : combined;
+      }
+      return { ...b, toolCall: next };
+    });
     store.actions.setStreaming(sid, { contentBlocks: blocks });
     store.actions.patchMessage(sid, msgId, (m: any) => ({
       ...m,
@@ -644,6 +907,12 @@ function applyEventToSessionContent(sid: string, payload: PiInnerEvent) {
             ...b,
             toolCall: {
               ...b.toolCall,
+              ...((payload as any).toolName ? { toolName: (payload as any).toolName } : {}),
+              ...((payload as any).agentId ? { agentId: (payload as any).agentId } : {}),
+              ...((payload as any).kind ? { kind: (payload as any).kind } : {}),
+              ...((payload as any).args && typeof (payload as any).args === "object"
+                ? { args: (payload as any).args }
+                : {}),
               isRunning: false,
               result: truncated,
               isError: (payload as any).isError,
@@ -652,6 +921,17 @@ function applyEventToSessionContent(sid: string, payload: PiInnerEvent) {
           }
         : b
     );
+    // A connect tool that needs a connection (async fallback) raises the
+    // connect card in this background session; the user sees it on return.
+    const connectCard = connectionActionFromToolResult(resultText);
+    if (
+      connectCard &&
+      !blocks.some(
+        (b: any) => b.type === "connection_action" && b.connectionId === connectCard.connectionId,
+      )
+    ) {
+      blocks.push(connectCard);
+    }
     store.actions.setStreaming(sid, { contentBlocks: blocks });
     store.actions.patchMessage(sid, msgId, (m: any) => ({
       ...m,
@@ -677,8 +957,40 @@ function applyEventToSessionContent(sid: string, payload: PiInnerEvent) {
   // a chat that completes while the user is looking elsewhere still
   // ends up on disk and survives a restart.
   if (t === "agent_end") {
+    const willRetry = (payload as { willRetry?: boolean }).willRetry === true;
+    const active = store.sessions[sid];
+    if (!willRetry && active?.streamingMessageId) {
+      const blocks = finalizeAssistantTextPhases(
+        (active.contentBlocks as ContentBlock[] | undefined) ?? [],
+      );
+      const messages = (active.messages ?? []) as MutableMessage[];
+      const message = messages.find((item) => item.id === active.streamingMessageId);
+      const incompleteError = incompleteAgentEndError(
+        payload, blocks, active.streamingText || message?.content || "", message?.stoppedByUser === true,
+      );
+      const retryPrompt = messages.findLast((item) => item.role === "user")?.content;
+      if (incompleteError) reportIncompleteAgentEnd(payload, sid, incompleteError);
+      store.actions.patchMessage(sid, active.streamingMessageId, (message: any) => ({
+        ...message,
+        contentBlocks: blocks,
+        ...(incompleteError && !message.content?.startsWith("Error:") ? {
+          content: `Error: ${incompleteError}`,
+          retryPrompt,
+        } : {}),
+      }));
+    }
     store.actions.endTurn(sid);
-    void persistBackgroundSession(sid);
+    void persistBackgroundSession(sid).finally(() => {
+      // A hidden conversation may finish after its panel's unmount cleanup saw
+      // it as busy. Re-check atomically once its transcript is durable, then
+      // reap the heavyweight agent tree. Foreground chats stay warm for the
+      // next prompt, and automatic retries keep their live process.
+      if (!willRetry && !hasForegroundHandler(sid)) {
+        void commands.piStopIfIdle(sid).catch((error) => {
+          console.warn("[router] failed to release idle background session:", error);
+        });
+      }
+    });
     return;
   }
 }
@@ -694,10 +1006,15 @@ const saveQueue = new Map<string, Promise<void>>();
  *  the window closes. Used by the close-on-quit hook in
  *  `mountPiEventRouter`. */
 export async function flushPendingSaves(): Promise<void> {
-  const sessions = useChatStore.getState().sessions;
+  const state = useChatStore.getState();
+  const sessions = state.sessions;
   const ids = Object.keys(sessions).filter((id) => {
     const s = sessions[id];
-    return !!s.messages && s.messages.length > 0;
+    return (
+      !isEphemeralSideConversationId(state, id) &&
+      !!s.messages &&
+      s.messages.length > 0
+    );
   });
   await Promise.all(ids.map((id) => persistBackgroundSession(id)));
   // Also await any queue tails that were already in-flight before this
@@ -720,13 +1037,25 @@ export async function flushPendingSaves(): Promise<void> {
  * data depending on where the save came from — confusing and a vector
  * for hard-to-reproduce bugs.
  */
-async function persistBackgroundSession(sid: string): Promise<void> {
+// `acpSessionIdOverride` lets callers that clear the live ACP config before the
+// (async, queued) persist runs — e.g. handleTerminated — pass the resume id
+// captured beforehand, so a crash mid-first-turn doesn't lose it.
+async function persistBackgroundSession(
+  sid: string,
+  acpSessionIdOverride?: string,
+): Promise<void> {
   const prev = saveQueue.get(sid) ?? Promise.resolve();
   const next = prev
     .catch(() => undefined)
     .then(async () => {
-      const session = useChatStore.getState().sessions[sid];
+      const state = useChatStore.getState();
+      if (isEphemeralSideConversationId(state, sid)) return;
+      const session = state.sessions[sid];
       if (!session) return;
+      // Pipe transcripts are persisted by their dedicated writers. This guard
+      // also protects close/termination flushes from overwriting a recorder
+      // save with metadata or stale in-memory content.
+      if (session.kind === "pipe-run" || session.kind === "pipe-watch") return;
       const messages = (session.messages as MutableMessage[] | undefined) ?? [];
       if (messages.length === 0) return;
 
@@ -746,10 +1075,10 @@ async function persistBackgroundSession(sid: string): Promise<void> {
       }
 
       const existing = await loadConversationFile(sid);
-      const browserState = resolveNewestBrowserState(
-        existing?.browserState,
-        getCachedBrowserStateEntry(sid),
-      );
+      const acpSessionId =
+        acpSessionIdOverride ??
+        useAcpSessionConfig.getState().sessions[sid]?.sessionId ??
+        existing?.acpSessionId;
 
       const firstUserMsg = messages.find(
         (m: any) => m.role === "user" && !isInjectedTitleSourcePrompt(m.content)
@@ -794,24 +1123,43 @@ async function persistBackgroundSession(sid: string): Promise<void> {
         // Full transcript — see comment in use-chat-conversations.ts
         // saveConversation. The slice(-100) here was silently truncating
         // long backgrounded chats on every agent_end save.
-        messages: messages.map((m: any) => {
+        // Drop pending permission/sign-in cards: they are ephemeral UI tied to
+        // a live runtime waiter. Persisting one (e.g. on app-quit before it is
+        // answered) rehydrates a dead card whose buttons do nothing and which
+        // falsely marks the next turn "waiting for approval".
+        messages: (messages as any[])
+          .filter((m) => !isPendingAgentActionMessage(m as Message))
+          .map((m: any) => {
           let content: string = m.content || "";
           if (!content && m.contentBlocks?.length) {
-            content =
-              m.contentBlocks
-                .filter((b: any) => b.type === "text")
-                .map((b: any) => b.text)
-                .join("\n") || "(tool result)";
+            // Tool-only messages have no text; leave content empty (the tool
+            // activity persists via contentBlocks) rather than a placeholder
+            // that would render as an assistant text bubble.
+            content = m.contentBlocks
+              .filter((b: any) => b.type === "text")
+              .map((b: any) => b.text)
+              .join("\n");
           }
+          // A tool still marked running at persist time never reported
+          // completion: the turn was cut off (crash or app quit), since a
+          // normal finish flips isRunning false via tool_execution_end
+          // before agent_end. Record it honestly instead of persisting it
+          // as silently done, and flag the message so the UI can say so.
+          let wasInterrupted = false;
           const blocks = m.contentBlocks?.map((b: any) => {
             if (b.type === "tool") {
-              const { isRunning: _isRunning, ...rest } = b.toolCall ?? {};
+              const { isRunning, ...rest } = b.toolCall ?? {};
+              const interrupted = isRunning === true;
+              if (interrupted) wasInterrupted = true;
               return {
                 type: "tool",
                 toolCall: {
                   ...rest,
                   isRunning: false,
-                  result: rest.result?.slice?.(0, 4000),
+                  isError: interrupted ? true : rest.isError,
+                  result: interrupted
+                    ? "interrupted — the app closed before this finished"
+                    : rest.result?.slice?.(0, 4000),
                 },
               };
             }
@@ -820,6 +1168,7 @@ async function persistBackgroundSession(sid: string): Promise<void> {
             }
             return b;
           });
+          const interruptedByQuit = m.interruptedByQuit || wasInterrupted;
           return {
             id: m.id,
             role: m.role,
@@ -836,6 +1185,8 @@ async function persistBackgroundSession(sid: string): Promise<void> {
             ...(m.steeredResponse ? { steeredResponse: true } : {}),
             ...(m.workDurationMs ? { workDurationMs: m.workDurationMs } : {}),
             ...(m.stoppedByUser ? { stoppedByUser: true } : {}),
+            ...(m.retryPrompt ? { retryPrompt: m.retryPrompt } : {}),
+            ...(interruptedByQuit ? { interruptedByQuit: true } : {}),
           };
         }),
         createdAt: existing?.createdAt ?? Date.now(),
@@ -850,7 +1201,15 @@ async function persistBackgroundSession(sid: string): Promise<void> {
         ...(session.pipeContext ? { pipeContext: session.pipeContext } : existing?.pipeContext ? { pipeContext: existing.pipeContext } : {}),
         ...(existing?.sidebarGroup ? { sidebarGroup: existing.sidebarGroup } : {}),
         ...(session.branchedFrom ? { branchedFrom: session.branchedFrom } : existing?.branchedFrom ? { branchedFrom: existing.branchedFrom } : {}),
-        ...(browserState ? { browserState } : {}),
+        browserState: existing?.browserState,
+        // Keep the live ACP session id (if any) so a reopen can resume it.
+        ...(acpSessionId ? { acpSessionId } : existing?.acpSessionId ? { acpSessionId: existing.acpSessionId } : {}),
+        // Carry the base revision we loaded above so the save's compare-and-
+        // swap can tell "nobody else wrote" from "we lost a race". Without it
+        // this writer always reads as rev 0, always takes the conflict path,
+        // and disk-wins-scalars would silently drop the fields this save
+        // legitimately intends to change.
+        ...(existing?.rev !== undefined ? { rev: existing.rev } : {}),
       };
 
       try {

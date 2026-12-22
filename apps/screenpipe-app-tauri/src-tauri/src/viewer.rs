@@ -12,10 +12,12 @@
 
 use base64::Engine;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::AsyncReadExt;
 use tracing::{error, info};
+
+use crate::window::GatedWindowPlacement;
 
 const VIEWER_LABEL_PREFIX: &str = "viewer-";
 const MAX_VIEWER_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -26,6 +28,11 @@ const MAX_VIEWER_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// `~\…` is also expanded on Windows, where `\` is the native separator. On
 /// Unix `\` is a valid filename character, so `~\foo` there is a real relative
 /// path, not a home reference, and is left alone.
+///
+/// A remainder that is itself rooted (`~//etc`) or, on Windows, carries a
+/// drive or network-share prefix (`~/\\host\share`) is also left alone:
+/// `Path::join` would discard home for it, and reading a share contacts that
+/// host and hands it the user's Windows credentials.
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from(path));
@@ -33,6 +40,12 @@ pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     let rest = path.strip_prefix("~/");
     #[cfg(windows)]
     let rest = rest.or_else(|| path.strip_prefix("~\\"));
+    let rest = rest.filter(|rest| {
+        !matches!(
+            Path::new(rest).components().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        )
+    });
     if let Some(rest) = rest {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
@@ -149,7 +162,7 @@ pub async fn open_viewer_window(app: AppHandle, path: String) -> Result<(), Stri
 
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.show();
-        let _ = window.set_focus();
+        crate::window::focus_window(&window);
         return Ok(());
     }
 
@@ -161,7 +174,7 @@ pub async fn open_viewer_window(app: AppHandle, path: String) -> Result<(), Stri
         .min_inner_size(400.0, 300.0)
         .accept_first_mouse(true)
         .resizable(true)
-        .focused(true);
+        .focused_gated(true);
 
     #[cfg(target_os = "macos")]
     let builder = builder.hidden_title(true);
@@ -303,7 +316,7 @@ pub async fn read_viewer_file(path: String) -> Result<ViewerContent, String> {
     let cap = total_bytes.min(MAX_VIEWER_FILE_BYTES) as usize;
     let truncated = total_bytes > MAX_VIEWER_FILE_BYTES;
 
-    let mut file = tokio::fs::File::open(p).await.map_err(|e| e.to_string())?;
+    let file = tokio::fs::File::open(p).await.map_err(|e| e.to_string())?;
     let mut raw = Vec::with_capacity(cap);
     file.take(cap as u64)
         .read_to_end(&mut raw)
@@ -465,6 +478,28 @@ mod tests {
         // On Unix `\` is a valid filename char, so `~\foo` is NOT home-relative.
         #[cfg(not(windows))]
         assert_eq!(expand_tilde("~\\foo.mp4"), PathBuf::from("~\\foo.mp4"));
+    }
+
+    #[test]
+    fn expand_tilde_keeps_rooted_remainders_out_of_home_join() {
+        // `home.join("/etc/hosts")` would be `/etc/hosts`, leaving home.
+        assert_eq!(expand_tilde("~//etc/hosts"), PathBuf::from("~//etc/hosts"));
+        // On Windows the same join would yield the share itself, and reading
+        // it contacts the host.
+        #[cfg(windows)]
+        {
+            for path in [
+                "~/\\\\evil.example\\share\\clip.mp4",
+                "~\\\\\\evil.example\\share\\clip.mp4",
+                "~///evil.example/share/clip.mp4",
+                "~/C:\\Windows\\clip.mp4",
+            ] {
+                assert_eq!(expand_tilde(path), PathBuf::from(path), "{path}");
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expand_tilde("~/a/../b.md"), home.join("a/../b.md"));
+        }
     }
 
     #[test]

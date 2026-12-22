@@ -8,31 +8,20 @@ import { X, Zap } from "lucide-react";
 import posthog from "posthog-js";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   formatAllowanceReset,
-  formatAllowanceWindow,
   formatResetTime,
   formatUsagePercent,
-  useUsageStatus,
+  useUsageStatusQuery,
 } from "@/lib/hooks/use-usage-status";
 import { useModelUpsellGating } from "@/lib/hooks/use-model-upsell-gating";
 import { clearQuotaUpgrade, useQuotaUpgrade } from "@/lib/chat/quota-upgrade";
+import { presetUsesHostedAllowance } from "@/lib/chat/model-allowance-cost";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { openBusinessUpgradeSurface } from "@/lib/upgrade-flow";
+import { quotaPlanLabel } from "@/lib/chat/quota-errors";
+import type { AIPreset } from "@/lib/utils/tauri";
+import { useGT } from "gt-react";
 
-const PLAN_LABELS = {
-  basic: "Basic",
-  business: "Business",
-  business_max: "Business Max",
-  business_ultra: "Business Ultra",
-} as const;
 
 /**
  * At-the-cap upgrade prompt (the "intensity" lever). Appears in the composer
@@ -47,18 +36,25 @@ const PLAN_LABELS = {
  * To reproduce the exhausted state on demand without burning real quota, see
  * the dev force-flag in use-usage-status.tsx.
  */
-export function UpgradeQuotaBanner() {
-  const usage = useUsageStatus();
+export function UpgradeQuotaBanner({
+  activePreset,
+}: {
+  activePreset: AIPreset | null | undefined;
+}) {
+
+  const ui = useGT();
+  const usesHostedAllowance = presetUsesHostedAllowance(activePreset);
+  const usage = useUsageStatusQuery(usesHostedAllowance).usage;
   const upsellEnabled = useModelUpsellGating(usage?.upgrade_eligible);
   const blockedUpgrade = useQuotaUpgrade();
   const [dismissed, setDismissed] = useState(false);
-  const [dismissedModalKey, setDismissedModalKey] = useState<string | null>(
-    null,
-  );
   const [busy, setBusy] = useState(false);
   const cloudflareAllowance = usage?.hosted_ai?.allowances
     ?.filter((allowance) => allowance.remaining_percent <= 0)
-    .sort((left, right) => left.lane.localeCompare(right.lane))[0] ?? null;
+    .sort((left, right) => {
+      const order = { combined: 0, frontier: 1, auto: 2, explicit: 3 } as const;
+      return order[left.lane] - order[right.lane];
+    })[0] ?? null;
   const cloudflareBlocked = !blockedUpgrade && cloudflareAllowance !== null;
   const legacyCostBlocked =
     !blockedUpgrade &&
@@ -69,6 +65,10 @@ export function UpgradeQuotaBanner() {
     ? usage?.hosted_ai?.upgrade ?? null
     : null;
   const serverBlocked = cloudflareBlocked || legacyCostBlocked;
+
+  // Account allowance state is irrelevant when the current preset bypasses
+  // Screenpipe Cloud. That includes Cursor and other own-account ACP routes.
+  if (!usesHostedAllowance) return null;
 
   if (!blockedUpgrade) {
     if (dismissed) return null;
@@ -109,21 +109,9 @@ export function UpgradeQuotaBanner() {
         ? "hosted-ai-cost-limit-banner"
         : "ai-quota-banner";
   const activeUpgrade = blockedUpgrade ?? polledUpgrade;
-  const showUpgradeAction =
-    activeUpgrade !== null || (!blockedUpgrade && !serverBlocked);
-  const modalKey = [
-    source,
-    activeUpgrade?.requiredPlan ?? "no-upgrade",
-    activeUpgrade?.upgradeUrl ?? "",
-    cloudflareAllowance?.lane ?? "",
-    cloudflareAllowance?.resets_at ?? blockedUpgrade?.resetsAt ?? "",
-  ].join(":");
-  const modalOpen = dismissedModalKey !== modalKey;
-  const dismissModal = () => setDismissedModalKey(modalKey);
 
   const onUpgrade = async () => {
     if (busy) return;
-    dismissModal();
     setBusy(true);
     try {
       posthog.capture("desktop_upgrade_entry_clicked", {
@@ -142,52 +130,24 @@ export function UpgradeQuotaBanner() {
     }
   };
 
+  // One label map (quotaPlanLabel) instead of a second copy that drifts.
+  // Null when the gateway names a plan this build predates — the sentence still
+  // has to read, so prose falls back to a generic phrase instead of a blank.
   const requiredPlanLabel = activeUpgrade
-    ? PLAN_LABELS[activeUpgrade.requiredPlan]
-    : "Business";
-  const blockedTitle = cloudflareBlocked
-    ? `${cloudflareAllowance.lane === "auto" ? "Auto" : "Explicit model"} hosted AI limit reached`
-    : "Hosted AI usage limit reached";
-  const modalDescription = cloudflareBlocked
-    ? `Your ${cloudflareAllowance.lane === "auto" ? "Auto" : "explicit model"} hosted AI allowance is fully used${resets ? ` until ${resets}` : ""}. ${
-        cloudflareAllowance.lane === "auto"
-          ? "Choose an explicit hosted model, or use a local or own-key preset."
-          : "Switch to Auto, or use a local or own-key preset."
-      }`
-    : legacyCostBlocked || blockedUpgrade
-      ? `Your plan's hosted AI allowance is used up${resets ? ` until ${resets}` : ""}. Switch to a local or own-key AI preset to keep working.`
-      : `You've used today's premium hosted AI allowance${resets ? `; it resets ${resets}` : ""}. Free models still work.`;
+    ? quotaPlanLabel(activeUpgrade.requiredPlan)
+    : null;
+  const requiredPlanProse = requiredPlanLabel ?? "a higher plan";
+  const weeklyAllowance =
+    cloudflareBlocked && cloudflareAllowance.window_seconds === 7 * 86_400;
+  const frontierBlocked = cloudflareBlocked && cloudflareAllowance.lane === "frontier";
+  const blockedTitle = frontierBlocked
+    ? "Frontier model limit reached"
+    : weeklyAllowance
+      ? "Weekly AI limit reached"
+      : "AI usage limit reached";
 
   return (
     <>
-      <Dialog
-        open={modalOpen}
-        onOpenChange={(open) => {
-          if (!open) dismissModal();
-        }}
-      >
-        <DialogContent data-testid="ai-usage-limit-modal">
-          <DialogHeader>
-            <DialogTitle>
-              {showUpgradeAction ? "upgrade hosted AI" : "hosted AI usage limit"}
-            </DialogTitle>
-            <DialogDescription>{modalDescription}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={dismissModal}>
-              not now
-            </Button>
-            {showUpgradeAction && (
-              <Button type="button" onClick={onUpgrade} disabled={busy}>
-                {activeUpgrade
-                  ? `Upgrade to ${requiredPlanLabel}`
-                  : "View Business"}
-              </Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
       <div
         className="mb-2 border border-border bg-background px-3 py-2.5 shadow-lg shadow-black/5"
         data-testid={
@@ -207,23 +167,22 @@ export function UpgradeQuotaBanner() {
             <div className="font-medium">
               {blockedUpgrade || serverBlocked
                 ? blockedTitle
-                : "You're out of premium AI for today."}
+                : ui("You're out of premium AI for today.")}
             </div>
             <div className="mt-0.5 text-muted-foreground">
               {cloudflareBlocked ? (
                 <>
-                  {formatUsagePercent(cloudflareAllowance.used_percent)} used for this{" "}
-                  {formatAllowanceWindow(cloudflareAllowance.window_seconds)}{" "}
-                  {cloudflareAllowance.technique} period.
-                  {resets ? ` Resets ${resets}.` : " Usage falls as the window moves."}{" "}
-                  {cloudflareAllowance.lane === "auto"
-                    ? "Choose an explicit hosted model, or use a local or own-key preset."
-                    : "Switch to Auto, or use a local or own-key preset."}
+                  {formatUsagePercent(cloudflareAllowance.used_percent)} used
+                  {weeklyAllowance ? ui(" this week.") : "."}
+                  {resets ? ui(" Resets {value1}.", { value1: resets }) : ui(" Usage falls as the window moves.")}{" "}
+                  {activeUpgrade
+                    ? ui("Switch to Auto or upgrade.")
+                    : ui("Switch to Auto or view plans.")}
                 </>
               ) : legacyCostBlocked ? (
                 activeUpgrade ? (
                   <>
-                    Upgrade to {requiredPlanLabel} for a higher hosted AI allowance,
+                    Upgrade to {requiredPlanProse} for a higher AI allowance,
                     or switch to a local or own-key AI preset.
                   </>
                 ) : (
@@ -231,30 +190,35 @@ export function UpgradeQuotaBanner() {
                 )
               ) : blockedUpgrade ? (
                 <>
-                  {resets ? `Resets ${resets}. ` : ""}
-                  Upgrade to {requiredPlanLabel} for a higher limit, or switch to a
+                  {resets ? ui("Resets {value1}. ", { value1: resets }) : ""}
+                  Upgrade to {requiredPlanProse} for a higher limit, or switch to a
                   local or own-key AI preset.
                 </>
               ) : (
-                <>Free models still work{resets ? ` · resets ${resets}` : ""}.</>
+                <>Free models still work{resets ? ui(" · resets {value1}", { value1: resets }) : ""}.</>
               )}
             </div>
           </div>
           <span className="flex shrink-0 items-center gap-1.5">
-            {showUpgradeAction && !modalOpen && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 text-[12px]"
-                onClick={onUpgrade}
-                disabled={busy}
-              >
-                {activeUpgrade
-                  ? `Upgrade to ${requiredPlanLabel}`
-                  : "View Business"}
-              </Button>
-            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="default"
+              className="h-7 border-foreground bg-foreground text-[12px] text-background hover:bg-background hover:text-foreground"
+              onClick={onUpgrade}
+              disabled={busy}
+            >
+              {/* Name where the click actually goes. A server-provided target
+                  stays exact; a terminal or older response opens Account
+                  without inventing a higher plan. */}
+              {requiredPlanLabel
+                ? ui("Upgrade to {value1}", { value1: requiredPlanLabel })
+                : activeUpgrade
+                  ? ui("See plans")
+                  : serverBlocked
+                    ? ui("View plans")
+                    : ui("View Business")}
+            </Button>
             <button
               type="button"
               onClick={() => {
@@ -265,7 +229,7 @@ export function UpgradeQuotaBanner() {
                 }
               }}
               className="ml-0.5 shrink-0 text-muted-foreground/50 transition-colors hover:text-foreground"
-              aria-label="dismiss AI usage notice"
+              aria-label={ui("Dismiss AI usage notice")}
             >
               <X className="h-3.5 w-3.5" />
             </button>

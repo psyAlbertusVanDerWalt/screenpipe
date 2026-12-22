@@ -26,13 +26,35 @@ import {
   flushMcpTelemetry,
   initMcpTelemetry,
 } from "./telemetry";
-import {
-  createMcpQualifiedValueReporter,
-  resolveMcpClient,
-} from "./qualified-value";
-import { discoverTeamApiBase, discoverTeamToken } from "./team-config";
+import { resolveMcpClient } from "./qualified-value";
+import { discoverTeamConfig } from "./team-config";
+import { teamFrameContent, teamFramePath } from "./team-frame";
+import { jpegImageContent } from "./frame-image";
+import { CHAT_SEARCH_TOOL, searchChats } from "./chat-search";
+import { WORKFLOW_TOOLS, readWorkflowTool, frameAutomationContent } from "./workflow-tools";
 import { PKG_VERSION } from "./version";
+import { BUNDLED_SKILLS_TOOL, readBundledSkills } from "./bundled-skills";
 import { formatForElementPurpose } from "./element-format";
+import { buildPipeMarkdown } from "./pipe-file";
+import { buildActivitySummaryResult } from "./activity-summary-tool";
+import {
+  handleSearchSyncedContent,
+  handleSyncedDevices,
+} from "./data-sync-tool";
+import {
+  localContextDayStarts,
+  normalizeTime,
+  normalizeTimeFields,
+} from "./time-normalization";
+import { createCallObserver, currentMcpRequestId, observeMcpError, observeSearchResult } from "./call-observation";
+import { formatSearchHit, searchContentCap, searchResultHeader } from "./search-result";
+import {
+  normalizeNonNegativeInt,
+  normalizePositiveInt,
+  zeroHitCoverageText,
+} from "./result-contracts";
+import { resolveScreenpipeApiBase } from "./api-base";
+import { findMeetingScreenRefs, MEETING_LIST_SCREEN_REF_LIMIT } from "./meeting-screen-refs";
 
 initMcpTelemetry({ transport: "stdio" });
 
@@ -61,14 +83,11 @@ for (let i = 0; i < args.length; i++) {
 // screenpipe (e.g. an agent on a VPS reading a synced copy of your data),
 // not just localhost. Priority:
 //   1. --screenpipe-url / --screenpipe-api-url flag
-//   2. SCREENPIPE_API_URL env (set by `screenpipe agent setup --api-url`)
-//   3. --screenpipe-host (+ --port) → http://host:port
-//   4. default http://localhost:<port>
-const SCREENPIPE_API = (
-  baseOverride ||
-  process.env.SCREENPIPE_API_URL ||
-  `http://${host}:${port}`
-).replace(/\/+$/, "");
+//   2. SCREENPIPE_LOCAL_API_URL / PORT from the launching desktop instance
+//   3. SCREENPIPE_API_URL env (set by `screenpipe agent setup --api-url`)
+//   4. --screenpipe-host (+ --port) → http://host:port
+//   5. default http://localhost:<port>
+const SCREENPIPE_API = resolveScreenpipeApiBase({ baseOverride, host, port });
 
 // Discover the local API key, in priority order:
 //
@@ -81,14 +100,13 @@ const SCREENPIPE_API = (
 //   3. CLI via node-adjacent npx — for dev environments that have node but
 //      not the desktop app.
 //   4. CLI via PATH-based npx — last CLI fallback.
-//   5. Direct sqlite3 read of ~/.screenpipe/db.sqlite — plaintext entries
-//      only (encrypted entries need the keychain, which only the CLI can
-//      reach). Kept as a final last-resort for users who have screenpipe
-//      *data* but no working CLI install (rare). Demoted below the CLI
-//      paths because it reimplements logic that lives in `auth_key.rs` and
-//      can silently drift on storage-format changes.
 //
-// If all 5 miss we log a loud stderr warning so it surfaces in the host's
+// The MCP process never opens Screenpipe's SQLite files. The desktop app and
+// CLI own database access, locking, WAL handling, and secret-store decoding;
+// bypassing those boundaries here can race the recorder or drift from the
+// encrypted storage format.
+//
+// If all 4 miss we log a loud stderr warning so it surfaces in the host's
 // MCP log instead of the user just seeing 403s with no explanation.
 async function discoverApiKey(): Promise<string> {
   const envKey = process.env.SCREENPIPE_LOCAL_API_KEY || process.env.SCREENPIPE_API_KEY;
@@ -120,6 +138,11 @@ async function discoverApiKey(): Promise<string> {
   // spent we stop attempting further fallbacks.
   const PER_CANDIDATE_MS = 30000;
   const OVERALL_DEADLINE = Date.now() + 60000;
+  // Every helper below is a console program run in the background. On Windows,
+  // a host that starts this server without a console (e.g. detached) would make
+  // each helper open its own visible terminal window (#7560). windowsHide keeps
+  // the helper's console hidden whatever console state the host gave us.
+  const HIDE_HELPER_WINDOW = { windowsHide: true } as const;
   const budgetLeft = () => Math.max(0, OVERALL_DEADLINE - Date.now());
 
   // 2. CLI via bundled `bun` shipped with the desktop app. The Tauri
@@ -183,6 +206,7 @@ async function discoverApiKey(): Promise<string> {
       const { stdout } = await execFileAsync(bunPath, ["x", "screenpipe@latest", "auth", "token"], {
         timeout: Math.min(PER_CANDIDATE_MS, budgetLeft()),
         encoding: "utf-8",
+        ...HIDE_HELPER_WINDOW,
       });
       const token = String(stdout).trim();
       if (token && token.startsWith("sp-")) return token;
@@ -200,6 +224,7 @@ async function discoverApiKey(): Promise<string> {
       const { stdout } = await execFileAsync(npxPath, ["screenpipe@latest", "auth", "token"], {
         timeout: Math.min(PER_CANDIDATE_MS, budgetLeft()),
         encoding: "utf-8",
+        ...HIDE_HELPER_WINDOW,
       });
       const token = String(stdout).trim();
       if (token && token.startsWith("sp-")) return token;
@@ -213,57 +238,14 @@ async function discoverApiKey(): Promise<string> {
       const { stdout } = await execAsync("npx screenpipe@latest auth token", {
         timeout: Math.min(PER_CANDIDATE_MS, budgetLeft()),
         encoding: "utf-8",
+        ...HIDE_HELPER_WINDOW,
       });
       const token = String(stdout).trim();
       if (token && token.startsWith("sp-")) return token;
     }
   } catch {}
 
-  // 5. Direct sqlite3 read of the secret store (last-resort). Plaintext
-  //    entries only — encrypted ones live behind the keychain, which the
-  //    CLI paths above already cover. Used when the user has screenpipe
-  //    data on disk but no working CLI install.
-  const sqliteCandidates: string[] =
-    process.platform === "win32"
-      ? ["sqlite3.exe", "C:\\Windows\\System32\\sqlite3.exe"]
-      : process.platform === "darwin"
-      ? ["sqlite3", "/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3", "/usr/local/bin/sqlite3"]
-      : ["sqlite3", "/usr/bin/sqlite3", "/usr/local/bin/sqlite3"];
-  try {
-    const dbPath = path.join(home, ".screenpipe", "db.sqlite");
-    if (fs.existsSync(dbPath)) {
-      let row: string | null = null;
-      for (const candidate of sqliteCandidates) {
-        if (budgetLeft() <= 0) break;
-        try {
-          const { stdout } = await execFileAsync(
-            candidate,
-            [dbPath, "SELECT hex(nonce), value FROM secrets WHERE key = 'api_auth_key';"],
-            { timeout: Math.min(5000, budgetLeft()), encoding: "utf-8" },
-          );
-          row = String(stdout).trim();
-          break;
-        } catch {
-          // try next candidate
-        }
-      }
-      if (row) {
-        const sepIdx = row.indexOf("|");
-        const nonceHex = sepIdx >= 0 ? row.substring(0, sepIdx) : "";
-        const value = sepIdx >= 0 ? row.substring(sepIdx + 1) : row;
-        const isPlaintext = !nonceHex || /^0+$/.test(nonceHex);
-        if (isPlaintext && value) {
-          const decoded = Buffer.from(value, "base64").toString("utf-8");
-          if (decoded && decoded.startsWith("sp-")) return decoded;
-          if (value.startsWith("sp-")) return value;
-        }
-        // Encrypted — only the CLI paths above can decrypt this; we
-        // already tried them.
-      }
-    }
-  } catch {}
-
-  // All five paths missed. Log loudly to stderr so the host's MCP
+  // All four paths missed. Log loudly to stderr so the host's MCP
   // panel surfaces this instead of the user seeing cryptic 403s from
   // the screenpipe server on every tool call.
   process.stderr.write(
@@ -272,14 +254,14 @@ async function discoverApiKey(): Promise<string> {
       "  - env vars (SCREENPIPE_LOCAL_API_KEY / SCREENPIPE_API_KEY) not set",
       "  - bundled `bun` from screenpipe.app not found at any known install path",
       "  - npx fallback unavailable",
-      "  - direct sqlite3 read of ~/.screenpipe/db.sqlite failed",
       "Fix: set SCREENPIPE_LOCAL_API_KEY in your MCP launcher's env block,",
-      "or install the screenpipe desktop app (https://screenpi.pe).",
+      "or install the screenpipe desktop app (https://screenpi.pe) so its CLI",
+      "can resolve the key without bypassing Screenpipe's database boundary.",
       "",
     ].join("\n"),
   );
-  // This is a user-side misconfiguration (no key set + no desktop app / CLI /
-  // local DB), not a screenpipe defect — the stderr hint above tells the user
+  // This is a user-side misconfiguration (no key set + no desktop app / CLI),
+  // not a screenpipe defect — the stderr hint above tells the user
   // how to fix it. Log it as `info` for activation signal, and throttle to one
   // event per machine per day so a respawning MCP host can't escalate it.
   captureMcpMessage("api key discovery failed", "info", {
@@ -290,7 +272,7 @@ async function discoverApiKey(): Promise<string> {
 }
 
 // API key is resolved LAZILY, never at module load. `discoverApiKey()` can run
-// several subprocess fallbacks (bundled bun, npx, sqlite) that, on a cold cache
+// several subprocess fallbacks (bundled bun and npx) that, on a cold cache
 // or restricted PATH, take many seconds. Running that synchronously at module
 // scope used to block the entire module body from finishing — which meant
 // `main()` (and therefore `server.connect()`) was never reached until discovery
@@ -320,43 +302,27 @@ function ensureApiKey(): Promise<string> {
   return apiKeyDiscovery;
 }
 
-// Enterprise team token — when present, this MCP additionally registers
-// `team-*` tools that query the org-wide telemetry control plane instead of
-// just the local recordings. Same audience: an enterprise admin running
-// screenpipe-mcp inside Claude Desktop / Cursor / Windsurf wants to ask "what
-// did MY machine do" AND "what did MY TEAM do" without juggling two MCPs.
-//
-// TWO independent things get resolved here, both in ./team-config:
-//
-//   TOKEN (discoverTeamToken) — `sk_ent_…`:
-//     1. SCREENPIPE_ENTERPRISE_TOKEN env var (Claude config, terminal)
-//     2. team_api_token in ~/.screenpipe/enterprise.json (written by the
-//        desktop app's Settings → Privacy → Admin Team API Token)
-//
-//   BASE URL (discoverTeamApiBase) — where those tools send their requests:
-//     1. --team-api-url flag
-//     2. SCREENPIPE_TEAM_API_URL env var
-//     3. gateway_url in ~/.screenpipe/enterprise.json
-//     4. the hosted default, https://screenpi.pe/api/enterprise/v1
-//
-// The base is NOT always the hosted API: orgs on the write-only archive tier
-// run their own query gateway inside their network, and the hosted API has no
-// read path to their data — pointing there returns 401. The bearer token is
-// the same `sk_ent_` either way; only the base moves.
-//
-// Empty / missing token → team tools are not registered; non-admin users of
-// screenpipe-mcp see exactly what they see today.
-const TEAM_TOKEN = discoverTeamToken();
-const TEAM_API = discoverTeamApiBase(teamApiOverride);
-
-async function fetchTeam(p: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(`${TEAM_API}${p}`, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${TEAM_TOKEN}`,
-      ...(init.headers || {}),
-    },
+// Team calls use the current token and matching gateway from team-config.
+// Keep one snapshot for the whole call so a file update cannot pair a new
+// credential with a gateway cached from the previous configuration.
+async function fetchTeam(
+  p: string,
+  config: ReturnType<typeof discoverTeamConfig>
+): Promise<Response> {
+  const response = await fetch(`${config.apiBase}${p}`, {
+    headers: { Authorization: `Bearer ${config.token}` },
   });
+  if (response.status === 401) {
+    const body = await response.clone().json().catch(() => null);
+    if (body?.error === "token expired") {
+      throw new Error(
+        "Enterprise API token expired. Save a current token in Settings → Privacy → Admin Team API Token. " +
+        "If SCREENPIPE_ENTERPRISE_TOKEN is set in your MCP config, replace it or remove that override " +
+        "to use ~/.screenpipe/enterprise.json, then restart the MCP server."
+      );
+    }
+  }
+  return response;
 }
 
 // Initialize server
@@ -377,10 +343,13 @@ const server = new Server(
 // Tools
 // ---------------------------------------------------------------------------
 const TOOLS: Tool[] = [
+  CHAT_SEARCH_TOOL,
+  ...WORKFLOW_TOOLS,
+  BUNDLED_SKILLS_TOOL,
   {
     name: "search-content",
     description:
-      "Search screen text, audio transcriptions, input events, memories, and parsed app data. Returns timestamped results with app context. " +
+      "Search screen text, audio transcriptions, input events, memories, and parsed app data. Returns timestamped results with app context and starred markers. For starred work, set starred_only=true and a time range; no session lookup needed. " +
       "USE WHEN: you need the actual text/content of a moment — quotes, screen text, transcript lines, or compact parsed messages, emails, tasks, documents, and code review — or want to filter by speaker/window. " +
       "DO NOT USE for: broad questions like 'what was I doing?' (use activity-summary, it pre-summarizes apps + windows + transcripts). " +
       "Also DO NOT USE for: targeted UI controls (use search-elements). " +
@@ -391,25 +360,27 @@ const TOOLS: Tool[] = [
       properties: {
         q: {
           type: "string",
-          description: "Full-text search query. Omit to return all content in time range. Avoid for audio — transcriptions are noisy, q filters too aggressively.",
+          description: "Full-text search query. Omit to return all content in time range. Avoid for audio — transcriptions are noisy, q filters too aggressively. For an attached activity episode, its generated title/summary are labels, not query terms: use the exact time range and artifact anchors with q omitted.",
         },
         content_type: {
           type: "string",
-          enum: ["all", "ocr", "audio", "input", "accessibility", "memory", "parsed"],
+          enum: ["all", "screen", "ocr", "audio", "input", "accessibility", "memory", "parsed"],
           description:
-            "Filter by content type. Use 'parsed' for compact app-specific records such as messages, emails, tasks, documents, and code review; it is experimental and may be empty when parsing is disabled or unsupported. NOTE on screen text: 'ocr' is a legacy label — it returns ALL screen-text rows, which are accessibility-derived for most apps (the result tag [Screen·a11y] vs [Screen·ocr] tells you which). Use 'ocr' for screen text (covers both paths), 'audio' for transcriptions, 'input' for keyboard/mouse events, 'memory' for stored facts. Default: 'all'.",
+            "Filter by content type. Use 'screen' for screen text: accessibility is the primary capture path, with OCR fallback. Results identify the actual source as [Screen·a11y] or [Screen·ocr]; [Screen] means the source is unknown. 'ocr' is a legacy alias for 'screen', not an OCR-only filter. Use 'accessibility' only when you explicitly need accessibility-only results; it excludes OCR fallback. Use 'parsed' for compact app-specific messages, emails, tasks, documents, and code review (experimental; may be empty when parsing is disabled or unsupported), 'audio' for transcriptions, 'input' for keyboard/mouse events, 'memory' for stored facts. Default: 'all'.",
           default: "all",
         },
         limit: { type: "integer", description: "Max results (default 10, max 20). Start with 5 for exploration.", default: 10 },
         offset: { type: "integer", description: "Pagination offset. Use when results say 'use offset=N for more'.", default: 0 },
         start_time: {
           type: "string",
-          description: "Accepted: ISO 8601 ('2024-01-15T10:00:00Z'), 'Nh ago' / 'Nd ago' / 'Nw ago', 'now', 'yesterday', 'today', or bare 'YYYY-MM-DD'. Always provide to avoid scanning entire history.",
+          description: "Accepted: ISO 8601 ('2024-01-15T10:00:00Z'), relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD'). Always provide to avoid scanning entire history.",
         },
         end_time: {
           type: "string",
-          description: "ISO 8601 UTC or relative (e.g. 'now'). Defaults to now.",
+          description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD'). Defaults to now.",
         },
+        starred_only: { type: "boolean", description: "Only captures inside starred intervals. Use for starred work; omit for ordinary searches. Applied before pagination." },
+        starred_session_id: { type: "string", description: "Optional exact session ID already known from activity-summary. Usually use starred_only instead." },
         app_name: { type: "string", description: "Filter by app name (e.g. 'Google Chrome', 'Slack', 'zoom.us'). Case-sensitive." },
         window_name: { type: "string", description: "Filter by window title substring" },
         frame_id: { type: "integer", description: "With content_type='parsed', return parsed data attached to one frame." },
@@ -418,7 +389,7 @@ const TOOLS: Tool[] = [
         max_length: { type: "integer", description: "Max content length in characters" },
         include_frames: {
           type: "boolean",
-          description: "Include base64 screenshots (OCR only). Warning: large response.",
+          description: "Return screenshots as image content for screen results. For visual evidence, use content_type=screen, a narrow time/app/window filter, and limit=1 or 2. If you already have the exact frame_id, use get-screenshot.",
           default: false,
         },
         speaker_ids: { type: "string", description: "Comma-separated speaker IDs to filter audio" },
@@ -426,7 +397,7 @@ const TOOLS: Tool[] = [
         tags: {
           type: "string",
           description:
-            "Comma-separated tags; returns only items carrying ALL of them (e.g. 'person:ada,project:atlas'). Works for screen + audio (content_type 'ocr'/'audio'/'all', tags written by add-tags) AND memories (content_type 'memory', tags written by update-memory). Same tag string links across all three, so two items sharing a tag are connected. Use namespaced tags (person:, project:, topic:) to link people/projects/topics. content_type 'input' and 'accessibility' have no tags and return nothing when this is set; 'parsed' does not support tags.",
+            "Comma-separated tags; returns only items carrying ALL of them (e.g. 'person:ada,project:atlas'). Works for screen + audio (content_type 'screen'/'ocr'/'audio'/'all', tags written by add-tags) AND memories (content_type 'memory', tags written by update-memory). Same tag string links across all three, so two items sharing a tag are connected. Use namespaced tags (person:, project:, topic:) to link people/projects/topics. content_type 'input' and 'accessibility' have no tags and return nothing when this is set; 'parsed' does not support tags.",
         },
         include_related: {
           type: "boolean",
@@ -442,6 +413,36 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "synced-devices",
+    description:
+      "List this signed-in user's Screenpipe devices that have uploaded Data Sync records, including each device name and last sync time. " +
+      "USE WHEN: the user asks what devices are available, names another device, or asks a cross-device question and you need the exact device_name filter. " +
+      "This never accepts an account or bucket identifier; the local app forwards the signed-in user's identity.",
+    annotations: { title: "Synced Devices", readOnlyHint: true, openWorldHint: true, idempotentHint: true },
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "search-synced-content",
+    description:
+      "Search Data Sync records from this signed-in user's devices. Results include device name, device ID, and timestamp for attribution. " +
+      "USE WHEN: the user asks about another/named device, asks across devices, or local search does not cover the requested machine. " +
+      "For the current machine only, use search-content. Start with a narrow time range and limit=10.",
+    annotations: { title: "Search Synced Content", readOnlyHint: true, openWorldHint: true, idempotentHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        q: { type: "string", description: "Case-insensitive substring query. Omit to return all matching records in the window." },
+        device_name: { type: "string", description: "Exact device name from synced-devices." },
+        device_id: { type: "string", description: "Exact device ID from synced-devices." },
+        app_name: { type: "string", description: "Exact app name, case-insensitive." },
+        since: { type: "string", description: "ISO 8601 lower bound." },
+        until: { type: "string", description: "ISO 8601 upper bound." },
+        since_hours_ago: { type: "number", description: "Alternative relative time window in hours." },
+        limit: { type: "integer", description: "Max results (default 50, max 200).", default: 50 },
+      },
+    },
+  },
+  {
     name: "list-meetings",
     description:
       "List detected meetings (Zoom, Teams, Meet, etc.) with id, duration, app, attendees, and note status. " +
@@ -449,35 +450,52 @@ const TOOLS: Tool[] = [
       "looking for a meeting with a person or on a topic ('when did I last talk to Noah?'), pass `q` and OMIT start_time. " +
       "Only constrain the time range when the question itself is time-bound. Results are newest-first; without `q`, old " +
       "meetings only surface via time range or offset pagination. Follow up with get-meeting (id from results) for the " +
-      "full note and transcript.",
+      "full note and transcript. Set include_screen_refs=true for one related screenshot/accessibility frame ID per meeting.",
     annotations: { title: "List Meetings", readOnlyHint: true, openWorldHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        start_time: { type: "string", description: "ISO 8601 UTC or relative (e.g. '1d ago'). Omit when searching by q — it filters all history." },
-        end_time: { type: "string", description: "ISO 8601 UTC or relative" },
+        start_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD'). Omit when searching by q — it filters all history." },
+        end_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
         q: { type: "string", description: "Case-insensitive substring filter on title, attendees (names/emails), and note. Searches all history." },
         limit: { type: "integer", description: "Max results (default 20)", default: 20 },
         offset: { type: "integer", description: "Pagination offset", default: 0 },
+        include_screen_refs: { type: "boolean", description: "Look up one matching screen frame for each of the first 10 results. Use smaller pages and offset to cover more meetings." },
       },
     },
   },
   {
     name: "activity-summary",
     description:
-      "Rich activity overview: app usage, window/tab titles with URLs and time spent, key text per context, audio transcriptions. " +
+      "Includes up to ten recent starred intervals for this time range, even without captured content. Stars indicate user intent, not duration or completion. " +
+      "Rich activity overview: authoritative active minutes, app/window time, edited document paths, key text, and audio transcriptions, with optional parsed task context when available. " +
       "USE WHEN: any broad question about what the user did — 'what was I doing?', 'how long on X?', 'which apps?', 'recap my morning'. " +
       "This is almost always the right first call for time-range questions — usually sufficient without follow-up searches. " +
+      "Use parsed/path evidence to identify tasks, but only active-minute fields for duration; frame and row counts are never time. " +
       "DO NOT USE for: finding a specific keyword (use keyword-search) or a specific UI control (use search-elements).",
     annotations: { title: "Activity Summary", readOnlyHint: true, openWorldHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        start_time: { type: "string", description: "ISO 8601 UTC or relative (e.g. '3h ago')" },
-        end_time: { type: "string", description: "ISO 8601 UTC or relative (e.g. 'now')" },
+        start_time: { type: "string", description: "ISO 8601, relative (e.g. '3h ago'), or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
+        end_time: { type: "string", description: "ISO 8601, relative (e.g. 'now'), or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD'). Defaults to 'now'." },
+        include_starred: { type: "boolean", description: "Include bounded starred-session context (default true; omitted for app/data-restricted reads)." },
         app_name: { type: "string", description: "Optional app name filter to focus on one app" },
+        include_parsed_context: {
+          type: "boolean",
+          description:
+            "Optionally include a bounded parsed-context sample for identifying projects and tasks. Parsed capture is experimental and may be disabled or unsupported. Context only; never use row counts as duration.",
+          default: false,
+        },
+        parsed_context_limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 20,
+          description: "Maximum parsed-context rows (default 10, max 20).",
+          default: 10,
+        },
       },
-      required: ["start_time", "end_time"],
+      required: ["start_time"],
     },
   },
   {
@@ -498,8 +516,8 @@ const TOOLS: Tool[] = [
           description: "Element source. 'accessibility' is preferred (OS-native tree). 'ocr' for apps without a11y.",
         },
         role: { type: "string", description: "Element role filter (e.g. 'AXButton', 'AXLink', 'AXTextField')" },
-        start_time: { type: "string", description: "ISO 8601 UTC or relative" },
-        end_time: { type: "string", description: "ISO 8601 UTC or relative" },
+        start_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
+        end_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
         app_name: { type: "string", description: "Filter by app name" },
         purpose: {
           type: "string",
@@ -513,15 +531,32 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "get-screenshot",
+    description:
+      "Inspect one exact recorded screen frame as a compact image. Use when the answer depends on visible UI, layout, charts, slides, or a before/after state. " +
+      "Pass the frame_id from search-content, get-meeting, or get-workflow. Use frame-context for captured accessibility text and nodes.",
+    annotations: { title: "Get Screenshot", readOnlyHint: true, openWorldHint: false, idempotentHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        frame_id: { type: "integer", minimum: 1, description: "Exact recorded frame ID" },
+      },
+      required: ["frame_id"],
+    },
+  },
+  {
     name: "frame-context",
     description:
       "Get full accessibility text, parsed tree nodes, and URLs for a specific frame ID. " +
-      "Use after search-content to get detailed context for a specific moment.",
+      "Use after search-content or get-workflow for a specific moment. Use get-screenshot for the image. Set purpose=automation for paginated nodes preserving exact captured bounds and automation properties; these are historical, not live targets.",
     annotations: { title: "Frame Context", readOnlyHint: true, openWorldHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
       properties: {
         frame_id: { type: "integer", description: "Frame ID from search-content results (content.frame_id field)" },
+        purpose: { type: "string", enum: ["read", "automation"], description: "Automation preserves raw captured node fields, including properties and bounds." },
+        node_offset: { type: "integer", minimum: 0, description: "Automation node pagination offset" },
+        node_limit: { type: "integer", minimum: 1, maximum: 500, default: 100, description: "Automation nodes per response" },
       },
       required: ["frame_id"],
     },
@@ -537,8 +572,8 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        start_time: { type: "string", description: 'ISO 8601 UTC or relative (e.g. "5m ago", "now")' },
-        end_time: { type: "string", description: 'ISO 8601 UTC or relative (e.g. "5m ago", "now")' },
+        start_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
+        end_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
         output_path: {
           type: "string",
           description:
@@ -626,7 +661,7 @@ const TOOLS: Tool[] = [
         priority: {
           type: "string",
           enum: ["high", "normal", "low"],
-          description: "High interrupts and appears in the focused Priority view. Normal (default) and low remain available in All without interrupting.",
+          description: "Every priority appears in the top-right panel. High also appears in the focused Priority view, normal (default) stays in All, and low is toast-only by default.",
           default: "normal",
         },
         timeout_secs: { type: "integer", description: "Auto-dismiss after N seconds (default 20). Use 0 for persistent.", default: 20 },
@@ -765,12 +800,14 @@ const TOOLS: Tool[] = [
     description:
       "Get a meeting by ID: title, attendees, times, and the full note. " +
       "Pass include_transcript=true to also get the speaker-attributed transcript segments — do this when the note is " +
-      "empty and you need to reconstruct what was said (much better than searching raw audio by time range).",
+      "empty and you need to reconstruct what was said (much better than searching raw audio by time range). " +
+      "Set include_screen_refs=true to find candidate frames for a shared slide or demo, then call get-screenshot on the relevant ID.",
     annotations: { title: "Get Meeting", readOnlyHint: true, openWorldHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
       properties: {
         id: { type: "integer", description: "Meeting ID (from list-meetings results)" },
+        include_screen_refs: { type: "boolean", description: "Look up up to three matching screen frame IDs and screenshot links. Use get-screenshot for the image and frame-context for accessibility." },
         include_transcript: {
           type: "boolean",
           description: "Also return the meeting's transcript segments with speaker names and timestamps.",
@@ -823,8 +860,8 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         q: { type: "string", description: "Keyword query (FTS5 syntax: quoted phrases, AND/OR, prefix*)" },
-        start_time: { type: "string", description: "ISO 8601 UTC, 'Nh ago' / 'Nd ago' / 'Nw ago', 'now', 'yesterday', 'today', or 'YYYY-MM-DD'" },
-        end_time: { type: "string", description: "Same formats as start_time" },
+        start_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
+        end_time: { type: "string", description: "ISO 8601, relative time, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')" },
         app_name: { type: "string", description: "Filter by exact app name (case-sensitive, e.g. 'Google Chrome')" },
         limit: { type: "integer", description: "Max results (default 20)", default: 20 },
         offset: { type: "integer", description: "Pagination offset", default: 0 },
@@ -1033,15 +1070,44 @@ const TEAM_TOOLS: Tool[] = [
       },
     },
   },
+  {
+    name: "team-frame",
+    description:
+      "Read one PII-redacted team screenshot. Use device_id and frame_id from " +
+      "team-search or team-records. Returns actual JPEG image content when the " +
+      "device has uploaded it, or an explicit unavailable result. Never claim " +
+      "to have seen a frame unless this tool returns image content. " +
+      "Auth: enterprise admin token with read:records.",
+    annotations: { title: "Team Frame", readOnlyHint: true, openWorldHint: true, idempotentHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        device_id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[A-Za-z0-9_-]+$",
+          description: "Device ID from team-search or team-devices.",
+        },
+        frame_id: {
+          type: "integer",
+          minimum: 1,
+          maximum: 999999999999999,
+          description: "Frame ID from team-search or team-records.",
+        },
+      },
+      required: ["device_id", "frame_id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 // Pipe-output kinds map to /workflows/generated, raw kinds map to /records.
 const SYNTHESIZED_KINDS = new Set(["sop", "skill", "trajectory", "memory", "workflow"]);
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
-  // Team tools only surface when an enterprise token was discovered at boot.
-  // No token = consumer / non-admin user; their MCP looks identical to today.
-  const tools = TEAM_TOKEN ? [...TOOLS, ...TEAM_TOOLS] : TOOLS;
+  const { token } = discoverTeamConfig(teamApiOverride);
+  const tools = token ? [...TOOLS, ...TEAM_TOOLS] : TOOLS;
   return { tools };
 });
 
@@ -1080,6 +1146,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   if (uri === "screenpipe://context") {
     const now = new Date();
     const ms = now.getTime();
+    const dayStarts = localContextDayStarts(now);
     return {
       contents: [
         {
@@ -1099,8 +1166,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
                 now: now.toISOString(),
                 one_hour_ago: new Date(ms - 60 * 60 * 1000).toISOString(),
                 three_hours_ago: new Date(ms - 3 * 60 * 60 * 1000).toISOString(),
-                today_start: `${now.toISOString().split("T")[0]}T00:00:00Z`,
-                yesterday_start: `${new Date(ms - 24 * 60 * 60 * 1000).toISOString().split("T")[0]}T00:00:00Z`,
+                ...dayStarts,
                 one_week_ago: new Date(ms - 7 * 24 * 60 * 60 * 1000).toISOString(),
               },
             },
@@ -1127,7 +1193,12 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 | 1 | activity-summary | Broad questions: "what was I doing?", "which apps?", "how long on X?" |
 | 2 | search-content | Need specific text, transcriptions, memories, or compact app data (use content_type=parsed) |
 | 3 | search-elements | Need UI structure: buttons, links, form fields |
-| 4 | frame-context | Need full detail for a specific moment (use frame_id from step 2) |
+| 4 | frame-context | Need full accessibility text and nodes for a specific frame |
+| 5 | get-screenshot | Need to inspect the pixels of a known frame |
+
+For another/named device or an across-device question, use synced-devices to
+resolve the device name, then search-synced-content. Keep search-content for the
+current machine. Synced results must be attributed with their device and timestamp.
 
 ## Search Strategy
 
@@ -1136,14 +1207,18 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 - **Use max_content_length=500** to keep responses compact
 - **Don't use q for audio** — transcriptions are noisy, q filters too aggressively. Search audio by time range and speaker instead
 - **app_name is case-sensitive** — use exact names: "Google Chrome" not "chrome"
-- **Screen text is mostly accessibility-derived, not OCR.** Screenpipe walks the OS accessibility tree first; OCR is only a fallback (terminals, canvas-rendered apps, games). \`content_type=ocr\` returns both paths — the result label \`[Screen·a11y]\` vs \`[Screen·ocr]\` tells you which produced the row. Don't pre-filter to a11y/ocr unless you specifically need one or the other
+- **Use content_type=screen for screen text.** Screenpipe walks the OS accessibility tree first, with OCR fallback. The result label \`[Screen·a11y]\` or \`[Screen·ocr]\` identifies the actual capture source; \`[Screen]\` means unknown. \`content_type=ocr\` is a legacy alias for the same search, not an OCR-only filter. Use \`accessibility\` only for an explicit accessibility-only request, since it excludes OCR fallback.
 
 ## Common Patterns
 
+- "What was visible?" → if you have a frame_id, call get-screenshot. Otherwise use search-content with content_type=screen, include_frames=true, and limit=1 or 2 over the relevant time and app/window. For before/after, inspect one frame on each side.
+- "What did they show in the demo?" → get-meeting with include_screen_refs=true, then get-screenshot on the relevant frame. Use the transcript to locate the part of the demo when needed.
 - "What was I doing for the last 2 hours?" → activity-summary with start_time='2h ago'
 - "What did I discuss in my meeting?" → list-meetings to find it, then get-meeting with include_transcript=true
 - "When did I last talk to <person>?" → list-meetings with q=<name or email>, NO start_time (q searches all history)
 - "Find when I was on Twitter" → search-content with app_name='Arc' (or the browser name), q='twitter'
+- "What was I doing on my MacBook this morning?" → synced-devices, then search-synced-content with device_name='MacBook' and the requested time window
+- "Find this across my devices" → search-synced-content with the requested time window and no device filter
 - "Remember that I prefer X" → update-memory with content describing the preference
 - "What do you remember about X?" → search-content with content_type='memory', q='X'
 - "Automate X every day / on a schedule" → read the screenpipe://guide/pipes resource, then create-pipe (a scheduled AI automation)
@@ -1153,6 +1228,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 When referencing specific moments in results, create clickable links:
 - Frame: [10:30 AM — Chrome](screenpipe://frame/{frame_id}) — use frame_id from search results
 - Timeline: [meeting at 3pm](screenpipe://timeline?timestamp=2024-01-15T15:00:00Z) — use exact timestamp from results
+- Chat: [crm](screenpipe://chat/{conversationId}) — use a real conversation id
 Never fabricate IDs or timestamps — only use values from actual results.
 `,
         },
@@ -1268,6 +1344,13 @@ class BackendHttpError extends Error {
   }
 }
 
+function currentMcpClient() {
+  return resolveMcpClient(
+    process.env.SCREENPIPE_MCP_CLIENT,
+    server.getClientVersion()?.name,
+  );
+}
+
 async function fetchAPI(
   endpoint: string,
   options: RequestInit = {}
@@ -1282,6 +1365,9 @@ async function fetchAPI(
       headers: {
         "Content-Type": "application/json",
         ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        ...(currentMcpRequestId() ? { "x-screenpipe-request-id": currentMcpRequestId()! } : {}),
+        "x-screenpipe-client": "mcp",
+        "x-screenpipe-agent": currentMcpClient(),
         ...options.headers,
       },
     });
@@ -1304,54 +1390,6 @@ async function callAPI(endpoint: string, options: RequestInit = {}): Promise<Res
     throw new BackendHttpError(response.status, body, endpoint);
   }
   return response;
-}
-
-const qualifiedValue = createMcpQualifiedValueReporter((payload) =>
-  callAPI("/internal/telemetry/mcp-value", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  }),
-  () =>
-    resolveMcpClient(
-      process.env.SCREENPIPE_MCP_CLIENT,
-      server.getClientVersion()?.name,
-    ),
-);
-
-// Server's deserialize_flexible_datetime accepts ISO 8601 + "Nh ago" / "Nd ago"
-// / "Nw ago" / "now". Models also try "yesterday", "today", and bare dates
-// ("2026-05-17") — normalize those here so the request doesn't 400.
-function normalizeTime(input: string | undefined): string | undefined {
-  if (!input) return input;
-  const s = input.trim();
-  if (!s) return input;
-  const lower = s.toLowerCase();
-  if (lower === "yesterday") return "1d ago";
-  if (lower === "today") {
-    return `${new Date().toISOString().split("T")[0]}T00:00:00Z`;
-  }
-  if (lower === "tomorrow") {
-    const t = new Date();
-    t.setUTCDate(t.getUTCDate() + 1);
-    return `${t.toISOString().split("T")[0]}T00:00:00Z`;
-  }
-  // Bare YYYY-MM-DD → start of day UTC
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s}T00:00:00Z`;
-  return s;
-}
-
-// Apply normalizeTime to start_time/end_time fields in an args object.
-// Returns a new object — does not mutate the input.
-function normalizeTimeFields(
-  args: Record<string, unknown>,
-): Record<string, unknown> {
-  const out = { ...args };
-  for (const k of ["start_time", "end_time"] as const) {
-    if (typeof out[k] === "string") {
-      out[k] = normalizeTime(out[k] as string);
-    }
-  }
-  return out;
 }
 
 // Zone label for a timestamp's HH:MM slice. The server serializes timestamps in
@@ -1401,11 +1439,19 @@ function screenTag(textSource: unknown): string {
 // ---------------------------------------------------------------------------
 // Tool handlers
 // ---------------------------------------------------------------------------
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+const observeCall = createCallObserver({
+  tools: [...TOOLS.map(tool => tool.name), ...TEAM_TOOLS.map(tool => tool.name), ...WORKFLOW_TOOLS.map(tool => tool.name), BUNDLED_SKILLS_TOOL.name],
+  transport: "stdio", client: currentMcpClient,
+  send: (payload, signal) => callAPI("/internal/telemetry/mcp-call", { method: "POST", body: JSON.stringify(payload), signal }),
+});
+server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(request.params.name, async () => {
+  const { name, arguments: suppliedArgs } = request.params;
+  const args = suppliedArgs ?? (name === CHAT_SEARCH_TOOL.name ? {} : undefined);
+
+  if (name === BUNDLED_SKILLS_TOOL.name) return readBundledSkills(args);
 
   if (!args) {
-    throw new Error("Missing arguments");
+    throw Object.assign(new Error("Missing arguments"), { status: 400 });
   }
 
   try {
@@ -1451,14 +1497,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!schedule) throw new Error("schedule is required");
         const enabled = args.enabled !== false;
         const runNow = args.run_now !== false;
-
-        const fm: string[] = ["---", `schedule: ${schedule}`, `enabled: ${enabled}`];
-        if (Array.isArray(args.preset) && args.preset.length) {
-          fm.push(`preset: ${JSON.stringify(args.preset)}`);
-        }
-        if (args.history === true) fm.push("history: true");
-        fm.push("---", "", prompt, "");
-        const md = fm.join("\n");
+        const md = buildPipeMarkdown({
+          schedule,
+          enabled,
+          preset: args.preset,
+          history: args.history,
+          prompt,
+        });
 
         const dir = path.join(os.homedir(), ".screenpipe", "pipes", pipeName);
         fs.mkdirSync(dir, { recursive: true });
@@ -1508,7 +1553,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "run-pipe": {
         const pipeName = String(args.name || "").trim();
-        if (!pipeName) throw new Error("name is required");
+        if (!/^[a-z0-9][a-z0-9-_]*$/i.test(pipeName)) {
+          throw new Error("invalid pipe name");
+        }
         const res = await callAPI(`/pipes/${encodeURIComponent(pipeName)}/run`, {
           method: "POST",
         });
@@ -1526,25 +1573,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "pipe-logs": {
         const pipeName = String(args.name || "").trim();
-        if (!pipeName) throw new Error("name is required");
+        if (!/^[a-z0-9][a-z0-9-_]*$/i.test(pipeName)) {
+          throw new Error("invalid pipe name");
+        }
         const res = await callAPI(`/pipes/${encodeURIComponent(pipeName)}/logs`);
         const text = await res.text();
         const trimmed = text.length > 6000 ? `…${text.slice(-6000)}` : text;
         return { content: [{ type: "text", text: trimmed || "(no logs yet)" }] };
       }
 
+      case "synced-devices": {
+        return await handleSyncedDevices(callAPI);
+      }
+
+      case "search-synced-content": {
+        return await handleSearchSyncedContent(args, callAPI);
+      }
+
       case "search-content": {
         const includeFrames = args.include_frames === true;
         const normalized = normalizeTimeFields(args);
+        // Keep the clearer MCP name compatible with APIs that still call all
+        // screen-text rows "ocr", including accessibility-derived captures.
+        if (normalized.content_type === "screen") normalized.content_type = "ocr";
         // Default text cap if the caller didn't pass max_content_length.
         // Keeps single calls under Claude Code's per-tool output limit.
         const userCap = normalized.max_content_length;
-        const effectiveCap =
-          typeof userCap === "number"
-            ? userCap
-            : userCap === undefined
-            ? DEFAULT_SEARCH_CONTENT_TRUNCATE
-            : Number(userCap);
+        const effectiveCap = searchContentCap(userCap);
         const params = new URLSearchParams();
         for (const [key, value] of Object.entries(normalized)) {
           if (value !== null && value !== undefined) {
@@ -1556,19 +1611,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const data = await response.json();
         const results = data.data || [];
         const pagination = data.pagination || {};
+        observeSearchResult(results.length, false);
 
         if (results.length === 0) {
+          // A zero-hit reply is a successful result, not an error. Disclose the
+          // exact window and filters that were scanned so callers can widen the
+          // right knob instead of guessing or retrying the same query.
           return {
             content: [
               {
                 type: "text",
-                text: "No results found. Try: broader terms, different content_type, or wider time range.",
+                text: zeroHitCoverageText("search-content", {
+                  query: normalized.q as string | undefined,
+                  start_time: normalized.start_time as string | undefined,
+                  end_time: normalized.end_time as string | undefined,
+                  app: (normalized.app_name ?? normalized.app_names) as string | undefined,
+                  limit: normalized.limit as string | number | undefined,
+                  offset: normalized.offset as string | number | undefined,
+                  details: `content_type=${normalized.content_type ?? "all"}`,
+                }),
               },
             ],
           };
         }
-
-        qualifiedValue.searchResult();
 
         const contentItems: Array<
           | { type: "text"; text: string }
@@ -1577,69 +1642,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         const formattedResults: string[] = [];
         const images: Array<{ data: string; context: string }> = [];
+        let truncated = false;
+        let hasScreenFrame = false;
 
         for (const result of results) {
           const content = result.content;
           if (!content) continue;
-
-          if (result.type === "OCR") {
-            const tagsStr = content.tags?.length ? `\nTags: ${content.tags.join(", ")}` : "";
-            // result.type is "OCR" by historical naming, but content.text_source
-            // tells us if the text actually came from the accessibility tree
-            // (primary path) or OCR (fallback). Use it to label honestly.
-            const tag = screenTag(content.text_source);
-            formattedResults.push(
-              `${tag} ${content.app_name || "?"} | ${content.window_name || "?"}\n` +
-                `${content.timestamp || ""}\n` +
-                `${truncateMiddle(content.text || "", effectiveCap)}` +
-                tagsStr
-            );
-            if (includeFrames && content.frame) {
-              images.push({
-                data: content.frame,
-                context: `${content.app_name} at ${content.timestamp}`,
-              });
-            }
-          } else if (result.type === "Audio") {
-            const tagsStr = content.tags?.length ? `\nTags: ${content.tags.join(", ")}` : "";
-            formattedResults.push(
-              `[Audio] ${content.device_name || "?"}\n` +
-                `${content.timestamp || ""}\n` +
-                `${truncateMiddle(content.transcription || "", effectiveCap)}` +
-                tagsStr
-            );
-          } else if (result.type === "UI" || result.type === "Accessibility") {
-            formattedResults.push(
-              `[Accessibility] ${content.app_name || "?"} | ${content.window_name || "?"}\n` +
-                `${content.timestamp || ""}\n` +
-                `${truncateMiddle(content.text || "", effectiveCap)}`
-            );
-          } else if (result.type === "Memory") {
-            const tagsStr = content.tags?.length ? ` [${content.tags.join(", ")}]` : "";
-            const importance =
-              content.importance != null ? ` (importance: ${content.importance})` : "";
-            // frame_id links a memory back to the exact moment — jump there with
-            // frame-context / get-frame-elements (frame_id=N).
-            const frameRef = content.frame_id != null ? ` frame:${content.frame_id}` : "";
-            formattedResults.push(
-              `[Memory #${content.id}]${tagsStr}${importance}${frameRef}\n` +
-                `${content.created_at || ""}\n` +
-                `${truncateMiddle(content.content || "", effectiveCap)}`
-            );
-          } else if (result.type === "Parsed") {
-            formattedResults.push(
-              `[Parsed] ${content.app_name || "?"} | ${content.window_name || "?"} | frame ${content.frame_id || "?"}\n` +
-                `${content.timestamp || ""}\n` +
-                `${truncateMiddle(content.text || "", effectiveCap)}`
-            );
+          const hit = formatSearchHit(result, effectiveCap);
+          if (hit) { formattedResults.push(hit.text); truncated ||= hit.truncated; }
+          const frameId = normalizePositiveInt(content.frame_id);
+          if (hit && (result.type === "OCR" || result.type === "Parsed") && frameId !== null) {
+            hasScreenFrame = true;
+          }
+          if (includeFrames && result.type === "OCR" && content.frame) {
+            const frameLabel = frameId === null ? "" : ` (frame_id=${frameId})`;
+            images.push({ data: content.frame, context: `${content.app_name} at ${content.timestamp}${frameLabel}` });
           }
         }
 
-        const header =
-          `Results: ${results.length}/${pagination.total || "?"}` +
-          (pagination.total > results.length
-            ? ` (use offset=${(pagination.offset || 0) + results.length} for more)`
-            : "");
+        observeSearchResult(results.length, truncated);
+        const header = searchResultHeader(results.length, pagination);
 
         // Co-occurring tags (only present when include_related=true + tags set).
         // Compact one-liner per namespace so it's cheap to read.
@@ -1652,9 +1674,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 .join(" | ")
             : "";
 
+        const screenshotHint = hasScreenFrame && images.length === 0
+          ? "\nFor visual evidence, inspect a returned frame with get-screenshot(frame_id)."
+          : "";
         contentItems.push({
           type: "text",
-          text: header + "\n\n" + formattedResults.join("\n---\n") + relatedStr,
+          text: header + screenshotHint + "\n\n" + formattedResults.join("\n---\n") + relatedStr,
         });
 
         for (const img of images) {
@@ -1666,7 +1691,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "list-meetings": {
-        const normalized = normalizeTimeFields(args);
+        const { include_screen_refs, ...filters } = args;
+        const normalized = normalizeTimeFields(filters);
         const params = new URLSearchParams();
         for (const [key, value] of Object.entries(normalized)) {
           if (value !== null && value !== undefined) {
@@ -1690,9 +1716,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
 
-        qualifiedValue.meetingResult();
+        let meetingRefs: Awaited<ReturnType<typeof findMeetingScreenRefs>>[] | undefined;
+        if (include_screen_refs === true) {
+          meetingRefs = [];
+          const lookupMeetings = meetings.slice(0, MEETING_LIST_SCREEN_REF_LIMIT);
+          for (let i = 0; i < lookupMeetings.length; i += 2) {
+            meetingRefs.push(...await Promise.all(
+              lookupMeetings.slice(i, i + 2).map(m => findMeetingScreenRefs(m, 1, callAPI)),
+            ));
+          }
+        }
 
-        const formatted = meetings.map((m: Record<string, unknown>) => {
+        const formatted = meetings.map((m: Record<string, unknown>, i: number) => {
           const start = m.meeting_start as string;
           const end = (m.meeting_end as string) || "ongoing";
           const app = m.meeting_app as string;
@@ -1702,7 +1737,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           const note = noteStr
             ? `\nNote: ${noteStr.length > 200 ? `${noteStr.slice(0, 200)}…` : noteStr}`
             : "\nNote: (none — use get-meeting with include_transcript to reconstruct)";
-          return `[id ${m.id}] [${m.detection_source}] ${app}${title}\n  ${start} → ${end}${attendees}${note}`;
+          const refs = meetingRefs
+            ? `\nScreen refs: ${JSON.stringify(meetingRefs[i] ?? { screen_refs: [], screen_refs_status: "not_checked" })}`
+            : "";
+          return `[id ${m.id}] [${m.detection_source}] ${app}${title}\n  ${start} → ${end}${attendees}${note}${refs}`;
         });
 
         return {
@@ -1713,94 +1751,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "activity-summary": {
-        const normalized = normalizeTimeFields(args);
-        const params = new URLSearchParams();
-        for (const [key, value] of Object.entries(normalized)) {
-          if (value !== null && value !== undefined) {
-            params.append(key, String(value));
-          }
-        }
-
-        const response = await callAPI(`/activity-summary?${params.toString()}`);
-
-        const data = await response.json();
-
-        if (
-          (data.total_frames ?? 0) > 0 ||
-          (data.audio_summary?.segment_count ?? 0) > 0 ||
-          (data.apps?.length ?? 0) > 0
-        ) {
-          qualifiedValue.artifactResult();
-        }
-
-        const appsLines = (data.apps || []).map(
-          (a: {
-            name: string;
-            frame_count: number;
-            minutes: number;
-            first_seen?: string;
-            last_seen?: string;
-          }) => {
-            const timeSpan =
-              a.first_seen && a.last_seen
-                ? `, ${a.first_seen.slice(11, 16)}–${a.last_seen.slice(11, 16)}${zoneSuffix(a.first_seen)}`
-                : "";
-            return `  ${a.name}: ${a.minutes} min (${a.frame_count} frames${timeSpan})`;
-          }
-        );
-
-        // Window/tab activity — what pages/documents were open
-        const windowLines = (data.windows || []).map(
-          (w: {
-            app_name: string;
-            window_name: string;
-            browser_url: string;
-            minutes: number;
-            frame_count: number;
-          }) => {
-            const url = w.browser_url ? ` (${w.browser_url})` : "";
-            return `  [${w.app_name}] ${w.window_name}${url} — ${w.minutes} min`;
-          }
-        );
-
-        const speakerLines = (data.audio_summary?.speakers || []).map(
-          (s: { name: string; segment_count: number }) =>
-            `  ${s.name}: ${s.segment_count} segments`
-        );
-
-        // Actual audio transcriptions (not just counts)
-        const transcriptLines = (data.audio_summary?.top_transcriptions || []).map(
-          (t: { transcription: string; speaker: string; device: string; timestamp: string }) =>
-            `  [${t.speaker}, ${t.timestamp.slice(11, 19)}] ${t.transcription}`
-        );
-
-        // Key text content sampled across the time range
-        const textLines = (data.key_texts || data.recent_texts || []).map(
-          (t: { text: string; app_name: string; window_name?: string; timestamp: string }) => {
-            const win = t.window_name ? ` | ${t.window_name}` : "";
-            return `  [${t.app_name}${win}, ${t.timestamp.slice(11, 19)}] ${t.text}`;
-          }
-        );
-
-        const summary = [
-          `Activity Summary (${data.time_range?.start} → ${data.time_range?.end})`,
-          `Total frames: ${data.total_frames}`,
-          "",
-          "Apps:",
-          ...(appsLines.length ? appsLines : ["  (none)"]),
-          "",
-          "Windows & Tabs:",
-          ...(windowLines.length ? windowLines.slice(0, 20) : ["  (none)"]),
-          "",
-          `Audio: ${data.audio_summary?.segment_count || 0} segments`,
-          ...(speakerLines.length ? speakerLines : []),
-          ...(transcriptLines.length ? ["", "Audio transcriptions:", ...transcriptLines.slice(0, 15)] : []),
-          "",
-          "Key content (sampled across time range):",
-          ...(textLines.length ? textLines.slice(0, 20) : ["  (none)"]),
-        ].join("\n");
-
-        return { content: [{ type: "text", text: summary }] };
+        const result = await buildActivitySummaryResult(args, callAPI);
+        return { content: [{ type: "text", text: result.text }] };
       }
 
       case "search-elements": {
@@ -1823,10 +1775,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const response = await callAPI(`/elements?${params.toString()}`);
         const text = (await response.text()).trim();
 
-        if (text.length && !text.startsWith("No elements")) {
-          qualifiedValue.searchResult();
-        }
-
         return {
           content: [
             {
@@ -1839,20 +1787,42 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "get-screenshot": {
+        const frameId = normalizePositiveInt(args.frame_id);
+        if (frameId === null) {
+          return { isError: true, content: [{ type: "text", text: "frame_id must be a positive integer." }] };
+        }
+        const [thumbnail, metadata] = await Promise.all([
+          callAPI(`/frames/${frameId}/thumbnail?width=768&fallback=false`),
+          callAPI(`/frames/${frameId}/metadata`),
+        ]);
+        const [image, frame] = await Promise.all([
+          jpegImageContent(thumbnail, name, 300_000),
+          metadata.json(),
+        ]);
+        if (frame?.frame_id !== frameId || typeof frame.timestamp !== "string" || !Number.isFinite(Date.parse(frame.timestamp))) {
+          throw new Error("Screenshot metadata did not identify the requested frame and timestamp.");
+        }
+        return {
+          content: [
+            { type: "text", text: `Frame ${frameId} at ${frame.timestamp}. Source: screenpipe://frame/${frameId}` },
+            image,
+          ],
+        };
+      }
+
       case "frame-context": {
-        const frameId = args.frame_id as number;
-        if (!frameId) {
-          return { content: [{ type: "text", text: "Error: frame_id is required" }] };
+        // The id becomes a path segment, so it must be a whole number.
+        const frameId = normalizePositiveInt(args.frame_id);
+        if (frameId === null) {
+          return { content: [{ type: "text", text: "Error: frame_id must be a positive integer." }] };
         }
 
-        const response = await callAPI(`/frames/${frameId}/context`);
+        const response = await callAPI(`/frames/${frameId}/context${args.purpose === "automation" ? "?include_empty=true" : ""}`);
 
         const data = await response.json();
+        if (args.purpose === "automation") return frameAutomationContent(data, args);
         const lines = [`Frame ${data.frame_id} (source: ${data.text_source})`];
-
-        if (data.text || data.nodes?.length || data.urls?.length) {
-          qualifiedValue.searchResult();
-        }
 
         if (data.urls?.length) {
           lines.push("", "URLs:", ...data.urls.map((u: string) => `  ${u}`));
@@ -1879,8 +1849,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "export-video": {
-        const startTime = normalizeTime(args.start_time as string);
-        const endTime = normalizeTime(args.end_time as string);
+        const now = new Date();
+        const startTime = normalizeTime(args.start_time as string, now);
+        const endTime = normalizeTime(args.end_time as string, now);
 
         if (!startTime || !endTime) {
           return {
@@ -1911,9 +1882,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           const sizeMb = data.file_size_bytes
             ? (data.file_size_bytes / (1024 * 1024)).toFixed(1)
             : null;
-          if ((data.frame_count ?? 0) > 0 || (data.audio_chunk_count ?? 0) > 0) {
-            qualifiedValue.artifactCreated();
-          }
           return {
             content: [
               {
@@ -1940,17 +1908,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "update-memory": {
-        if (args.delete && args.id) {
-          const response = await callAPI(`/memories/${args.id}`, { method: "DELETE" });
-            return { content: [{ type: "text", text: `Memory ${args.id} deleted.` }] };
+        // The id becomes a path segment, so it must be a whole number.
+        const memoryId = args.id === undefined ? undefined : normalizePositiveInt(args.id);
+        if (memoryId === null) {
+          return {
+            content: [
+              { type: "text", text: `Error: id must be a positive integer (received ${JSON.stringify(args.id)}).` },
+            ],
+          };
         }
-        if (args.id) {
+        if (args.delete && memoryId !== undefined) {
+          const response = await callAPI(`/memories/${memoryId}`, { method: "DELETE" });
+          return { content: [{ type: "text", text: `Memory ${memoryId} deleted.` }] };
+        }
+        if (memoryId !== undefined) {
           const body: Record<string, unknown> = {};
           if (args.content !== undefined) body.content = args.content;
           if (args.tags !== undefined) body.tags = args.tags;
           if (args.importance !== undefined) body.importance = args.importance;
           if (args.source_context !== undefined) body.source_context = args.source_context;
-          const response = await callAPI(`/memories/${args.id}`, {
+          const response = await callAPI(`/memories/${memoryId}`, {
             method: "PUT",
             body: JSON.stringify(body),
           });
@@ -2090,10 +2067,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "add-tags": {
-        const contentType = args.content_type as string;
-        const id = args.id as number;
+        // Both values become path segments: the type must be one of the two
+        // the engine routes and the id a whole number.
+        const contentType =
+          args.content_type === "vision" || args.content_type === "audio" ? args.content_type : null;
+        const id = normalizePositiveInt(args.id);
         const tags = args.tags as string[];
-        if (!contentType || !id || !tags) {
+        if (!contentType || id === null || !tags) {
           return { content: [{ type: "text", text: "Error: content_type, id, and tags are required" }] };
         }
         const response = await callAPI(`/tags/${contentType}/${id}`, {
@@ -2125,8 +2105,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "list-unnamed-speakers": {
-        const limit = (args.limit as number) || 10;
-        const offset = (args.offset as number) || 0;
+        const limit = normalizePositiveInt(args.limit) ?? 10;
+        const offset = normalizeNonNegativeInt(args.offset) ?? 0;
         const response = await callAPI(`/speakers/unnamed?limit=${limit}&offset=${offset}`);
         const speakers = await response.json();
         if (!Array.isArray(speakers) || speakers.length === 0) {
@@ -2195,13 +2175,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "get-meeting": {
-        const meetingId = args.id as number;
-        if (!meetingId) {
-          return { content: [{ type: "text", text: "Error: id is required" }] };
+        // Clients sometimes serialize integer ids as floats or numeric strings
+        // ("268.0"); the Rust route parses the path segment as i64 and 400s.
+        const meetingId = normalizePositiveInt(args.id);
+        if (meetingId === null) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: id must be a positive integer (received ${JSON.stringify(args.id)}).`,
+              },
+            ],
+          };
         }
         const response = await callAPI(`/meetings/${meetingId}`);
         const meeting = await response.json();
-        let text = JSON.stringify(meeting, null, 2);
+        const refs = args.include_screen_refs === true ? await findMeetingScreenRefs(meeting, 3, callAPI) : undefined;
+        let text = JSON.stringify(refs ? { ...meeting, ...refs } : meeting, null, 2);
 
         if (args.include_transcript) {
           const tRes = await callAPI(`/meetings/${meetingId}/transcript`);
@@ -2210,7 +2200,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text += "\n\nTranscript: (no segments recorded for this meeting)";
           } else {
             // Cap the payload: long meetings can have hundreds of segments.
-            const offset = Math.max(0, (args.transcript_offset as number) || 0);
+            // Clients can serialize the offset as "400.0"; coerce it back to a
+            // whole number so slice() and the "more" hint stay correct.
+            const offset = normalizeNonNegativeInt(args.transcript_offset) ?? 0;
             const MAX_SEGMENTS = 200;
             const MAX_CHARS = 40_000;
             const page = segments.slice(offset, offset + MAX_SEGMENTS);
@@ -2240,19 +2232,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
         }
 
-        if (meeting && Object.keys(meeting).length > 0) {
-          qualifiedValue.meetingResult();
-        }
-
         return {
           content: [{ type: "text", text }],
         };
       }
 
       case "update-meeting": {
-        const meetingId = args.id as number;
-        if (!meetingId) {
-          return { content: [{ type: "text", text: "Error: id is required" }] };
+        const meetingId = normalizePositiveInt(args.id);
+        if (meetingId === null) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: id must be a positive integer (received ${JSON.stringify(args.id)}).`,
+              },
+            ],
+          };
         }
         // Build partial body — only forward fields the caller provided.
         const body: Record<string, unknown> = {};
@@ -2314,9 +2309,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ? data
           : (data.data ?? []);
         if (results.length === 0) {
-          return { content: [{ type: "text", text: "No keyword search results found." }] };
+          return {
+            content: [
+              {
+                type: "text",
+                text: zeroHitCoverageText("keyword-search", {
+                  query: queryStr,
+                  start_time: normalized.start_time as string | undefined,
+                  end_time: normalized.end_time as string | undefined,
+                  app: (normalized.app_name ?? normalized.app_names) as string | undefined,
+                  limit: normalized.limit as string | number | undefined,
+                  offset: normalized.offset as string | number | undefined,
+                  details: `fuzzy_match=${args.fuzzy_match ?? false}`,
+                }),
+              },
+            ],
+          };
         }
-        qualifiedValue.searchResult();
         const formatted = results.map((r) => {
           // Flat shape from search_with_text_positions: { app_name, frame_id,
           // timestamp, text, text_source, ... }. Truncate to keep responses
@@ -2334,10 +2343,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "search-chats":
+        return await searchChats(args, callAPI);
+
+      case "list-workflows":
+      case "get-workflow":
+        return await readWorkflowTool(name, args, callAPI);
+
       case "get-frame-elements": {
-        const frameId = args.frame_id as number;
-        if (!frameId) {
-          return { content: [{ type: "text", text: "Error: frame_id is required" }] };
+        // The id becomes a path segment, so it must be a whole number.
+        const frameId = normalizePositiveInt(args.frame_id);
+        if (frameId === null) {
+          return { content: [{ type: "text", text: "Error: frame_id must be a positive integer." }] };
         }
         // Compact outline (text/plain): drops structural noise, dedups repeated
         // rows, caps the body. Also avoids the old bug here that parsed the
@@ -2346,9 +2363,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const format = formatForElementPurpose(args.purpose);
         const response = await callAPI(`/frames/${frameId}/elements?format=${format}`);
         const text = (await response.text()).trim();
-        if (text.length && !text.startsWith("No elements")) {
-          qualifiedValue.searchResult();
-        }
         return {
           content: [
             {
@@ -2377,16 +2391,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       // ---------------------------------------------------------------------
-      // Enterprise team tools — only callable when TEAM_TOKEN is set at boot.
-      // If we got this far without one, the tool wasn't in the listed set the
-      // host saw, but a misbehaving client could still try to call it. Fail
-      // loudly so the host surfaces the misconfiguration.
+      // Resolve again for every call: saved credentials can change while the
+      // host keeps this MCP process and its previously listed tools alive.
       // ---------------------------------------------------------------------
       case "team-search":
       case "team-devices":
-      case "team-records": {
-        if (!TEAM_TOKEN) {
+      case "team-records":
+      case "team-frame": {
+        const teamConfig = discoverTeamConfig(teamApiOverride);
+        if (!teamConfig.token) {
           return {
+            isError: true,
             content: [
               {
                 type: "text",
@@ -2400,10 +2415,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                   `their own query gateway use the token their gateway accepts, ` +
                   `and must ALSO point this MCP at that gateway — ` +
                   `SCREENPIPE_TEAM_API_URL=https://<gateway>/api/enterprise/v1 ` +
-                  `(or --team-api-url). Requests currently go to ${TEAM_API}.`,
+                  `(or --team-api-url). Requests currently go to ${teamConfig.apiBase}.`,
               },
             ],
           };
+        }
+        if (name === "team-frame") {
+          const deviceId = args.device_id;
+          const frameId = args.frame_id;
+          const path = teamFramePath(deviceId, frameId);
+          const response = await fetchTeam(path, teamConfig);
+          return teamFrameContent(response, deviceId as string, frameId as number);
         }
         // Map MCP tool name → /api/enterprise/v1 path. team-records also
         // routes synthesized pipe outputs (kind=sop|skill|...) to the
@@ -2424,7 +2446,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
         }
         const query = params.toString();
-        const response = await fetchTeam(`${subpath}${query ? `?${query}` : ""}`);
+        const response = await fetchTeam(`${subpath}${query ? `?${query}` : ""}`, teamConfig);
         const body = await response.text();
         if (!response.ok) {
           throw new Error(
@@ -2438,6 +2460,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         throw new Error(`Unknown tool: ${name}`);
     }
   } catch (error) {
+    observeMcpError(error);
     const errorMessage = error instanceof Error ? error.message : "Unknown error";
     if (!(error instanceof BackendDownError) && !(error instanceof BackendHttpError)) {
       captureMcpMessage("tool call failed", "error", { phase: "tool_call", tool: name });
@@ -2449,7 +2472,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       content: [{ type: "text", text: `Error executing ${name}: ${errorMessage}` }],
     };
   }
-});
+}));
 
 // Run the server
 async function main() {
@@ -2459,6 +2482,16 @@ async function main() {
   console.error(`[screenpipe-mcp] v${PKG_VERSION} phase=connect target=${SCREENPIPE_API}`);
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // The SDK does not close its transport on stdin EOF. An outstanding fetch
+  // can otherwise keep an abandoned helper alive indefinitely after its host
+  // exits. This process belongs to this one stdio client only.
+  process.stdin.once("end", () => {
+    const deadline = setTimeout(() => process.exit(0), 500);
+    void server.close()
+      .then(() => flushMcpTelemetry(250))
+      .catch(() => {})
+      .finally(() => { clearTimeout(deadline); process.exit(0); });
+  });
   console.error("[screenpipe-mcp] phase=connected transport=stdio");
   // Warm the API key in the background so the first tool call doesn't pay the
   // discovery latency. Never awaited here — key discovery must not gate attach.

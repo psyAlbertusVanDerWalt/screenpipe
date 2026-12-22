@@ -10,6 +10,9 @@ import {
   buildGroupedRecents,
   buildSidebarRecentsSections,
   latestSidebarPipeRunTimes,
+  mergeSidebarPipeInventory,
+  SIDEBAR_AUTOMATION_PAGE_SIZE,
+  sortSidebarPipeRuns,
   visibleSidebarPipeNames,
   listMoveTargetGroups,
   recurringPipeGroupKeys,
@@ -17,8 +20,13 @@ import {
 } from "@/lib/utils/chat-sidebar-grouping";
 import {
   buildPipeExecutionHistoryPage,
+  isPipeExecutionDeleted,
   isTerminalPipeExecutionStatus,
+  pipeExecutionConversationId,
+  pipeExecutionDeletionKey,
+  pipeExecutionUsesExistingChat,
   shouldReloadPipeExecutionHistory,
+  uniquePipeExecutionConversations,
 } from "@/lib/pipe-execution-status";
 import type { SessionRecord } from "@/lib/stores/chat-store";
 
@@ -61,6 +69,81 @@ describe("buildPipeExecutionHistoryPage", () => {
       12, 11, 10, 9, 8, 7, 6, 5, 4, 3,
     ]);
     expect(page.nextCursor).toBe(3);
+  });
+});
+
+describe("continued pipe chat inventory", () => {
+  it("distinguishes user-selected chats from Pipe-owned chats", () => {
+    expect(
+      pipeExecutionUsesExistingChat({
+        id: 12,
+        pipe_name: "daily-brief",
+        conversation_id: "chat-42",
+      }),
+    ).toBe(true);
+    expect(
+      pipeExecutionUsesExistingChat({
+        id: 12,
+        pipe_name: "daily-brief",
+        conversation_id: "pipe:daily-brief:continuous",
+      }),
+    ).toBe(false);
+  });
+
+  it("collapses multiple runs onto their newest stable conversation", () => {
+    const executions = [
+      {
+        id: 12,
+        pipe_name: "daily-brief",
+        conversation_id: "pipe:daily-brief:continuous",
+      },
+      {
+        id: 11,
+        pipe_name: "daily-brief",
+        conversation_id: "pipe:daily-brief:continuous",
+      },
+      { id: 10, pipe_name: "daily-brief", conversation_id: null },
+    ];
+
+    expect(
+      uniquePipeExecutionConversations(executions).map((execution) => execution.id),
+    ).toEqual([12, 10]);
+    expect(pipeExecutionConversationId(executions[0])).toBe(
+      "pipe:daily-brief:continuous",
+    );
+    expect(pipeExecutionConversationId(executions[2])).toBe(
+      "pipe:daily-brief:10",
+    );
+    expect(
+      uniquePipeExecutionConversations(
+        executions,
+        new Set(["pipe:daily-brief:continuous"]),
+      ).map((execution) => execution.id),
+    ).toEqual([10]);
+  });
+
+  it("lets a deleted continued chat return after the next execution", () => {
+    const deletedExecution = {
+      id: 12,
+      pipe_name: "daily-brief",
+      conversation_id: "pipe:daily-brief:continuous",
+    };
+    const nextExecution = { ...deletedExecution, id: 13 };
+    const tombstones = new Set([pipeExecutionDeletionKey(deletedExecution)]);
+
+    expect(isPipeExecutionDeleted(deletedExecution, tombstones)).toBe(true);
+    expect(isPipeExecutionDeleted(nextExecution, tombstones)).toBe(false);
+  });
+
+  it("keeps an isolated run deleted permanently", () => {
+    const execution = {
+      id: 12,
+      pipe_name: "daily-brief",
+      conversation_id: null,
+    };
+    const tombstones = new Set([pipeExecutionDeletionKey(execution)]);
+
+    expect(isPipeExecutionDeleted(execution, tombstones)).toBe(true);
   });
 });
 
@@ -162,6 +245,121 @@ describe("visibleSidebarPipeNames", () => {
         ],
       ),
     ).toEqual(["new-pipe", "older-pipe", "oldest-pipe"]);
+  });
+
+  it("does not let saved history bypass an authoritative inventory page", () => {
+    expect(
+      visibleSidebarPipeNames(
+        [
+          {
+            name: "visible-pipe",
+            executionCount: 2,
+            latestExecutionId: 20,
+            lastRun: "2026-08-26T08:00:00.000Z",
+          },
+        ],
+        [
+          {
+            ...s("older", "older run", "older-pipe"),
+            kind: "pipe-run",
+            updatedAt: Date.parse("2026-08-25T08:00:00.000Z"),
+          },
+        ],
+        true,
+      ),
+    ).toEqual(["visible-pipe"]);
+  });
+});
+
+describe("mergeSidebarPipeInventory", () => {
+  const inventory = (start: number, count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      name: `pipe-${start - index}`,
+      executionCount: 1,
+      latestExecutionId: start - index,
+      lastRun: null,
+    }));
+
+  it("keeps the initial automation page compact", () => {
+    expect(SIDEBAR_AUTOMATION_PAGE_SIZE).toBe(8);
+    expect(
+      mergeSidebarPipeInventory(
+        [],
+        inventory(20, SIDEBAR_AUTOMATION_PAGE_SIZE),
+        "replace",
+      ),
+    ).toHaveLength(8);
+  });
+
+  it("refreshes visible rows without growing past the requested page", () => {
+    const firstPage = inventory(20, SIDEBAR_AUTOMATION_PAGE_SIZE);
+    const refreshed = mergeSidebarPipeInventory(
+      firstPage,
+      inventory(21, SIDEBAR_AUTOMATION_PAGE_SIZE),
+      "refresh",
+    );
+
+    expect(refreshed).toHaveLength(SIDEBAR_AUTOMATION_PAGE_SIZE);
+    expect(refreshed.map((pipe) => pipe.latestExecutionId)).toEqual([
+      21, 20, 19, 18, 17, 16, 15, 14,
+    ]);
+  });
+
+  it("recovers the initial page on the first successful heartbeat", () => {
+    expect(
+      mergeSidebarPipeInventory(
+        [],
+        inventory(20, SIDEBAR_AUTOMATION_PAGE_SIZE),
+        "refresh",
+      ),
+    ).toHaveLength(SIDEBAR_AUTOMATION_PAGE_SIZE);
+  });
+
+  it("grows only after an explicit append", () => {
+    const firstPage = inventory(20, SIDEBAR_AUTOMATION_PAGE_SIZE);
+    expect(
+      mergeSidebarPipeInventory(firstPage, inventory(12, 8), "append"),
+    ).toHaveLength(16);
+  });
+});
+
+describe("sortSidebarPipeRuns", () => {
+  it("keeps the newest execution first regardless of global chat priority", () => {
+    const olderUserPromptRun = {
+      ...s("old", "imessage-sync #23034", "imessage-sync"),
+      createdAt: Date.parse("2026-08-24T12:00:00.000Z"),
+      updatedAt: Date.parse("2026-08-24T12:01:00.000Z"),
+      lastUserMessageAt: Date.parse("2026-08-24T12:00:30.000Z"),
+      pipeContext: { pipeName: "imessage-sync", executionId: 23034 },
+    };
+    const newestRun = {
+      ...s("new", "imessage-sync #23055", "imessage-sync"),
+      createdAt: Date.parse("2026-08-24T13:00:00.000Z"),
+      updatedAt: Date.parse("2026-08-24T13:01:00.000Z"),
+      pipeContext: { pipeName: "imessage-sync", executionId: 23055 },
+    };
+
+    expect(
+      sortSidebarPipeRuns([olderUserPromptRun, newestRun]).map((run) => run.id),
+    ).toEqual(["new", "old"]);
+  });
+
+  it("falls back to run timestamps when execution ids are unavailable", () => {
+    const older = {
+      ...s("older", "legacy run", "legacy"),
+      updatedAt: 100,
+      pipeContext: { pipeName: "legacy" },
+    };
+    const newer = {
+      ...s("newer", "legacy run", "legacy"),
+      updatedAt: 200,
+      pipeContext: { pipeName: "legacy" },
+    };
+
+    expect(sortSidebarPipeRuns([older, newer]).map((run) => run.id)).toEqual([
+      "newer",
+      "older",
+    ]);
   });
 });
 

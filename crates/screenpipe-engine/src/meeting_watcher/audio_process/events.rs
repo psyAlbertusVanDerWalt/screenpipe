@@ -4,57 +4,46 @@
 //! Event signals (calendar, stop, auto-end) consumed by the audio-process loop.
 
 use super::*;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) const ROOM_CHANGE_RESPONSE_EVENT: &str = "meeting_room_change_response";
+
+/// User decision for an ambiguous same-browser room change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RoomChangeChoice {
+    Switch,
+    Keep,
+}
+
+/// Emitted after a different browser room remains visible long enough to ask
+/// the user, but before the conservative automatic split threshold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CalendarEventSignal {
-    pub title: String,
-    pub start: String,
-    pub end: String,
-    #[serde(default)]
-    pub attendees: Vec<String>,
-    #[serde(default)]
-    pub is_all_day: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct MeetingAutoEndRequest {
-    pub(crate) meeting_id: i64,
-    #[serde(default)]
-    pub(crate) reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct DetectorStopSignal {
+pub(crate) struct MeetingRoomChangeOffer {
     pub meeting_id: i64,
-    pub app: String,
+    pub platform: String,
+    pub token: String,
 }
 
-pub(crate) fn find_overlapping_calendar_event(
-    events: &[CalendarEventSignal],
-) -> (Option<String>, Option<Vec<String>>) {
-    let now = Utc::now();
-    for cal_event in events {
-        if let (Ok(start), Ok(end)) = (
-            DateTime::parse_from_rfc3339(&cal_event.start),
-            DateTime::parse_from_rfc3339(&cal_event.end),
-        ) {
-            let start_utc = start.with_timezone(&Utc);
-            let end_utc = end.with_timezone(&Utc);
-            if start_utc <= now && end_utc >= now {
-                return (
-                    Some(cal_event.title.clone()),
-                    if cal_event.attendees.is_empty() {
-                        None
-                    } else {
-                        Some(cal_event.attendees.clone())
-                    },
-                );
-            }
-        }
-    }
-    (None, None)
+/// Returned by the local API action embedded in the desktop notification.
+/// The random token binds the response to the currently pending room change;
+/// stale clicks from an older prompt are harmless.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MeetingRoomChangeResponse {
+    pub meeting_id: i64,
+    pub token: String,
+    pub decision: RoomChangeChoice,
 }
+
+// These signals and the calendar matcher are shared with the ui_scan watcher.
+// They used to be duplicated here, and the two copies drifting is how a single
+// calendar event ended up owning two meetings — keep exactly one definition.
+pub(crate) use crate::meeting_watcher::shared::calendar::{
+    resolve_calendar_binding, resolve_calendar_binding_with_optional_db, CalendarBinding,
+    CalendarEventSignal, DetectorStopSignal, MeetingAutoEndRequest,
+};
 
 /// Apply an explicit `detector_stop_tracking` signal: when it targets the live
 /// meeting, suppress that session and move the detector to idle.
@@ -78,6 +67,55 @@ pub(crate) fn handle_stop_signal(
         *last_explicit_stop_id = Some(stop_signal.meeting_id);
         sync_meeting_flag(false, None, in_meeting_flag, detector);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_auto_end_request_with_optional_db(
+    request: MeetingAutoEndRequest,
+    db: Option<&DatabaseManager>,
+    manual_meeting: &tokio::sync::RwLock<Option<i64>>,
+    state: &mut AudioProcessMeetingState,
+    suppressed_sessions: &mut Vec<SuppressedSession>,
+    in_meeting_flag: &AtomicBool,
+    detector: &Option<Arc<MeetingDetector>>,
+) {
+    if let Some(db) = db {
+        handle_auto_end_request(
+            request,
+            db,
+            manual_meeting,
+            state,
+            suppressed_sessions,
+            in_meeting_flag,
+            detector,
+        )
+        .await;
+        return;
+    }
+
+    let manual_matches = { *manual_meeting.read().await == Some(request.meeting_id) };
+    let detector_matches = active_or_ending_meeting_id(state) == Some(request.meeting_id);
+    if !(manual_matches || detector_matches) {
+        return;
+    }
+    debug!(
+        "audio-process meeting detector: auto-ended inactive live meeting without database (id={}, reason={})",
+        request.meeting_id,
+        request.reason.as_deref().unwrap_or("unknown")
+    );
+    if manual_matches {
+        let mut manual = manual_meeting.write().await;
+        if *manual == Some(request.meeting_id) {
+            *manual = None;
+        }
+    }
+    if detector_matches {
+        if let Some(session) = active_or_ending_suppressed_session(state, request.meeting_id) {
+            suppress_session(suppressed_sessions, session);
+        }
+        *state = AudioProcessMeetingState::Idle;
+    }
+    sync_meeting_flag(false, None, in_meeting_flag, detector);
 }
 
 /// Apply a `meeting_auto_end_requested` signal: end the targeted live meeting
@@ -107,7 +145,7 @@ pub(crate) async fn handle_auto_end_request(
         )
         .await
     {
-        Ok(()) => {
+        Ok(persisted_end) => {
             debug!(
                 "audio-process meeting detector: auto-ended inactive live meeting (id={}, reason={})",
                 request.meeting_id,
@@ -128,7 +166,7 @@ pub(crate) async fn handle_auto_end_request(
                 *state = AudioProcessMeetingState::Idle;
             }
             sync_meeting_flag(false, None, in_meeting_flag, detector);
-            emit_ended_and_status(db, manual_meeting, request.meeting_id).await;
+            emit_ended_and_status(db, manual_meeting, request.meeting_id, &persisted_end).await;
         }
         Err(e) => warn!(
             "audio-process meeting detector: failed to auto-end inactive live meeting {}: {}",

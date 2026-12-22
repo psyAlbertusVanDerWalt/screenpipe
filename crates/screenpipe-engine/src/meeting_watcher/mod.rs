@@ -16,14 +16,31 @@ pub(crate) mod shared;
 pub(crate) mod ui_scan;
 
 // Public surface consumed by other crates via `screenpipe_engine::meeting_watcher::…`.
+#[cfg(feature = "e2e")]
+pub use audio_process::e2e::{e2e_simulate_back_to_back_rooms, BackToBackRoomsOutcome};
+#[cfg(feature = "e2e")]
+pub use shared::calendar::e2e_start_calendar_matched_meeting;
+pub use shared::calendar::meeting_url_identity;
 pub use shared::profiles::{load_detection_profiles, MeetingDetectionProfile};
 pub use shared::scanner::{MeetingUiScanner, ScanResult};
 pub use shared::state::{advance_state, audio_or_calendar_keepalive, MeetingState, StateAction};
-pub use ui_scan::run_meeting_detection_loop;
+pub use ui_scan::{run_meeting_detection_loop, run_meeting_detection_loop_with_optional_db};
 
 use screenpipe_audio::meeting_detector::MeetingDetector;
 use screenpipe_db::DatabaseManager;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by the desktop app while no capture session runs (search/UI only).
+/// The CLI always captures and never sets it.
+static CAPTURE_STOPPED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_capture_stopped(stopped: bool) {
+    CAPTURE_STOPPED.store(stopped, Ordering::SeqCst);
+}
+
+pub fn capture_stopped() -> bool {
+    CAPTURE_STOPPED.load(Ordering::SeqCst)
+}
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -42,10 +59,35 @@ pub fn start_meeting_watcher(
     close_orphaned_meetings_on_start: bool,
     ignored_meeting_apps: Vec<String>,
 ) -> tokio::task::JoinHandle<()> {
+    start_meeting_watcher_with_optional_db(
+        Some(db),
+        in_meeting_flag,
+        manual_meeting,
+        shutdown_rx,
+        detector,
+        close_orphaned_meetings_on_start,
+        ignored_meeting_apps,
+    )
+}
+
+/// Start the meeting watcher with an optional SQLite handle.
+///
+/// When `db` is `None` (database-free capture sessions), `MeetingDetector`
+/// state transitions, process attribution, and `ignored_meeting_apps` remain
+/// active for `AudioManager` while SQLite `meetings` persistence is skipped.
+pub fn start_meeting_watcher_with_optional_db(
+    db: Option<Arc<DatabaseManager>>,
+    in_meeting_flag: Arc<AtomicBool>,
+    manual_meeting: Arc<tokio::sync::RwLock<Option<i64>>>,
+    shutdown_rx: broadcast::Receiver<()>,
+    detector: Option<Arc<MeetingDetector>>,
+    close_orphaned_meetings_on_start: bool,
+    ignored_meeting_apps: Vec<String>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         match selected_detector_mode() {
             MeetingDetectorMode::AudioProcess => {
-                audio_process::run_audio_process_meeting_detection_loop(
+                audio_process::run_audio_process_meeting_detection_loop_with_optional_db(
                     db,
                     in_meeting_flag,
                     manual_meeting,
@@ -57,7 +99,7 @@ pub fn start_meeting_watcher(
                 .await;
             }
             MeetingDetectorMode::UiScan => {
-                ui_scan::run_meeting_detection_loop(
+                ui_scan::run_meeting_detection_loop_with_optional_db(
                     db,
                     in_meeting_flag,
                     manual_meeting,

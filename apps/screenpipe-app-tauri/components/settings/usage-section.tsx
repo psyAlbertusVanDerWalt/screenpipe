@@ -4,11 +4,12 @@
 "use client";
 
 import React, { useEffect, useState, useCallback, useRef } from "react";
+import { RefreshCw } from "lucide-react";
 import type { SettingsField } from "./settings-search";
 
 /** Settings search index for this section. Co-located with the component so adding a field here means updating one file. See `SettingsField` in `./settings-search` for the schema. */
 export const searchIndex: SettingsField[] = [
-  { label: "Usage stats", keywords: ["stats", "activity", "analytics", "metrics"] },
+  { label: msg("Usage stats", {}), keywords: ["stats", "activity", "analytics", "metrics", "ai", "allowance", "quota", "percent"] },
 ];
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -17,6 +18,17 @@ import { loadAllConversations } from "@/lib/chat-storage";
 import { homeDir, join } from "@tauri-apps/api/path";
 import { readTextFile, writeTextFile, exists } from "@tauri-apps/plugin-fs";
 import { localFetch } from "@/lib/api";
+import { quotaPlanLabel } from "@/lib/chat/quota-errors";
+import { UsageLimitRow } from "@/components/usage/usage-limit-row";
+import {
+  sortHostedAiAllowances,
+  type UsageStatusQuery,
+  useUsageStatusQuery,
+} from "@/lib/hooks/use-usage-status";
+import { useGT } from "gt-react";
+import { msg } from "gt-react";
+import { useUiLocale } from "@/lib/i18n/provider";
+
 
 type TimeRange = "day" | "week" | "month" | "all";
 
@@ -137,7 +149,141 @@ function getTimeSince(range: TimeRange): number | undefined {
   }
 }
 
+export function HostedUsageLimits({ query }: { query: UsageStatusQuery }) {
+
+  const ui = useGT();
+  const hosted = query.usage?.hosted_ai;
+  const allowances = hosted?.allowances;
+
+  if (query.isLoading) {
+    return (
+      <Card>
+        <CardContent className="space-y-4 pt-6">
+          <Skeleton className="h-5 w-44" />
+          <Skeleton className="h-14 w-full" />
+          <Skeleton className="h-14 w-full" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (query.isUnavailable) {
+    return (
+      <Card>
+        <CardContent className="flex items-center justify-between gap-4 pt-6">
+          <div>
+            <h2 className="text-sm font-medium normal-case">Usage unavailable</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              No balance was assumed. Try refreshing.
+            </p>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={query.refresh}>
+            Refresh
+          </Button>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (hosted?.allowance_managed_by !== "cloudflare") {
+    return null;
+  }
+
+  if (!allowances?.length) {
+    return (
+      <Card data-testid="hosted-usage-limits">
+        <CardContent className="flex items-center justify-between gap-4 pt-6">
+          <div>
+            <h2 className="text-sm font-medium normal-case">Usage unavailable</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {hosted.plan === "unknown"
+                ? ui("Sign in to view your usage limits.")
+                : ui("No balance was assumed. Try refreshing.")}
+            </p>
+          </div>
+          {hosted.plan !== "unknown" && (
+            <Button type="button" variant="outline" size="sm" onClick={query.refresh}>
+              Refresh
+            </Button>
+          )}
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const plan = quotaPlanLabel(hosted.plan);
+  const updatedAt = hosted.usage_as_of
+    ? new Date(hosted.usage_as_of).toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : null;
+
+  return (
+    <Card data-testid="hosted-usage-limits">
+      <CardContent className="space-y-5 pt-6">
+        <div className="flex items-baseline justify-between gap-4 border-b border-border pb-4">
+          <div>
+            <h2 className="text-base font-medium normal-case">Your usage limits</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Each listed allowance applies independently.
+            </p>
+          </div>
+          {plan && (
+            <span className="shrink-0 font-mono text-xs text-muted-foreground">
+              {plan}
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-5">
+          {sortHostedAiAllowances(allowances).map((allowance, index) => (
+            <UsageLimitRow
+              key={`${allowance.lane}-${allowance.window_seconds}-${allowance.technique}-${index}`}
+              allowance={allowance}
+            />
+          ))}
+        </div>
+
+        <div className="flex items-center justify-between border-t border-border pt-4 text-[11px] text-muted-foreground">
+          <span className="font-mono">
+            {updatedAt ? ui("Last updated {value1}", { value1: updatedAt }) : ui("Last updated unavailable")}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1.5 rounded-md px-2 text-xs"
+            disabled={query.isRefreshing}
+            onClick={query.refresh}
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${query.isRefreshing ? "animate-spin" : ""}`}
+              aria-hidden
+            />
+            Refresh
+          </Button>
+        </div>
+
+        {hosted.upgrade && (
+          <a
+            href={hosted.upgrade.upgradeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-block text-xs underline underline-offset-4 hover:text-foreground"
+          >
+            Upgrade to {quotaPlanLabel(hosted.upgrade.requiredPlan) ?? ui("a higher plan")}
+          </a>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export function UsageSection() {
+  const uiLocale = useUiLocale();
+  const ui = useGT();
+  const hostedUsageQuery = useUsageStatusQuery();
   const [entries, setEntries] = useState<UsageEntry[]>([]);
   const [totalChats, setTotalChats] = useState(0);
   const [totalChatMessages, setTotalChatMessages] = useState(0);
@@ -302,11 +448,11 @@ export function UsageSection() {
     const d = new Date(ts);
     const now = new Date();
     const diff = now.getTime() - d.getTime();
-    if (diff < 60000) return "just now";
+    if (diff < 60000) return "Just now";
     if (diff < 3600000) return `${Math.floor(diff / 60000)}m ago`;
     if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`;
     if (diff < 604800000) return `${Math.floor(diff / 86400000)}d ago`;
-    return d.toLocaleDateString();
+    return d.toLocaleDateString(uiLocale);
   };
 
   const providerLabel = (p: string) => {
@@ -341,15 +487,16 @@ export function UsageSection() {
     { value: "day", label: "24h" },
     { value: "week", label: "7d" },
     { value: "month", label: "30d" },
-    { value: "all", label: "all" },
+    { value: "all", label: ui("All") },
   ];
 
   if (loading) {
     return (
       <div className="space-y-6">
-        <div>
-          <Skeleton className="h-6 w-16" />
-          <Skeleton className="h-4 w-56 mt-1.5" />
+        <HostedUsageLimits query={hostedUsageQuery} />
+        <div className="border-t border-border pt-6">
+          <Skeleton className="h-5 w-20" />
+          <Skeleton className="mt-1.5 h-4 w-56" />
         </div>
         <div className="grid grid-cols-3 gap-4">
           {[0, 1, 2].map((i) => (
@@ -383,6 +530,15 @@ export function UsageSection() {
 
   return (
     <div className="space-y-6">
+      <HostedUsageLimits query={hostedUsageQuery} />
+
+      <div className="border-t border-border pt-6">
+        <h2 className="text-base font-medium normal-case">Activity</h2>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Local conversations and scheduled runs. These do not determine your allowance.
+        </p>
+      </div>
+
       {updating && (
         <p className="text-xs text-muted-foreground">Updating...</p>
       )}
@@ -403,7 +559,7 @@ export function UsageSection() {
         <Card>
           <CardContent className="pt-6">
             <div className="text-2xl font-bold">{filteredPipeExecs}</div>
-            <p className="text-xs text-muted-foreground">Scheduled runs</p>
+            <p className="text-xs text-muted-foreground">Task runs</p>
           </CardContent>
         </Card>
       </div>
@@ -426,8 +582,8 @@ export function UsageSection() {
         <div className="rounded-lg border border-dashed p-6 text-center">
           <p className="text-sm text-muted-foreground">
             {timeRange === "all"
-              ? "No model data yet — tracking starts from your next conversation"
-              : `No usage in the last ${timeRange === "day" ? "24 hours" : timeRange === "week" ? "7 days" : "30 days"}`}
+              ? ui("No model data yet — tracking starts from your next conversation")
+              : ui("No usage in the last {value1}", { value1: timeRange === "day" ? "24 hours" : timeRange === "week" ? "7 days" : "30 days" })}
           </p>
           {timeRange === "all" && untrackedMessages > 0 && (
             <p className="text-xs text-muted-foreground mt-2">

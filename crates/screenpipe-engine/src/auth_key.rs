@@ -12,7 +12,10 @@
 //! `db.sqlite` and breaking every cross-process reader with HTTP 403.
 
 use anyhow::Result;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const API_AUTH_RECOVERY_FILENAME: &str = "api-auth-recovery.json";
 
 /// Resolve the API auth key. Priority:
 ///
@@ -20,39 +23,53 @@ use std::path::Path;
 /// 2. `settings_key` (non-empty)
 /// 3. plaintext `api_auth_key` in the `db.sqlite` secret store
 /// 4. legacy `~/.screenpipe/auth.json`
-/// 5. auto-generated `sp-<uuid8>`, persisted to the secret store before return
+/// 5. owner-only recovery file (only present after an encrypted row was unreadable)
+/// 6. auto-generated `sp-<uuid8>`, persisted to the secret store before return
 pub async fn resolve_api_auth_key(data_dir: &Path, settings_key: Option<&str>) -> Result<String> {
     let store = open_secret_store(data_dir).await.ok();
+    let env_key = std::env::var("SCREENPIPE_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty());
+    let legacy_key = read_legacy_auth_json();
+    resolve_api_auth_key_with_sources(data_dir, settings_key, env_key, legacy_key, store).await
+}
 
+async fn resolve_api_auth_key_with_sources(
+    data_dir: &Path,
+    settings_key: Option<&str>,
+    env_key: Option<String>,
+    legacy_key: Option<String>,
+    store: Option<screenpipe_secrets::SecretStore>,
+) -> Result<String> {
     // Read the existing secret-store value once — used both as a fallback
     // source and to avoid a no-op write when nothing has changed.
     //
-    // CRITICAL: distinguish "no row" from "row exists but unreadable". If
-    // `get()` errors (decrypt failure, IO error), we MUST log loudly — the
-    // chain below will fall through to "auto-generate" and silently rotate
-    // the user's API key, breaking every consumer that cached the prior
-    // value (webview, MCP, CLI). Concrete trigger: built-from-source dev
+    // CRITICAL: distinguish "no row" from "row exists but unreadable". A
+    // decrypt failure must preserve the authoritative encrypted blob and use
+    // one stable owner-only recovery key; a fresh key per process breaks every
+    // consumer that cached the prior value (webview, MCP, CLI). Concrete
+    // trigger: built-from-source dev
     // build wrote an encrypted `api_auth_key` whose keychain ACL is scoped
     // to the dev bundle id; user later switches to the prod build, which
     // can read the secrets table but the keychain ACL denies the decrypt
     // for `screenpi.pe`. Result: rotation, mismatched in-memory caches,
     // 401 storms — observed for chris@lovephoenixhomes.com 2026-05-06.
     let mut stored_unreadable = false;
+    let mut stored_error = None;
     let stored_key: Option<String> = if let Some(ref s) = store {
         match s.get("api_auth_key").await {
-            Ok(Some(bytes)) => String::from_utf8(bytes).ok().filter(|k| !k.is_empty()),
+            Ok(Some(bytes)) => match String::from_utf8(bytes).ok().filter(|key| !key.is_empty()) {
+                Some(key) => Some(key),
+                None => {
+                    stored_unreadable = true;
+                    stored_error = Some("stored api_auth_key is not valid non-empty UTF-8".into());
+                    None
+                }
+            },
             Ok(None) => None,
             Err(e) => {
                 stored_unreadable = true;
-                tracing::error!(
-                    "api auth: failed to read api_auth_key from secret store — \
-                     keeping the encrypted blob intact and minting a one-shot \
-                     ephemeral key for this process to avoid overwriting the \
-                     user's persisted key. Likely cause: keychain ACL mismatch \
-                     (dev↔prod bundle id, recent encryption toggle, or revoked \
-                     keychain item). Error: {}",
-                    e
-                );
+                stored_error = Some(e.to_string());
                 None
             }
         }
@@ -60,15 +77,39 @@ pub async fn resolve_api_auth_key(data_dir: &Path, settings_key: Option<&str>) -
         None
     };
 
-    let (key, source) = if let Ok(k) = std::env::var("SCREENPIPE_API_KEY") {
-        if !k.is_empty() {
-            (k, "SCREENPIPE_API_KEY env")
-        } else {
-            resolve_without_env(settings_key, &stored_key)
-        }
+    let recovery_key = read_api_auth_recovery(data_dir);
+    let (mut key, mut source) = if let Some(key) = env_key {
+        (key, "SCREENPIPE_API_KEY env")
     } else {
-        resolve_without_env(settings_key, &stored_key)
+        resolve_without_env(settings_key, &stored_key, legacy_key, recovery_key)
     };
+
+    if stored_unreadable && source == "auto-generated" {
+        match get_or_create_api_auth_recovery(data_dir, &key) {
+            Ok(stable_key) => {
+                key = stable_key;
+                source = "owner-only recovery file";
+            }
+            Err(error) => {
+                tracing::error!(
+                    "api auth: encrypted api_auth_key is unreadable and a stable recovery key \
+                     could not be persisted; keeping the encrypted blob intact and using a \
+                     one-shot key for this process. Secret-store error: {}; recovery error: {}",
+                    stored_error.as_deref().unwrap_or("unknown"),
+                    error
+                );
+            }
+        }
+    }
+
+    if stored_unreadable && source != "auto-generated" {
+        tracing::warn!(
+            "api auth: encrypted api_auth_key is unreadable; keeping its blob intact and using \
+             {} so all processes retain a stable key. Secret-store error: {}",
+            source,
+            stored_error.as_deref().unwrap_or("unknown")
+        );
+    }
     tracing::info!("api auth: key resolved via {}", source);
 
     // Mirror the resolved key to the secret store so every cross-process
@@ -79,9 +120,9 @@ pub async fn resolve_api_auth_key(data_dir: &Path, settings_key: Option<&str>) -
     // SAFETY: never persist when the existing row was unreadable. Writing
     // would clobber the encrypted blob with a fresh plaintext key, silently
     // rotating the user's API key (SCREENPIPE-APP-9Z: 25 events / 18 users,
-    // including the Pattern.com whitelabel build). The in-memory key still
-    // works for this process; the user can recover by clearing the secrets
-    // table or restoring the keychain item.
+    // including the Pattern.com whitelabel build). The owner-only recovery
+    // file keeps sibling processes consistent without modifying that row; if
+    // Keychain access returns later, the original persisted key wins again.
     if let Some(s) = store {
         if !stored_unreadable && stored_key.as_deref() != Some(key.as_str()) {
             if let Err(e) = s.set("api_auth_key", key.as_bytes()).await {
@@ -95,6 +136,8 @@ pub async fn resolve_api_auth_key(data_dir: &Path, settings_key: Option<&str>) -
 fn resolve_without_env(
     settings_key: Option<&str>,
     stored_key: &Option<String>,
+    legacy_key: Option<String>,
+    recovery_key: Option<String>,
 ) -> (String, &'static str) {
     if let Some(k) = settings_key.filter(|s| !s.is_empty()) {
         return (k.to_string(), "settings");
@@ -102,11 +145,72 @@ fn resolve_without_env(
     if let Some(k) = stored_key.as_ref() {
         return (k.clone(), "secret store");
     }
-    if let Some(k) = read_legacy_auth_json() {
+    if let Some(k) = legacy_key {
         return (k, "legacy auth.json");
+    }
+    if let Some(k) = recovery_key {
+        return (k, "owner-only recovery file");
     }
     let k = format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     (k, "auto-generated")
+}
+
+fn api_auth_recovery_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(API_AUTH_RECOVERY_FILENAME)
+}
+
+fn read_api_auth_recovery(data_dir: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(api_auth_recovery_path(data_dir)).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    json["token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+fn get_or_create_api_auth_recovery(data_dir: &Path, candidate: &str) -> Result<String> {
+    if let Some(existing) = read_api_auth_recovery(data_dir) {
+        return Ok(existing);
+    }
+
+    std::fs::create_dir_all(data_dir)?;
+    let path = api_auth_recovery_path(data_dir);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    match options.open(&path) {
+        Ok(mut file) => {
+            let payload = serde_json::to_vec(&serde_json::json!({ "token": candidate }))?;
+            if let Err(error) = file
+                .write_all(&payload)
+                .and_then(|_| file.write_all(b"\n"))
+                .and_then(|_| screenpipe_fs::sync_all(&file))
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(error.into());
+            }
+            Ok(candidate.to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_api_auth_recovery(data_dir).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} already exists but does not contain a valid token",
+                    path.display()
+                )
+            })
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_api_auth_recovery(data_dir: &Path) {
+    let _ = std::fs::remove_file(api_auth_recovery_path(data_dir));
 }
 
 /// Persist a user-supplied key to the secret store, replacing whatever was
@@ -120,8 +224,9 @@ pub async fn set_api_auth_key(data_dir: &Path, key: &str) -> Result<()> {
         .set("api_auth_key", key.as_bytes())
         .await
         .map_err(|e| anyhow::anyhow!("failed to persist api auth key: {e}"))?;
-    if let Some(home) = dirs::home_dir() {
-        let _ = std::fs::remove_file(home.join(".screenpipe/auth.json"));
+    remove_api_auth_recovery(data_dir);
+    if let Some(legacy) = legacy_auth_json_path() {
+        let _ = std::fs::remove_file(legacy);
     }
     tracing::info!("api auth: key updated by user");
     Ok(())
@@ -141,9 +246,10 @@ pub async fn regenerate_api_auth_key(data_dir: &Path) -> Result<String> {
     } else {
         anyhow::bail!("could not open secret store to persist regenerated key");
     }
+    remove_api_auth_recovery(data_dir);
     // Best-effort cleanup of legacy file so it doesn't shadow the new key.
-    if let Some(home) = dirs::home_dir() {
-        let _ = std::fs::remove_file(home.join(".screenpipe/auth.json"));
+    if let Some(legacy) = legacy_auth_json_path() {
+        let _ = std::fs::remove_file(legacy);
     }
     tracing::info!("api auth: key regenerated (new prefix: {})", &new_key[..6]);
     Ok(new_key)
@@ -156,9 +262,44 @@ async fn open_secret_store(data_dir: &Path) -> Result<screenpipe_secrets::Secret
     screenpipe_secrets::SecretStore::open_for_data_dir_with_vault_key(data_dir).await
 }
 
+/// Path to the pre-SecretStore `~/.screenpipe/auth.json`, but **only** when this
+/// process is actually running against `~/.screenpipe`.
+///
+/// The legacy file belongs to whichever instance owns the legacy data dir. An
+/// instance pointed elsewhere by `SCREENPIPE_DATA_DIR` (a dev build, a relocated
+/// profile, the E2E harness) must neither read that key — it would authenticate
+/// against a foreign instance's credential — nor delete the file, which is what
+/// the `set`/`regenerate` paths below do as legacy cleanup.
+fn legacy_auth_json_path() -> Option<PathBuf> {
+    let legacy_dir = dirs::home_dir()?.join(".screenpipe");
+    legacy_auth_json_path_for(
+        &legacy_dir,
+        &screenpipe_core::paths::default_screenpipe_data_dir(),
+    )
+}
+
+/// Pure core of [`legacy_auth_json_path`], split out so the ownership rule can
+/// be tested without mutating process-global `SCREENPIPE_DATA_DIR`.
+fn legacy_auth_json_path_for(legacy_dir: &Path, active_dir: &Path) -> Option<PathBuf> {
+    // Compare canonically where possible so `~/.screenpipe` and a symlinked or
+    // trailing-slash spelling of it still count as the same directory; fall back
+    // to the literal paths when either side doesn't exist yet.
+    let same = match (
+        std::fs::canonicalize(legacy_dir),
+        std::fs::canonicalize(active_dir),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => legacy_dir == active_dir,
+    };
+    same.then(|| legacy_dir.join("auth.json"))
+}
+
 fn read_legacy_auth_json() -> Option<String> {
-    let home = dirs::home_dir()?;
-    let content = std::fs::read_to_string(home.join(".screenpipe/auth.json")).ok()?;
+    read_auth_json(&legacy_auth_json_path()?)
+}
+
+fn read_auth_json(path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
     let json: serde_json::Value = serde_json::from_str(&content).ok()?;
     json["token"]
         .as_str()
@@ -167,7 +308,7 @@ fn read_legacy_auth_json() -> Option<String> {
 }
 
 /// Read-only counterpart to `resolve_api_auth_key`. Same priority chain
-/// (env → encrypted SecretStore → legacy file) but does NOT auto-generate
+/// (env → encrypted SecretStore → legacy file → recovery file) but does NOT auto-generate
 /// or persist anything when no key is found — returns `None` instead.
 ///
 /// Use this from CLI callers that need to *find* the running server's key,
@@ -176,6 +317,12 @@ fn read_legacy_auth_json() -> Option<String> {
 /// that doesn't match the running server's in-memory value when called from
 /// a sibling process.
 pub async fn find_api_auth_key() -> Option<String> {
+    find_api_auth_key_for_data_dir(&screenpipe_core::paths::default_screenpipe_data_dir()).await
+}
+
+/// Read the existing key for a selected recording directory before a desktop
+/// replacement starts the engine. This never creates or rotates a credential.
+pub async fn find_api_auth_key_for_data_dir(data_dir: &Path) -> Option<String> {
     if let Ok(k) = std::env::var("SCREENPIPE_API_KEY") {
         if !k.is_empty() {
             return Some(k);
@@ -193,8 +340,7 @@ pub async fn find_api_auth_key() -> Option<String> {
         }
     }
 
-    let data_dir = screenpipe_core::paths::default_screenpipe_data_dir();
-    if let Ok(store) = open_secret_store(&data_dir).await {
+    if let Ok(store) = open_secret_store(data_dir).await {
         if let Ok(Some(bytes)) = store.get("api_auth_key").await {
             if let Ok(s) = String::from_utf8(bytes) {
                 if !s.is_empty() {
@@ -204,7 +350,90 @@ pub async fn find_api_auth_key() -> Option<String> {
         }
     }
 
-    read_legacy_auth_json()
+    let legacy = dirs::home_dir()
+        .and_then(|home| legacy_auth_json_path_for(&home.join(".screenpipe"), data_dir))
+        .and_then(|path| read_auth_json(&path));
+    legacy.or_else(|| read_api_auth_recovery(data_dir))
+}
+
+#[cfg(test)]
+mod local_api_auth_tests {
+    use super::*;
+    use serial_test::serial;
+
+    #[tokio::test]
+    #[serial(secret_store)]
+    async fn unreadable_encrypted_row_gets_stable_recovery_without_being_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let encryption_key = [7u8; 32];
+
+        let encrypted =
+            screenpipe_secrets::SecretStore::open_for_data_dir(dir.path(), Some(encryption_key))
+                .await
+                .unwrap();
+        encrypted.set("api_auth_key", b"sp-original").await.unwrap();
+        drop(encrypted);
+        screenpipe_secrets::close_all_secret_pools().await;
+
+        let unreadable = screenpipe_secrets::SecretStore::open_for_data_dir(dir.path(), None)
+            .await
+            .unwrap();
+        let first =
+            resolve_api_auth_key_with_sources(dir.path(), None, None, None, Some(unreadable))
+                .await
+                .unwrap();
+        assert!(first.starts_with("sp-"));
+        assert_ne!(first, "sp-original");
+        assert_eq!(
+            read_api_auth_recovery(dir.path()).as_deref(),
+            Some(first.as_str())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(api_auth_recovery_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        screenpipe_secrets::close_all_secret_pools().await;
+        let unreadable_again = screenpipe_secrets::SecretStore::open_for_data_dir(dir.path(), None)
+            .await
+            .unwrap();
+        let second =
+            resolve_api_auth_key_with_sources(dir.path(), None, None, None, Some(unreadable_again))
+                .await
+                .unwrap();
+        assert_eq!(second, first);
+
+        screenpipe_secrets::close_all_secret_pools().await;
+        let recovered =
+            screenpipe_secrets::SecretStore::open_for_data_dir(dir.path(), Some(encryption_key))
+                .await
+                .unwrap();
+        assert_eq!(
+            recovered.get("api_auth_key").await.unwrap().as_deref(),
+            Some(&b"sp-original"[..])
+        );
+        screenpipe_secrets::close_all_secret_pools().await;
+    }
+
+    #[test]
+    fn invalid_recovery_file_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = api_auth_recovery_path(dir.path());
+        std::fs::write(&path, b"user-owned invalid contents").unwrap();
+
+        assert!(get_or_create_api_auth_recovery(dir.path(), "sp-candidate").is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"user-owned invalid contents"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,11 +570,13 @@ fn cloud_token_from_store_json(data_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod cloud_token_tests {
     use super::*;
+    use serial_test::serial;
 
     const JWT: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig";
     const JWT_ALT: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJvdGhlciJ9.sig";
 
     #[tokio::test]
+    #[serial(secret_store)]
     async fn resolve_cloud_token_reads_desktop_secret_store() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("db.sqlite");
@@ -372,6 +603,7 @@ mod cloud_token_tests {
     }
 
     #[tokio::test]
+    #[serial(secret_store)]
     async fn local_api_key_does_not_override_persisted_cloud_session() {
         let dir = tempfile::tempdir().unwrap();
         set_cloud_token(dir.path(), JWT).await.unwrap();
@@ -382,6 +614,7 @@ mod cloud_token_tests {
     }
 
     #[tokio::test]
+    #[serial(secret_store)]
     async fn cloud_session_round_trips_and_clears() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -415,5 +648,40 @@ mod cloud_token_tests {
         assert_eq!(cloud_token_from_store_json(&dir), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_auth_json_is_scoped_to_the_instance_that_owns_it() {
+        let root = std::env::temp_dir().join(format!("sp-legacy-auth-{}", std::process::id()));
+        let legacy = root.join(".screenpipe");
+        let other = root.join(".screenpipe-dev");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        // Owner of the legacy data dir may read and clean up the legacy file.
+        assert_eq!(
+            legacy_auth_json_path_for(&legacy, &legacy),
+            Some(legacy.join("auth.json"))
+        );
+
+        // A dev build or relocated profile must not read another instance's
+        // credential, and must never delete its file as "legacy cleanup".
+        assert_eq!(legacy_auth_json_path_for(&legacy, &other), None);
+
+        // Trailing-slash / symlinked spellings of the same dir still count as
+        // the same owner, so cleanup isn't skipped for a cosmetic difference.
+        assert_eq!(
+            legacy_auth_json_path_for(&legacy, &legacy.join("")),
+            Some(legacy.join("auth.json"))
+        );
+
+        // A not-yet-created data dir falls back to literal comparison rather
+        // than silently matching.
+        assert_eq!(
+            legacy_auth_json_path_for(&legacy, &root.join("does-not-exist")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

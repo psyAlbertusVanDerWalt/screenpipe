@@ -5,7 +5,7 @@
 use chrono::Local;
 use reqwest::Client;
 use screenpipe_resource::{ProcessBreakdown, ResourceSampler, ResourceSnapshot};
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 use std::env;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -17,7 +17,41 @@ use tracing::debug;
 use tracing::trace;
 use tracing::{error, info, warn};
 
+use crate::resource_summary::ResourceReportWindow;
 use crate::telemetry_context::TelemetryContext;
+use crate::telemetry_reporting::{finish_report, DiagnosticShutdown};
+
+const RESOURCE_PROCESS_GROUPS: [(&str, &str); 5] = [
+    ("screenpipe_app", "app"),
+    ("screenpipe_app_child", "app_child"),
+    ("screenpipe_mcp_child", "mcp_child"),
+    ("screenpipe_mcp_external", "mcp_external"),
+    ("screenpipe_other", "other"),
+];
+
+fn insert_process_breakdown_properties(
+    properties: &mut Map<String, Value>,
+    breakdown: &ProcessBreakdown,
+) {
+    for (group_name, property_name) in RESOURCE_PROCESS_GROUPS {
+        let group = breakdown
+            .groups
+            .iter()
+            .find(|group| group.group == group_name);
+        properties.insert(
+            format!("process_{property_name}_count"),
+            json!(group.map(|group| group.process_count).unwrap_or(0)),
+        );
+        properties.insert(
+            format!("process_{property_name}_cpu_percent"),
+            json!(group.map(|group| group.cpu_percent).unwrap_or(0.0)),
+        );
+        properties.insert(
+            format!("process_{property_name}_rss_gb"),
+            json!(group.map(|group| group.rss_gb).unwrap_or(0.0)),
+        );
+    }
+}
 
 // --- memory-leak sentinel -------------------------------------------------
 // A leak that users actually feel ("screenpipe ate 10GB overnight") is slow
@@ -119,6 +153,7 @@ fn analyze_memory_trend(samples: &[(f64, f64)]) -> Option<LeakStats> {
 /// governance live in `screenpipe-resource`; this type owns only reporting,
 /// leak policy, and engine telemetry integrations.
 pub struct ResourceTelemetryReporter {
+    diagnostic_shutdown: Arc<DiagnosticShutdown>,
     start_time: Instant,
     resource_log_file: Option<String>, // analyse output here: https://colab.research.google.com/drive/1zELlGdzGdjChWKikSqZTHekm5XRxY-1r?usp=sharing
     posthog_client: Option<Client>,
@@ -416,6 +451,7 @@ impl ResourceTelemetryReporter {
         );
 
         Arc::new(Self {
+            diagnostic_shutdown: Arc::default(),
             start_time: Instant::now(),
             resource_log_file,
             posthog_client,
@@ -493,6 +529,7 @@ impl ResourceTelemetryReporter {
         snapshot: &ResourceSnapshot,
         runtime: Duration,
         mem_trend: Option<&LeakStats>,
+        window: &ResourceReportWindow,
     ) {
         let Some(client) = &self.posthog_client else {
             return;
@@ -500,6 +537,24 @@ impl ResourceTelemetryReporter {
 
         // Avoid unnecessary cloning by using references
         let mut properties = Map::new();
+        properties.insert(
+            "telemetry_window_samples".to_string(),
+            json!(window.samples),
+        );
+        properties.insert(
+            "window_cpu_percent_mean".to_string(),
+            json!(window.cpu_mean()),
+        );
+        properties.insert("window_cpu_percent_max".to_string(), json!(window.cpu_max));
+        properties.insert(
+            "window_memory_gb_mean".to_string(),
+            json!(window.memory_mean()),
+        );
+        properties.insert("window_memory_gb_max".to_string(), json!(window.memory_max));
+        properties.insert(
+            "window_phys_footprint_gb_max".to_string(),
+            json!(window.footprint_max),
+        );
         properties.insert("distinct_id".to_string(), json!(&self.distinct_id));
         properties.insert("$lib".to_string(), json!("rust-reqwest"));
         properties.insert(
@@ -587,6 +642,10 @@ impl ResourceTelemetryReporter {
             );
             properties.insert("leak_suspected".to_string(), json!(trend.is_leak()));
         }
+        // Fleet CPU regressions must be attributable without transmitting
+        // process names, PIDs, command lines, or paths. These stable aggregate
+        // buckets mirror the richer local-only process breakdown.
+        insert_process_breakdown_properties(&mut properties, &snapshot.process_breakdown);
         TelemetryContext::from_env().insert_posthog_properties(&mut properties);
 
         let payload = json!({
@@ -707,7 +766,7 @@ impl ResourceTelemetryReporter {
         Self::log_process_breakdown(&snapshot.process_breakdown);
     }
 
-    async fn log_status(&self, snapshot: &ResourceSnapshot) {
+    async fn log_status(&self, snapshot: &ResourceSnapshot, window: &ResourceReportWindow) {
         let runtime = self.start_time.elapsed();
         self.log_snapshot(snapshot, runtime);
 
@@ -719,12 +778,16 @@ impl ResourceTelemetryReporter {
         // Send to PostHog if enabled
         if self.posthog_enabled {
             tokio::select! {
-                _ = self.send_to_posthog(snapshot, runtime, mem_trend.as_ref()) => {},
+                _ = self.send_to_posthog(snapshot, runtime, mem_trend.as_ref(), window) => {},
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     warn!("PostHog request timed out");
                 }
             }
         }
+    }
+
+    pub fn shutdown_handle(&self) -> Arc<DiagnosticShutdown> {
+        self.diagnostic_shutdown.clone()
     }
 
     pub fn start_monitoring(
@@ -735,14 +798,32 @@ impl ResourceTelemetryReporter {
         // Always run locally so resource-pressure warnings still fire when
         // analytics/debug/file logging are disabled.
         let monitor = Arc::clone(self);
-        let posthog_interval = posthog_interval.unwrap_or(interval);
-        let mut last_posthog_update = Instant::now();
+        let posthog_interval = posthog_interval
+            .unwrap_or(crate::telemetry_reporting::RESOURCE_DIAGNOSTIC_REPORT_INTERVAL);
+        // Keep a startup sample for short sessions, then send window summaries.
+        let mut last_posthog_update: Option<Instant> = None;
+        let mut window = ResourceReportWindow::default();
 
-        tokio::spawn(async move {
+        let shutdown = self.diagnostic_shutdown.clone();
+        tokio::spawn(self.diagnostic_shutdown.track(async move {
             let mut sampler = ResourceSampler::new();
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        // Refresh once more so sessions shorter than the local
+                        // sampling interval and the last partial window survive.
+                        sampler.refresh();
+                        let snapshot = sampler.snapshot();
+                        window.observe(
+                            f64::from(snapshot.total_cpu_percent),
+                            snapshot.total_memory_gb,
+                            snapshot.phys_footprint_gb,
+                        );
+                        finish_report(monitor.log_status(&snapshot, &window)).await;
+                        break;
+                    }
                     _ = tokio::time::sleep(interval) => {
                         sampler.refresh();
 
@@ -771,20 +852,26 @@ impl ResourceTelemetryReporter {
                             }
                             unsafe { malloc_trim(0) };
                         }
-                        let now = Instant::now();
-                        let should_send_to_posthog = now.duration_since(last_posthog_update) >= posthog_interval;
                         let snapshot = sampler.snapshot();
+                        window.observe(
+                            f64::from(snapshot.total_cpu_percent),
+                            snapshot.total_memory_gb,
+                            snapshot.phys_footprint_gb,
+                        );
+                        let now = Instant::now();
+                        let should_send_to_posthog = last_posthog_update
+                            .is_none_or(|last| now.duration_since(last) >= posthog_interval);
 
                         if should_send_to_posthog {
-                            last_posthog_update = now;
-                            monitor.log_status(&snapshot).await;
+                            last_posthog_update = Some(now);
+                            monitor.log_status(&snapshot, &std::mem::take(&mut window)).await;
                         } else {
                             monitor.log_status_local(&snapshot).await;
                         }
                     }
                 }
             }
-        });
+        }));
     }
 
     async fn log_status_local(&self, snapshot: &ResourceSnapshot) {
@@ -800,21 +887,20 @@ impl ResourceTelemetryReporter {
     }
 
     pub async fn shutdown(&self) {
+        self.diagnostic_shutdown.flush().await;
         if let Some(ref file) = self.resource_log_file {
             if let Ok(mut f) = OpenOptions::new().write(true).open(file) {
                 let _ = f.flush();
             }
-        }
-
-        if self.posthog_client.is_some() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_memory_trend, LEAK_WARMUP_SECS};
+    use super::{analyze_memory_trend, insert_process_breakdown_properties, LEAK_WARMUP_SECS};
+    use screenpipe_resource::{ProcessBreakdown, ProcessGroupUsage};
+    use serde_json::Map;
 
     /// (runtime_secs, mem_gb) samples at 30s cadence starting after warmup.
     fn samples_over(hours: f64, mem_at: impl Fn(f64) -> f64) -> Vec<(f64, f64)> {
@@ -846,7 +932,7 @@ mod tests {
     #[test]
     fn flat_memory_is_not_a_leak() {
         let s = samples_over(4.0, |dt| {
-            1.8 + if (dt / 30.0) as u64 % 2 == 0 {
+            1.8 + if ((dt / 30.0) as u64).is_multiple_of(2) {
                 0.005
             } else {
                 -0.005
@@ -905,5 +991,31 @@ mod tests {
         let stats = analyze_memory_trend(&s).expect("5h window should be judged");
         assert!(stats.r2 > 0.99);
         assert!(!stats.is_leak(), "30 MB/h flagged: {:?}", stats);
+    }
+
+    #[test]
+    fn posthog_process_breakdown_is_aggregate_only_and_stable() {
+        let breakdown = ProcessBreakdown {
+            groups: vec![ProcessGroupUsage {
+                group: "screenpipe_app_child".into(),
+                process_count: 2,
+                rss_gb: 1.25,
+                cpu_percent: 42.0,
+            }],
+            top_related_by_memory: Vec::new(),
+            top_related_by_cpu: Vec::new(),
+        };
+        let mut properties = Map::new();
+        insert_process_breakdown_properties(&mut properties, &breakdown);
+
+        assert_eq!(properties["process_app_child_count"], 2);
+        assert_eq!(properties["process_app_child_cpu_percent"], 42.0);
+        assert_eq!(properties["process_app_child_rss_gb"], 1.25);
+        assert_eq!(properties["process_app_count"], 0);
+        let serialized = serde_json::to_string(&properties).expect("properties serialize");
+        assert!(!serialized.contains("pid"));
+        assert!(!serialized.contains("name"));
+        assert!(!serialized.contains("command"));
+        assert_eq!(properties.len(), 15);
     }
 }

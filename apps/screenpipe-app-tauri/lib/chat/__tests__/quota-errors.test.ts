@@ -11,11 +11,13 @@ import {
   buildHostedBusyFinalMessage,
   buildHostedBusyMessage,
   buildHostedBusyRetryMessage,
+  buildModelNotAllowedMessage,
   classifyQuotaError,
   buildRateLimitMessage,
   parseRateLimitWaitSeconds,
   parseQuotaUpgradeAction,
   PI_MAX_RATE_LIMIT_RETRIES,
+  presentQuotaError,
   validateQuotaUpgradeAction,
 } from "../quota-errors";
 
@@ -89,34 +91,37 @@ describe("hosted busy messages", () => {
 });
 
 describe("buildDailyLimitMessage", () => {
-  it("suggests the independent explicit lane when Auto is exhausted", () => {
+  it("keeps hosted allowance recovery independent of internal lane metadata", () => {
     const message = buildDailyLimitMessage(
       '{"error":{"code":"hosted_ai_allowance_exceeded"},"allowance":{"lane":"auto","plan":"basic","managed_by":"cloudflare"}}',
     );
-    expect(message).toContain("current hosted AI allowance for Auto");
-    expect(message).toContain("explicit hosted model");
+    expect(message).toBe(
+      "Your AI usage limit is reached. Switch to Auto.",
+    );
+    expect(message).not.toContain("explicit");
     expect(message).not.toMatch(/\$\d/);
   });
 
-  it("suggests Auto when the explicit lane is exhausted", () => {
+  it("offers the validated upgrade without exposing the exhausted lane", () => {
     const message = buildDailyLimitMessage(
-      '{"error":{"code":"hosted_ai_allowance_exceeded"},"allowance":{"lane":"explicit","plan":"business","managed_by":"cloudflare"}}',
+      '{"error":{"code":"hosted_ai_allowance_exceeded"},"allowance":{"lane":"explicit","plan":"business","managed_by":"cloudflare"},"required_plan":"business_max","upgrade_url":"https://screenpipe.com/account/billing?target_plan=pro_max&interval=month"}',
     );
-    expect(message).toContain("explicit models");
-    expect(message).toContain("Switch to Auto");
+    expect(message).toBe(
+      "Your AI usage limit is reached. Switch to Auto or upgrade.",
+    );
+    expect(message).not.toContain("explicit");
   });
 
-  it("does not suggest an unavailable explicit hosted lane to Free users", () => {
+  it("does not promise an upgrade when the gateway did not provide one", () => {
     const message = buildDailyLimitMessage(
       '{"error":{"code":"hosted_ai_allowance_exceeded"},"allowance":{"lane":"auto","plan":"free","managed_by":"cloudflare"}}',
     );
-    expect(message).toContain("Upgrade");
-    expect(message).not.toContain("explicit hosted model");
+    expect(message).not.toMatch(/upgrade/i);
   });
 
   it("shows the daily free message wall without immediate retry copy", () => {
     const message = buildDailyLimitMessage("free_chat_limit_exceeded");
-    expect(message).toContain("2 free hosted AI messages");
+    expect(message).toContain("2 free AI messages");
     expect(message).toContain("tomorrow");
     expect(message).toContain("Claude");
     expect(message).toContain("Codex");
@@ -240,7 +245,9 @@ describe("buildDailyLimitMessage", () => {
         "https://screenpipe.com/account/billing?target_plan=pro_max&interval=month",
     });
     expect(parseQuotaUpgradeAction(error)?.requiredPlan).toBe("business_max");
-    expect(buildDailyLimitMessage(error)).toContain("explicit hosted model");
+    expect(buildDailyLimitMessage(error)).toBe(
+      "Your AI usage limit is reached. Switch to Auto or upgrade.",
+    );
   });
 
   it("recognizes monthly and trial cost limits through the same upgrade contract", () => {
@@ -345,5 +352,169 @@ describe("parseRateLimitWaitSeconds", () => {
 describe("PI_MAX_RATE_LIMIT_RETRIES", () => {
   it("is the documented retry cap", () => {
     expect(PI_MAX_RATE_LIMIT_RETRIES).toBe(3);
+  });
+});
+
+describe("presentQuotaError", () => {
+  const costLimitError =
+    'HTTP 429 {"error":"daily_cost_limit_exceeded","required_plan":"business","upgrade_url":"https://screenpi.pe/account/billing","resets_at":"2026-08-06T00:00:00Z"}';
+
+  it("classifies usage limits with standalone copy and the upgrade action", () => {
+    const presented = presentQuotaError(costLimitError);
+    expect(presented.kind).toBe("daily");
+    // Chat's "Choose a recovery option below." assumes the chat recovery
+    // panel; these surfaces render their own actions next to the copy.
+    expect(presented.message).not.toContain("below");
+    expect(presented.message.toLowerCase()).toContain("usage limit");
+    expect(presented.upgrade).toEqual({
+      requiredPlan: "business",
+      upgradeUrl: "https://screenpi.pe/account/billing",
+      resetsAt: "2026-08-06T00:00:00Z",
+    });
+  });
+
+  it("keeps hosted allowance exhaustion generic across internal lanes", () => {
+    const presented = presentQuotaError(
+      'HTTP 429 {"error":"hosted_ai_allowance_exceeded","lane":"auto","plan":"free"}',
+    );
+    expect(presented.kind).toBe("daily");
+    expect(presented.message).toBe(
+      "Your AI usage limit is reached. Switch to Auto.",
+    );
+    expect(presented.message).not.toContain("explicit");
+  });
+
+  it("classifies rate limits with retry copy and no upgrade", () => {
+    const presented = presentQuotaError(
+      "rate limit exceeded. Please wait 12 seconds.",
+    );
+    expect(presented.kind).toBe("rate");
+    expect(presented.message).toContain("12 seconds");
+    expect(presented.upgrade).toBeNull();
+  });
+
+  it("returns kind none with empty copy for non-quota errors", () => {
+    expect(presentQuotaError("connection refused")).toEqual({
+      kind: "none",
+      message: "",
+      upgrade: null,
+    });
+  });
+  it("does not tell a monthly cap to retry in a few seconds", () => {
+    // The bug: a monthly spend cap whose body also mentions a rate limit fell
+    // into the transient branch and told the user to wait seconds for a limit
+    // that does not move until next month.
+    const error = JSON.stringify({
+      error: "monthly_cost_limit_exceeded",
+      message: "Rate limited - try again in a moment or switch to a different model.",
+      resets_at: null,
+    });
+    const msg = buildDailyLimitMessage(error);
+    expect(msg).not.toContain("few seconds");
+    expect(msg).not.toContain("temporarily rate-limited");
+    expect(msg).toContain("this month");
+  });
+
+  it("never promises a reset for a trial allowance that does not refill", () => {
+    const error = JSON.stringify({
+      error: "trial_cost_limit_exceeded",
+      resets_at: null,
+    });
+    const msg = buildDailyLimitMessage(error);
+    expect(msg).toContain("doesn't refill");
+    expect(msg).not.toMatch(/resets (at|on|tomorrow)/);
+    expect(msg).not.toContain("few seconds");
+  });
+
+  it("uses the gateway reset timestamp instead of inventing one", () => {
+    const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const msg = buildDailyLimitMessage(
+      JSON.stringify({ error: "daily_cost_limit_exceeded", resets_at: soon }),
+    );
+    expect(msg).toMatch(/It resets at /);
+  });
+
+  it("falls back to a vague window when resets_at is unparseable", () => {
+    const msg = buildDailyLimitMessage(
+      JSON.stringify({ error: "daily_cost_limit_exceeded", resets_at: "not-a-date" }),
+    );
+    expect(msg).toContain("It resets tomorrow");
+    expect(msg).not.toContain("Invalid Date");
+  });
+
+  it("still treats a genuine provider rate limit as transient", () => {
+    const msg = buildDailyLimitMessage("429 rate_limit from upstream provider");
+    expect(msg).toContain("temporarily rate-limited");
+  });
+
+});
+
+describe("buildModelNotAllowedMessage", () => {
+  // The real 403 that made a Business account read "upgrade to Business":
+  // required_plan and upgrade_url are both null because no plan unlocks a
+  // model id that does not exist.
+  const GATEWAY_403 = JSON.stringify({
+    error: "model_not_allowed",
+    message:
+      'Model "codex-acp" is not available through screenpipe cloud. Choose another model or use your own provider key.',
+    plan: "business",
+    required_plan: null,
+    upgrade_url: null,
+    byok_supported: true,
+  });
+
+  it("never sells a plan the gateway did not ask for", () => {
+    const msg = buildModelNotAllowedMessage(GATEWAY_403);
+    expect(msg).not.toMatch(/upgrade/i);
+    expect(msg).not.toMatch(/business/i);
+  });
+
+  it("names the rejected model and the ways out", () => {
+    const msg = buildModelNotAllowedMessage(GATEWAY_403);
+    expect(msg).toContain('"codex-acp" isn\'t available');
+    expect(msg).toContain("Switch to Auto");
+    expect(msg).toContain("Settings → AI presets");
+  });
+
+  it("survives an escaped body and a body with no model name", () => {
+    expect(buildModelNotAllowedMessage(JSON.stringify(`403 ${GATEWAY_403}`))).toContain(
+      '"codex-acp" isn\'t available',
+    );
+    expect(
+      buildModelNotAllowedMessage('{"error":"model_not_allowed"}'),
+    ).toContain("This model isn't available");
+  });
+
+  it("offers the upgrade only when the gateway supplies a validated one", () => {
+    const msg = buildModelNotAllowedMessage(
+      JSON.stringify({
+        error: "model_not_allowed",
+        message: 'Model "claude-opus-5" is not available through screenpipe cloud.',
+        required_plan: "business",
+        upgrade_url: "https://screenpi.pe/account/billing",
+      }),
+    );
+    expect(msg).toBe(
+      "This model needs the Business plan. Switch to Auto to keep going, or upgrade.",
+    );
+  });
+
+  it("ignores an upgrade url that is not screenpipe billing", () => {
+    const msg = buildModelNotAllowedMessage(
+      JSON.stringify({
+        error: "model_not_allowed",
+        required_plan: "business",
+        upgrade_url: "https://evil.example.com/account/billing",
+      }),
+    );
+    expect(msg).not.toMatch(/upgrade/i);
+  });
+
+  it("caps a hostile model name instead of pasting it into the transcript", () => {
+    const msg = buildModelNotAllowedMessage(
+      `{"message":"Model \\"${"x".repeat(500)}\\" is not available"}`,
+    );
+    expect(msg).toContain("This model isn't available");
+    expect(msg.length).toBeLessThan(300);
   });
 });

@@ -115,6 +115,22 @@ describe('validateAuth — verified identities only', () => {
     expect(verifyTokenMock).toHaveBeenCalledTimes(0);
   });
 
+  it('accepts bounded accounting labels only with the service credential', async () => {
+    const request = (token?: string, hash = 'b'.repeat(64), operation = 'studio-chat') => new Request('https://gateway.test/v1/chat/completions', {
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        'X-Screenpipe-Enterprise-Id-Hash': hash, 'X-Screenpipe-AI-Operation': operation },
+    });
+    const serviceEnv = { ...env, AI_GATEWAY_SERVICE_TOKEN: 'runner-service-secret' } as Env;
+    const authenticated = await validateAuth(request('runner-service-secret'), serviceEnv);
+    expect(authenticated.enterpriseAiAttribution).toEqual({ enterprise_id_hash: 'b'.repeat(64), ai_operation: 'studio-chat' });
+    expect(authenticated.service).toBe(true);
+    expect((await validateAuth(request(), serviceEnv)).enterpriseAiAttribution).toBeUndefined();
+    expect((await validateAuth(request('invalid-credential'), serviceEnv)).enterpriseAiAttribution).toBeUndefined();
+    expect((await validateAuth(request('runner-service-secret', 'raw-license'), serviceEnv)).enterpriseAiAttribution).toBeUndefined();
+    expect((await validateAuth(request('runner-service-secret', 'b'.repeat(64), 'person@example.com'), serviceEnv)).enterpriseAiAttribution)
+      .toEqual({ enterprise_id_hash: 'b'.repeat(64) });
+  });
+
   it('does not authenticate an arbitrary UUID, even if it names an account', async () => {
     const fetchMock = mock(async () => new Response(JSON.stringify([{ id: 'active-subscription' }])));
     globalThis.fetch = fetchMock as typeof fetch;
@@ -216,6 +232,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'free',
       deviceId: 'user_verified',
       userId: 'user_verified',
+      clerkUserId: 'user_verified',
+      clerkUserIdVerified: true,
     } as const;
 
     expect(await validateAuth(requestFor('eyJ.verified.clerk.1'), env)).toEqual(expected);
@@ -249,6 +267,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'free',
       deviceId: 'user_refunded',
       userId: 'user_refunded',
+      clerkUserId: 'user_refunded',
+      clerkUserIdVerified: true,
     });
   });
 
@@ -284,6 +304,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'basic',
       deviceId: 'user_basic',
       userId: 'user_basic',
+      clerkUserId: 'user_basic',
+      clerkUserIdVerified: true,
     } as const;
 
     expect(await validateAuth(requestFor('eyJ.basic.clerk.1'), env)).toEqual(expected);
@@ -318,6 +340,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'basic',
       deviceId: 'user_lifetime',
       userId: 'user_lifetime',
+      clerkUserId: 'user_lifetime',
+      clerkUserIdVerified: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -348,6 +372,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'unknown',
       deviceId: 'user_unknown',
       userId: 'user_unknown',
+      clerkUserId: 'user_unknown',
+      clerkUserIdVerified: true,
     } as const;
 
     expect(await validateAuth(requestFor('eyJ.unknown.clerk.1'), env)).toEqual(expected);
@@ -365,6 +391,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'unknown',
       deviceId: 'user_retry',
       userId: 'user_retry',
+      clerkUserId: 'user_retry',
+      clerkUserIdVerified: true,
     } as const;
 
     expect(await validateAuth(requestFor('eyJ.retry.clerk.1'), env)).toEqual(expected);
@@ -373,48 +401,36 @@ describe('validateAuth — verified identities only', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('single-flights concurrent plan lookups after verifying each caller', async () => {
+  it('authenticates a retry while an older account lookup remains unresolved', async () => {
     verifyTokenMock.mockImplementation(async () => ({ sub: 'user_concurrent' }) as any);
     let resolveResponse!: (response: Response) => void;
-    const response = new Promise<Response>((resolve) => {
-      resolveResponse = resolve;
-    });
-    const fetchMock = mock(async () => response);
-    globalThis.fetch = fetchMock as typeof fetch;
+    let lookupStarted!: () => void;
+    const started = new Promise<void>(resolve => { lookupStarted = resolve; });
+    const pending = new Promise<Response>(resolve => { resolveResponse = resolve; });
+    const planResponse = () => Response.json({ success: true, user: {
+      clerk_id: 'user_concurrent', cloud_subscribed: true, app_entitled: true,
+      subscription_plan: 'pro', entitlement: { active: true, plan: 'pro', features: { app: true } },
+    } });
+    let loads = 0;
+    globalThis.fetch = mock(async () => {
+      if (++loads === 1) { lookupStarted(); return pending; }
+      return planResponse();
+    }) as typeof fetch;
 
     const first = validateAuth(requestFor('eyJ.concurrent.clerk.1'), env);
-    const second = validateAuth(requestFor('eyJ.concurrent.clerk.2'), env);
-    await Promise.resolve();
-    await Promise.resolve();
-    resolveResponse(new Response(JSON.stringify({
-      success: true,
-      user: {
-        clerk_id: 'user_concurrent',
-        cloud_subscribed: true,
-        app_entitled: true,
-        subscription_plan: 'pro',
-        entitlement: { active: true, plan: 'pro', features: { app: true } },
-      },
-    }), { status: 200 }));
-
-    expect(await Promise.all([first, second])).toEqual([
-      {
-        isValid: true,
-        tier: 'subscribed',
-        accountPlan: 'business',
-        deviceId: 'user_concurrent',
-        userId: 'user_concurrent',
-      },
-      {
-        isValid: true,
-        tier: 'subscribed',
-        accountPlan: 'business',
-        deviceId: 'user_concurrent',
-        userId: 'user_concurrent',
-      },
-    ]);
-    expect(verifyTokenMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await started;
+    try {
+      expect(await validateAuth(requestFor('eyJ.concurrent.clerk.2'), env)).toMatchObject({
+        isValid: true, tier: 'subscribed', accountPlan: 'business', userId: 'user_concurrent',
+      });
+      // Completed verified truth is still reused, but every caller proves ownership.
+      expect(await validateAuth(requestFor('eyJ.concurrent.clerk.3'), env)).toMatchObject({ tier: 'subscribed' });
+      expect(loads).toBe(2);
+      expect(verifyTokenMock).toHaveBeenCalledTimes(3);
+    } finally {
+      resolveResponse(planResponse());
+      await first;
+    }
   });
 
   it('grants subscribed only after a Clerk JWT proves account ownership', async () => {
@@ -448,6 +464,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'business',
       deviceId: 'user_subscribed',
       userId: 'user_subscribed',
+      clerkUserId: 'user_subscribed',
+      clerkUserIdVerified: true,
     });
   });
 
@@ -472,8 +490,56 @@ describe('validateAuth — verified identities only', () => {
 			hostedAiTrial: true,
 			deviceId: 'user_trial',
 			userId: 'user_trial',
+			clerkUserId: 'user_trial',
+			clerkUserIdVerified: true,
 		});
 	});
+
+	it('uses the server-verified enterprise identity instead of the consumer billing tier', async () => {
+		verifyTokenMock.mockImplementation(async () => ({ sub: 'user_enterprise' }) as any);
+		globalThis.fetch = mock(async () => new Response(JSON.stringify({
+			success: true,
+			user: {
+				clerk_id: 'user_enterprise',
+				cloud_subscribed: true,
+				app_entitled: true,
+				subscription_plan: 'pro',
+				billing_plan: 'pro',
+				is_enterprise_user: true,
+				entitlement: { active: true, plan: 'pro', features: { app: true } },
+			},
+		}), { status: 200 })) as typeof fetch;
+
+		expect(await validateAuth(requestFor('eyJ.enterprise.clerk'), env)).toEqual({
+			isValid: true,
+			tier: 'subscribed',
+			accountPlan: 'enterprise',
+			deviceId: 'user_enterprise',
+			userId: 'user_enterprise',
+			clerkUserId: 'user_enterprise',
+			clerkUserIdVerified: true,
+		});
+	});
+
+  it('only propagates identity-matched website metadata and ignores caller tag headers', async () => {
+    const tags = { audience: 'enterprise', user_id_hash: 'a'.repeat(64), enterprise_id_hash: 'b'.repeat(64) };
+    verifyTokenMock.mockImplementation(async () => ({ sub: 'user_metadata' }) as any);
+    let subject = 'user_metadata';
+    let metadata: unknown = tags;
+    globalThis.fetch = mock(async () => Response.json({ success: true, user: {
+      clerk_id: subject, app_entitled: true, cloud_subscribed: true, subscription_plan: 'pro',
+      entitlement: { active: true, plan: 'pro', features: { app: true } }, training_metadata: metadata,
+    } })) as typeof fetch;
+    const request = requestFor('eyJ.metadata.clerk');
+    request.headers.set('X-Explabs-Tags', JSON.stringify({ audience: 'consumer', user_id_hash: 'forged' }));
+    expect((await validateAuth(request, env)).trainingMetadata).toEqual(tags);
+    __resetAuthEntitlementCacheForTests();
+    subject = 'other_account';
+    expect((await validateAuth(request, env)).trainingMetadata).toBeUndefined();
+    __resetAuthEntitlementCacheForTests();
+    subject = 'user_metadata'; metadata = { ...tags, user_id_hash: 'raw-user-id' };
+    expect((await validateAuth(request, env)).trainingMetadata).toBeUndefined();
+  });
 
   it('uses canonical Max and Ultra billing plans with desktop-compatible access labels', async () => {
     for (const [plan, accountPlan, usageTier] of [
@@ -502,6 +568,8 @@ describe('validateAuth — verified identities only', () => {
         accountPlan,
         deviceId: clerkId,
         userId: clerkId,
+        clerkUserId: clerkId,
+        clerkUserIdVerified: true,
       });
     }
   });
@@ -532,6 +600,8 @@ describe('validateAuth — verified identities only', () => {
         accountPlan,
         deviceId: clerkId,
         userId: clerkId,
+        clerkUserId: clerkId,
+        clerkUserIdVerified: true,
       });
     }
   });
@@ -565,6 +635,8 @@ describe('validateAuth — verified identities only', () => {
         accountPlan: 'unknown',
         deviceId: clerkId,
         userId: clerkId,
+        clerkUserId: clerkId,
+        clerkUserIdVerified: true,
       } as const;
       expect(await validateAuth(requestFor(`eyJ.bad-billing.${suffix}.1`), env)).toEqual(expected);
       expect(await validateAuth(requestFor(`eyJ.bad-billing.${suffix}.2`), env)).toEqual(expected);
@@ -596,6 +668,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'unknown',
       deviceId: 'user_verified_caller',
       userId: 'user_verified_caller',
+      clerkUserId: 'user_verified_caller',
+      clerkUserIdVerified: true,
     } as const;
 
     expect(await validateAuth(requestFor('eyJ.verified.mismatch.1'), env)).toEqual(expected);
@@ -625,6 +699,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'unknown',
       deviceId: 'user_verified_caller',
       userId: 'user_verified_caller',
+      clerkUserId: 'user_verified_caller',
+      clerkUserIdVerified: true,
     });
   });
 
@@ -649,6 +725,8 @@ describe('validateAuth — verified identities only', () => {
       accountPlan: 'business',
       deviceId: 'user_legacy',
       userId: 'user_legacy',
+      clerkUserId: 'user_legacy',
+      clerkUserIdVerified: false,
     });
   });
 

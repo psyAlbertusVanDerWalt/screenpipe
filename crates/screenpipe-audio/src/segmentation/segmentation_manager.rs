@@ -14,7 +14,7 @@ use tracing::warn;
 use crate::speaker::{
     embedding::EmbeddingExtractor,
     embedding_manager::EmbeddingManager,
-    models::{get_or_download_model, PyannoteModel},
+    models::{get_cached_model_or_start_download, get_or_download_model, PyannoteModel},
 };
 
 pub struct SegmentationManager {
@@ -39,22 +39,23 @@ impl SegmentationManager {
             });
         }
 
-        let embedding_model_path = match get_or_download_model(PyannoteModel::Embedding).await {
-            Ok(model) => Some(model.path),
-            Err(e) => {
-                warn!("embedding model unavailable at startup: {e}");
-                None
-            }
-        };
+        let embedding_model_path =
+            match get_cached_model_or_start_download(PyannoteModel::Embedding).await {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    warn!("embedding model unavailable at startup: {e}");
+                    None
+                }
+            };
 
-        let segmentation_model_path = match get_or_download_model(PyannoteModel::Segmentation).await
-        {
-            Ok(model) => Some(model.path),
-            Err(e) => {
-                warn!("segmentation model unavailable at startup: {e}");
-                None
-            }
-        };
+        let segmentation_model_path =
+            match get_cached_model_or_start_download(PyannoteModel::Segmentation).await {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    warn!("segmentation model unavailable at startup: {e}");
+                    None
+                }
+            };
 
         let embedding_extractor = if let Some(ref embedding_path) = embedding_model_path {
             match EmbeddingExtractor::new(
@@ -177,11 +178,14 @@ impl SegmentationManager {
         }
     }
 
-    /// Seed a known speaker embedding (e.g. from DB centroid).
-    /// Returns the assigned local speaker ID.
-    pub fn seed_speaker(&self, embedding: Array1<f32>) -> Option<usize> {
+    /// Seed a known speaker embedding with an optional speaker display name.
+    pub fn seed_named_speaker(
+        &self,
+        embedding: Array1<f32>,
+        name: Option<String>,
+    ) -> Option<usize> {
         if let Ok(mut mgr) = self.embedding_manager.lock() {
-            Some(mgr.seed_speaker(embedding))
+            Some(mgr.seed_named_speaker(embedding, name))
         } else {
             None
         }

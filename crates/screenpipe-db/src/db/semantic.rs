@@ -12,9 +12,14 @@ use screenpipe_semantic::{
     Platform, SemanticItem, SemanticKind, ValidatedProjection,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, QueryBuilder, Sqlite};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, FromRow, QueryBuilder, Sqlite};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::time::Duration;
+
+/// Keeps one attach statement well under SQLite's bound-parameter limit.
+const SEMANTIC_ATTACH_FRAME_CHUNK: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemanticProjectionWriteResult {
@@ -22,6 +27,16 @@ pub struct SemanticProjectionWriteResult {
     pub reused_run: bool,
     pub items_inserted: u32,
     pub items_reused: u32,
+}
+
+/// Outcome of reattaching already-stored parse runs to newly captured frames.
+///
+/// `missing_run_ids` reports runs that cleanup removed between the caller
+/// observing them and this write, so the caller can drop its cached copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SemanticAttachResult {
+    pub frames_attached: u64,
+    pub missing_run_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -66,6 +81,12 @@ pub struct SemanticContextQuery {
     pub limit: u32,
     pub offset: u32,
     pub order: Order,
+}
+
+impl SemanticContextQuery {
+    /// Existing local-search page budget, applied before hydrating item bodies.
+    /// Pagination callers must use this boundary to recognize a full page.
+    pub const MAX_PAGE_SIZE: u32 = 100;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, OaSchema)]
@@ -349,142 +370,95 @@ impl DatabaseManager {
         }
     }
 
+    /// Attach already-stored parse runs to newly captured frames in one
+    /// transaction.
+    ///
+    /// An unchanged screen re-parses to the exact same run fingerprint, so the
+    /// full store path would take the process-wide write lock and replay the
+    /// same statements only to point a new frame at an existing run. Callers
+    /// that already know the run id batch those attachments here instead, which
+    /// turns one serialized transaction per captured frame into one per batch.
+    /// Runs deleted by cleanup in the meantime are skipped and reported rather
+    /// than leaving a dangling reference.
+    pub async fn attach_semantic_runs_to_frames(
+        &self,
+        attachments: &[(i64, i64)],
+    ) -> Result<SemanticAttachResult, sqlx::Error> {
+        if attachments.is_empty() {
+            return Ok(SemanticAttachResult::default());
+        }
+
+        let mut frames_by_run: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for (frame_id, run_id) in attachments {
+            frames_by_run.entry(*run_id).or_default().push(*frame_id);
+        }
+
+        let mut tx = self.begin_immediate_with_retry().await?;
+        let result: Result<SemanticAttachResult, sqlx::Error> = async {
+            let run_ids: Vec<i64> = frames_by_run.keys().copied().collect();
+            let mut existing =
+                QueryBuilder::<Sqlite>::new("SELECT id FROM semantic_runs WHERE id IN (");
+            let mut separated = existing.separated(", ");
+            for run_id in &run_ids {
+                separated.push_bind(*run_id);
+            }
+            existing.push(")");
+            let live_runs: Vec<i64> = existing
+                .build_query_scalar()
+                .fetch_all(&mut **tx.conn())
+                .await?;
+
+            let mut frames_attached = 0_u64;
+            for (run_id, frame_ids) in &frames_by_run {
+                if !live_runs.contains(run_id) {
+                    continue;
+                }
+                for chunk in frame_ids.chunks(SEMANTIC_ATTACH_FRAME_CHUNK) {
+                    let mut update =
+                        QueryBuilder::<Sqlite>::new("UPDATE frames SET semantic_run_id = ");
+                    update.push_bind(*run_id);
+                    update.push(" WHERE id IN (");
+                    let mut separated = update.separated(", ");
+                    for frame_id in chunk {
+                        separated.push_bind(*frame_id);
+                    }
+                    update.push(")");
+                    frames_attached += update
+                        .build()
+                        .execute(&mut **tx.conn())
+                        .await?
+                        .rows_affected();
+                }
+            }
+
+            Ok(SemanticAttachResult {
+                frames_attached,
+                missing_run_ids: run_ids
+                    .into_iter()
+                    .filter(|run_id| !live_runs.contains(run_id))
+                    .collect(),
+            })
+        }
+        .await;
+
+        match result {
+            Ok(result) => {
+                tx.commit().await?;
+                Ok(result)
+            }
+            Err(error) => {
+                tx.rollback().await?;
+                Err(error)
+            }
+        }
+    }
+
     pub async fn get_frame_semantic_context(
         &self,
         frame_id: i64,
     ) -> Result<Option<SemanticFrameContext>, sqlx::Error> {
-        let Some(run) = sqlx::query_as::<_, FrameRunRow>(
-            r#"SELECT
-                    f.id AS frame_id,
-                    f.timestamp,
-                    COALESCE(f.app_name, '') AS app_name,
-                    COALESCE(f.window_name, '') AS window_name,
-                    f.browser_url,
-                    sr.id AS run_id,
-                    sr.parser_id,
-                    sr.parser_version,
-                    sr.schema_version,
-                    sr.app_platform,
-                    sr.app_id,
-                    sr.app_executable,
-                    sr.app_version,
-                    sr.parse_duration_us,
-                    sr.text_bytes
-                FROM frames f
-                JOIN semantic_runs sr ON sr.id = f.semantic_run_id
-                WHERE f.id = ?1 AND sr.status = 'handled'"#,
-        )
-        .bind(frame_id)
-        .fetch_optional(&self.pool)
-        .await?
-        else {
-            return Ok(None);
-        };
-
-        let rows = sqlx::query_as::<_, StoredItemRow>(
-            r#"SELECT
-                    si.id AS item_id,
-                    sri.local_id,
-                    sri.parent_local_id,
-                    si.kind,
-                    si.item_key,
-                    si.identity_quality,
-                    si.title,
-                    si.body,
-                    si.actor,
-                    si.occurred_at,
-                    si.timestamp_precision,
-                    si.status,
-                    si.metadata_json,
-                    sri.source_node_ids,
-                    sia.actor_id,
-                    sa.name AS resolved_actor_name,
-                    sia.assignment_source AS actor_assignment_source
-                FROM semantic_run_items sri
-                JOIN semantic_items si ON si.id = sri.item_id
-                LEFT JOIN semantic_item_actors sia ON sia.item_id = si.id
-                LEFT JOIN semantic_actors sa ON sa.id = sia.actor_id
-                WHERE sri.run_id = ?1
-                ORDER BY sri.sort_order"#,
-        )
-        .bind(run.run_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut items = Vec::with_capacity(rows.len());
-        let mut actors = Vec::new();
-        for row in rows {
-            let (item, actor) = stored_item(row)?;
-            items.push(item);
-            if let Some(actor) = actor {
-                actors.push(actor);
-            }
-        }
-
-        Ok(Some(SemanticFrameContext {
-            frame_id: run.frame_id,
-            timestamp: run.timestamp,
-            app_name: run.app_name,
-            window_name: run.window_name,
-            browser_url: run.browser_url,
-            run_id: run.run_id,
-            parser_id: run.parser_id,
-            parser_version: run.parser_version,
-            schema_version: u16::try_from(run.schema_version).map_err(|_| {
-                sqlx::Error::Protocol("invalid stored semantic schema version".to_string())
-            })?,
-            app_platform: parse_platform(&run.app_platform)?,
-            app_id: run.app_id,
-            app_executable: run.app_executable,
-            app_version: run.app_version,
-            parse_duration_us: u64::try_from(run.parse_duration_us).map_err(|_| {
-                sqlx::Error::Protocol("invalid stored semantic parse duration".to_string())
-            })?,
-            text_bytes: usize::try_from(run.text_bytes).map_err(|_| {
-                sqlx::Error::Protocol("invalid stored semantic text size".to_string())
-            })?,
-            items,
-            actors,
-        }))
-    }
-
-    /// Retrieve parsed frame contexts in ascending `frames.id` order, starting
-    /// just after `since_frame_id`. This is the cursor-friendly counterpart to
-    /// [`Self::search_semantic_context`] (which is newest-first and
-    /// relevance/time filtered) — built for callers that need to walk the
-    /// full history exactly once, incrementally, such as a local export job.
-    ///
-    /// Cursors on `frames.id` rather than `semantic_items.id` deliberately:
-    /// items are deduplicated and reused across runs by
-    /// [`Self::store_semantic_projection`], so `semantic_items.id` is not
-    /// monotonic per-occurrence, while `frames.id` is a stable, ordered
-    /// per-capture cursor and matches the unit `get_frame_semantic_context`
-    /// already operates on.
-    pub async fn get_semantic_items_since(
-        &self,
-        since_frame_id: i64,
-        limit: u32,
-    ) -> Result<Vec<SemanticFrameContext>, sqlx::Error> {
-        let frame_ids: Vec<i64> = sqlx::query_scalar(
-            r#"SELECT f.id
-                FROM frames f
-                JOIN semantic_runs sr ON sr.id = f.semantic_run_id
-                WHERE f.id > ?1 AND sr.status = 'handled'
-                ORDER BY f.id ASC
-                LIMIT ?2"#,
-        )
-        .bind(since_frame_id)
-        .bind(i64::from(limit.clamp(1, 1000)))
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut contexts = Vec::with_capacity(frame_ids.len());
-        for frame_id in frame_ids {
-            if let Some(context) = self.get_frame_semantic_context(frame_id).await? {
-                contexts.push(context);
-            }
-        }
-        Ok(contexts)
+        let mut conn = self.acquire_search_read().await?;
+        load_frame_semantic_context(&mut conn, frame_id).await
     }
 
     /// Retrieve compact semantic projections by frame, time, app, or FTS query.
@@ -504,12 +478,14 @@ impl DatabaseManager {
             Order::Descending => sql.push("ORDER BY f.timestamp DESC, f.id DESC "),
         };
         sql.push("LIMIT ")
-            .push_bind(query.limit.clamp(1, 100))
+            .push_bind(query.limit.clamp(1, SemanticContextQuery::MAX_PAGE_SIZE))
             .push(" OFFSET ")
             .push_bind(query.offset);
 
-        let frame_rows: Vec<(i64, DateTime<Utc>)> =
-            sql.build_query_as().fetch_all(&self.pool).await?;
+        let frame_rows: Vec<(i64, DateTime<Utc>)> = sql
+            .build_query_as()
+            .fetch_all(&mut *self.acquire_search_read().await?)
+            .await?;
         let mut contexts = Vec::with_capacity(frame_rows.len());
         for (frame_id, _) in frame_rows {
             if let Some(context) = self.get_frame_semantic_context(frame_id).await? {
@@ -528,7 +504,10 @@ impl DatabaseManager {
         let search = semantic_search_term(query);
         let mut sql =
             semantic_context_query_builder("SELECT COUNT(DISTINCT f.id)", query, search.as_deref());
-        let count: i64 = sql.build_query_scalar().fetch_one(&self.pool).await?;
+        let count: i64 = sql
+            .build_query_scalar()
+            .fetch_one(&mut *self.acquire_search_read().await?)
+            .await?;
         usize::try_from(count)
             .map_err(|_| sqlx::Error::Protocol("invalid semantic context count".to_string()))
     }
@@ -861,6 +840,182 @@ fn semantic_search_term(query: &SemanticContextQuery) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+async fn load_frame_semantic_context(
+    conn: &mut SqliteConnection,
+    frame_id: i64,
+) -> Result<Option<SemanticFrameContext>, sqlx::Error> {
+    let Some(run) = sqlx::query_as::<_, FrameRunRow>(
+        r#"SELECT
+                f.id AS frame_id,
+                f.timestamp,
+                COALESCE(f.app_name, '') AS app_name,
+                COALESCE(f.window_name, '') AS window_name,
+                f.browser_url,
+                sr.id AS run_id,
+                sr.parser_id,
+                sr.parser_version,
+                sr.schema_version,
+                sr.app_platform,
+                sr.app_id,
+                sr.app_executable,
+                sr.app_version,
+                sr.parse_duration_us,
+                sr.text_bytes
+            FROM frames f
+            JOIN semantic_runs sr ON sr.id = f.semantic_run_id
+            WHERE f.id = ?1 AND sr.status = 'handled'"#,
+    )
+    .bind(frame_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let rows = sqlx::query_as::<_, StoredItemRow>(
+        r#"SELECT
+                si.id AS item_id,
+                sri.local_id,
+                sri.parent_local_id,
+                si.kind,
+                si.item_key,
+                si.identity_quality,
+                si.title,
+                si.body,
+                si.actor,
+                si.occurred_at,
+                si.timestamp_precision,
+                si.status,
+                si.metadata_json,
+                sri.source_node_ids,
+                sia.actor_id,
+                sa.name AS resolved_actor_name,
+                sia.assignment_source AS actor_assignment_source
+            FROM semantic_run_items sri
+            JOIN semantic_items si ON si.id = sri.item_id
+            LEFT JOIN semantic_item_actors sia ON sia.item_id = si.id
+            LEFT JOIN semantic_actors sa ON sa.id = sia.actor_id
+            WHERE sri.run_id = ?1
+            ORDER BY sri.sort_order"#,
+    )
+    .bind(run.run_id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    let mut actors = Vec::new();
+    for row in rows {
+        let (item, actor) = stored_item(row)?;
+        items.push(item);
+        if let Some(actor) = actor {
+            actors.push(actor);
+        }
+    }
+
+    Ok(Some(SemanticFrameContext {
+        frame_id: run.frame_id,
+        timestamp: run.timestamp,
+        app_name: run.app_name,
+        window_name: run.window_name,
+        browser_url: run.browser_url,
+        run_id: run.run_id,
+        parser_id: run.parser_id,
+        parser_version: run.parser_version,
+        schema_version: u16::try_from(run.schema_version).map_err(|_| {
+            sqlx::Error::Protocol("invalid stored semantic schema version".to_string())
+        })?,
+        app_platform: parse_platform(&run.app_platform)?,
+        app_id: run.app_id,
+        app_executable: run.app_executable,
+        app_version: run.app_version,
+        parse_duration_us: u64::try_from(run.parse_duration_us).map_err(|_| {
+            sqlx::Error::Protocol("invalid stored semantic parse duration".to_string())
+        })?,
+        text_bytes: usize::try_from(run.text_bytes)
+            .map_err(|_| sqlx::Error::Protocol("invalid stored semantic text size".to_string()))?,
+        items,
+        actors,
+    }))
+}
+
+/// Read-only view of parsed semantic history for a process other than the
+/// recorder, such as the scheduled `screenpipe-export` job.
+///
+/// [`DatabaseManager::new`] claims exclusive cross-process ownership of the
+/// database and applies pending migrations, so it can neither run beside a live
+/// recorder nor be used by a job that must leave the schema alone. This opens
+/// one connection with `mode=ro` plus `query_only`: it takes no ownership lease,
+/// never migrates, never checkpoints, and holds no transaction between queries,
+/// so it cannot block the recorder's writer or pin its WAL.
+pub struct SemanticHistoryReader {
+    conn: SqliteConnection,
+}
+
+impl SemanticHistoryReader {
+    /// Open `<data_dir>/db.sqlite`. Histories converted to the SQLite + Parquet
+    /// storage layout are rejected: reading those safely needs the recorder's
+    /// in-process archive leases.
+    pub async fn open(data_dir: &Path) -> Result<Self, sqlx::Error> {
+        let database = data_dir.join("db.sqlite");
+        if crate::storage::resolve_database_path(&database)? != database {
+            return Err(sqlx::Error::Protocol(
+                "history uses the converted SQLite + Parquet storage layout, which cannot be read \
+                 from outside the recorder process"
+                    .to_string(),
+            ));
+        }
+        // Plain drive path for the same reason as `DatabaseManager`: SQLite
+        // treats the `\\?\` form as a network share.
+        let conn = SqliteConnectOptions::new()
+            .filename(dunce::simplified(&database))
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("query_only", "ON")
+            .connect()
+            .await?;
+        Ok(Self { conn })
+    }
+
+    /// Retrieve parsed frame contexts in ascending `frames.id` order, starting
+    /// just after `since_frame_id`. This is the cursor-friendly counterpart to
+    /// [`DatabaseManager::search_semantic_context`] (which is newest-first and
+    /// relevance/time filtered) — built for callers that need to walk the
+    /// full history exactly once, incrementally, such as a local export job.
+    ///
+    /// Cursors on `frames.id` rather than `semantic_items.id` deliberately:
+    /// items are deduplicated and reused across runs by
+    /// [`DatabaseManager::store_semantic_projection`], so `semantic_items.id` is not
+    /// monotonic per-occurrence, while `frames.id` is a stable, ordered
+    /// per-capture cursor and matches the unit `get_frame_semantic_context`
+    /// already operates on.
+    pub async fn get_semantic_items_since(
+        &mut self,
+        since_frame_id: i64,
+        limit: u32,
+    ) -> Result<Vec<SemanticFrameContext>, sqlx::Error> {
+        let frame_ids: Vec<i64> = sqlx::query_scalar(
+            r#"SELECT f.id
+                FROM frames f
+                JOIN semantic_runs sr ON sr.id = f.semantic_run_id
+                WHERE f.id > ?1 AND sr.status = 'handled'
+                ORDER BY f.id ASC
+                LIMIT ?2"#,
+        )
+        .bind(since_frame_id)
+        .bind(i64::from(limit.clamp(1, 1000)))
+        .fetch_all(&mut self.conn)
+        .await?;
+
+        let mut contexts = Vec::with_capacity(frame_ids.len());
+        for frame_id in frame_ids {
+            if let Some(context) = load_frame_semantic_context(&mut self.conn, frame_id).await? {
+                contexts.push(context);
+            }
+        }
+        Ok(contexts)
+    }
+}
+
 fn semantic_context_query_builder(
     select: &str,
     query: &SemanticContextQuery,
@@ -883,7 +1038,9 @@ fn semantic_context_query_builder(
              JOIN semantic_item_actors actor_sia ON actor_sia.item_id = actor_sri.item_id ",
         );
     }
-    sql.push("WHERE sr.status = 'handled' ");
+    // Spell out the partial-index predicate: SQLite does not infer it from
+    // the join. Unparsed capture history must not be scanned on every sync.
+    sql.push("WHERE f.semantic_run_id IS NOT NULL AND sr.status = 'handled' ");
     if let Some(frame_id) = query.frame_id {
         sql.push("AND f.id = ").push_bind(frame_id).push(" ");
     }
@@ -1175,7 +1332,7 @@ fn encode_source_nodes(nodes: &[NodeId]) -> Vec<u8> {
 }
 
 fn decode_source_nodes(encoded: &[u8]) -> Result<Vec<NodeId>, sqlx::Error> {
-    if encoded.len() % std::mem::size_of::<u32>() != 0 {
+    if !encoded.len().is_multiple_of(std::mem::size_of::<u32>()) {
         return Err(sqlx::Error::Protocol(
             "invalid stored semantic source-node blob".to_string(),
         ));
@@ -1255,4 +1412,78 @@ fn parse_identity_quality(value: &str) -> Result<IdentityQuality, sqlx::Error> {
 
 fn duration_micros_i64(duration: Duration) -> i64 {
     duration.as_micros().min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod parsed_sync_index_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn parsed_sync_does_not_scan_unparsed_capture_history() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("db.sqlite");
+        let db = DatabaseManager::new(path.to_str().unwrap(), Default::default())
+            .await
+            .unwrap();
+        // Recent raw capture can be large while parsing has produced nothing.
+        db.execute_raw_sql_write("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) INSERT INTO frames(timestamp) SELECT '2026-10-20T00:00:00Z' FROM n").await.unwrap();
+        for order in [Order::Ascending, Order::Descending] {
+            let query = SemanticContextQuery {
+                start_time: Some("2026-10-15T00:00:00Z".parse().unwrap()),
+                order,
+                limit: 100,
+                offset: 1,
+                ..Default::default()
+            };
+            let mut explain = semantic_context_query_builder(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT f.id, f.timestamp",
+                &query,
+                None,
+            );
+            explain.push(match query.order {
+                Order::Ascending => "ORDER BY f.timestamp ASC,f.id ASC LIMIT 100 OFFSET 1",
+                Order::Descending => "ORDER BY f.timestamp DESC,f.id DESC LIMIT 100 OFFSET 1",
+            });
+            let plan: Vec<(i64, i64, i64, String)> =
+                explain.build_query_as().fetch_all(&db.pool).await.unwrap();
+            assert!(
+                plan.iter()
+                    .any(|row| row.3.contains("COVERING INDEX idx_frames_parsed_timestamp")),
+                "{plan:?}"
+            );
+            assert!(db.search_semantic_context(&query).await.unwrap().is_empty());
+            assert_eq!(db.count_semantic_context(&query).await.unwrap(), 0);
+        }
+        // Model an installed database that predates this index. Startup must
+        // apply the pending migration without changing its capture history.
+        db.execute_raw_sql_write("DROP INDEX idx_frames_parsed_timestamp")
+            .await
+            .unwrap();
+        db.execute_raw_sql_write("DELETE FROM _sqlx_migrations WHERE version=20261021170000")
+            .await
+            .unwrap();
+        db.close().await;
+        let db = DatabaseManager::new(path.to_str().unwrap(), Default::default())
+            .await
+            .unwrap();
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_schema WHERE name='idx_frames_parsed_timestamp'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(indexes, 1);
+        let captures: i64 = sqlx::query_scalar("SELECT count(*) FROM frames")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(captures, 10000);
+        assert_eq!(
+            db.count_semantic_context(&SemanticContextQuery::default())
+                .await
+                .unwrap(),
+            0
+        );
+        db.close().await;
+    }
 }

@@ -6,7 +6,12 @@ import { z } from "zod";
 import { SettingsStore, AIPreset, AIProviderType, EmbeddedLLM, User, Credits } from "./tauri";
 
 // Extended settings type that includes fields not yet in generated SettingsStore
-type ExtendedSettingsKeys = keyof SettingsStore | "ignoredUrls" | "deviceId" | "updateChannel";
+type ExtendedSettingsKeys =
+  | keyof SettingsStore
+  | "ignoredUrls"
+  | "includedUrls"
+  | "deviceId"
+  | "updateChannel";
 
 // Zod schemas for validation
 export const creditsSchema = z.object({
@@ -41,7 +46,7 @@ export const userSchema = z.object({
   entitlement: z.any().nullable().optional(),
 });
 
-export const aiProviderTypeSchema = z.enum(["openai", "native-ollama", "custom", "screenpipe-cloud", "pi", "anthropic", "acp"]);
+export const aiProviderTypeSchema = z.enum(["openai", "openai-chatgpt", "native-ollama", "custom", "screenpipe-cloud", "pi", "anthropic", "acp"]);
 
 export const aiPresetSchema = z.object({
   id: z.string().min(1, "Preset name is required").regex(/^[a-zA-Z0-9\s\-_]+$/, "Only letters, numbers, spaces, hyphens, and underscores allowed").refine(
@@ -54,8 +59,37 @@ export const aiPresetSchema = z.object({
   model: z.string().min(1, "Model is required"),
   defaultPreset: z.boolean(),
   apiKey: z.string().nullable(),
-  maxContextChars: z.number().int().min(1000, "Must be at least 1,000 characters").max(2000000, "Cannot exceed 2,000,000 characters"),
+  maxContextChars: z.number().int().min(1000, "Must be at least 1,000 characters").max(8000000, "Cannot exceed 8,000,000 characters"),
 });
+
+const aecModeSchema = z.enum(["off", "screenpipe", "macos", "windows"]);
+const domainRuleSchema = z.object({
+  domain: z.string().min(3),
+  includeSubdomains: z.boolean(),
+  excludedSubdomains: z.array(z.string()),
+}).strict();
+const booleanRemotePolicySchema = z.object({
+  defaultEnabled: z.boolean(),
+  forceDisabled: z.boolean(),
+}).strict();
+const remoteControlPreferencesSchema = z.object({
+  semanticContext: z.boolean().nullable(),
+  coreAudioSystemAudio: z.boolean().nullable(),
+  smartRecording: z.boolean().nullable(),
+  aecMode: aecModeSchema.nullable(),
+}).strict();
+const remoteControlPolicySchema = z.object({
+  schemaVersion: z.literal(1),
+  boolean: z.object({
+    semanticContext: booleanRemotePolicySchema,
+    coreAudioSystemAudio: booleanRemotePolicySchema,
+    smartRecording: booleanRemotePolicySchema,
+  }).strict(),
+  aecMode: z.object({
+    defaultValue: aecModeSchema,
+    forceDisabled: z.boolean(),
+  }).strict(),
+}).strict();
 
 export const settingsStoreSchema = z.object({
   // AI Settings
@@ -82,10 +116,14 @@ export const settingsStoreSchema = z.object({
   monitorIds: z.array(z.string()),
   ignoredWindows: z.array(z.string()),
   includedWindows: z.array(z.string()),
-  ignoredUrls: z.array(z.string()),
+  ignoredUrls: z.array(z.union([z.string(), domainRuleSchema])),
+  includedUrls: z.array(domainRuleSchema).optional(),
   disableVision: z.boolean(),
   disableScreenshots: z.boolean().optional(),
+  focusedWindowScreenshots: z.boolean().optional(),
   enableSemanticContext: z.boolean().optional(),
+  remoteControlPreferences: remoteControlPreferencesSchema.optional(),
+  remoteControlPolicy: remoteControlPolicySchema.optional(),
   semanticContextMode: z.enum(["memory", "computerUse", "both"]).optional(),
   useAllMonitors: z.boolean(),
   fps: z.number().min(0.1, "FPS must be at least 0.1").max(60, "FPS cannot exceed 60"),
@@ -109,7 +147,8 @@ export const settingsStoreSchema = z.object({
   stopAudioShortcut: z.string(),
   pipeShortcuts: z.record(z.string()),
   showShortcutOverlay: z.boolean().optional(),
-  
+  allowHidingShortcutOverlay: z.boolean().optional(),
+
   // Other
   isLoading: z.boolean(),
   installedPipes: z.array(z.any()), // Define proper pipe schema if needed
@@ -131,6 +170,202 @@ export interface FieldValidationResult {
   error?: string;
   warning?: string;
 }
+
+export type AiPresetConnectionInput = Partial<
+  Pick<AIPreset, "provider" | "url" | "model" | "apiKey">
+>;
+
+export const GEMINI_OPENAI_BASE_URL =
+  "https://generativelanguage.googleapis.com/v1beta/openai";
+
+const GEMINI_API_HOST = "generativelanguage.googleapis.com";
+
+const parseUrl = (url?: string | null): URL | null => {
+  try {
+    return new URL(url || "");
+  } catch {
+    return null;
+  }
+};
+
+export const isGeminiApiUrl = (url?: string | null): boolean =>
+  parseUrl(url)?.hostname.toLowerCase() === GEMINI_API_HOST;
+
+/**
+ * Normalize a model id coming back from a provider's /models listing.
+ *
+ * Gemini's OpenAI-compatible endpoint reports ids in its native
+ * `models/gemini-2.5-flash` form, but rejects that prefix on
+ * /chat/completions and `validateAiModel` refuses to save it. Since the model
+ * field is a picker rather than a free-text input, a user who selects a
+ * fetched Gemini model has no way out — strip the prefix at the source so the
+ * value that lands in the preset is the one Gemini actually accepts.
+ */
+export const normalizeAiModelId = (
+  id: string,
+  url?: string | null,
+): string => {
+  const trimmed = id.trim();
+  if (!isGeminiApiUrl(url)) return trimmed;
+  const withoutPrefix = trimmed.replace(/^models\//, "");
+  // Guard against a listing that contains nothing but the prefix.
+  return withoutPrefix || trimmed;
+};
+
+export const validateAiProviderUrl = (
+  url: string,
+  provider?: AIProviderType,
+): FieldValidationResult => {
+  if (provider !== "custom") return validateUrl(url);
+
+  const baseValidation = validateUrl(url);
+  if (!baseValidation.isValid) return baseValidation;
+
+  const parsed = parseUrl(url)!;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { isValid: false, error: "Custom URL must use http or https" };
+  }
+
+  if (parsed.hostname.toLowerCase() === GEMINI_API_HOST) {
+    const path = parsed.pathname.replace(/\/+$/, "");
+    if (
+      `${parsed.origin}${path}` !== GEMINI_OPENAI_BASE_URL ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return {
+        isValid: false,
+        error: `For Gemini, use exactly ${GEMINI_OPENAI_BASE_URL}`,
+      };
+    }
+  }
+
+  return { isValid: true };
+};
+
+export const validateAiModel = (
+  model: string,
+  provider?: AIProviderType,
+  url?: string | null,
+): FieldValidationResult => {
+  const normalized = model.trim();
+  if (provider === "acp") return { isValid: true };
+  if (!normalized) return { isValid: false, error: "Model is required" };
+
+  if (provider === "custom" && isGeminiApiUrl(url) && normalized.startsWith("models/")) {
+    return {
+      isValid: false,
+      error: `For Gemini, use "${normalized.slice("models/".length)}" without the models/ prefix`,
+    };
+  }
+
+  return { isValid: true };
+};
+
+export const isAiApiKeyRequired = (preset: AiPresetConnectionInput): boolean => {
+  switch (preset.provider) {
+    case "openai":
+    case "anthropic":
+      return true;
+    case "custom":
+      return isGeminiApiUrl(preset.url);
+    // ACP agents authenticate via their own sign-in, never a pasted key, so a
+    // preset saves without one.
+    default:
+      return false;
+  }
+};
+
+export const validateAiPresetConnectionFields = (
+  preset: AiPresetConnectionInput,
+): Record<string, string> => {
+  const errors: Record<string, string> = {};
+  if (!preset.provider) return errors;
+
+  if (preset.provider === "custom" || preset.provider === "native-ollama") {
+    const urlValidation = validateAiProviderUrl(preset.url || "", preset.provider);
+    if (!urlValidation.isValid && urlValidation.error) errors.url = urlValidation.error;
+  }
+
+  const modelValidation = validateAiModel(
+    preset.model || "",
+    preset.provider,
+    preset.url,
+  );
+  if (!modelValidation.isValid && modelValidation.error) errors.model = modelValidation.error;
+
+  if (isAiApiKeyRequired(preset)) {
+    const keyValidation = validateApiKey(
+      preset.apiKey || "",
+      preset.provider!,
+      preset.url,
+    );
+    if (!keyValidation.isValid && keyValidation.error) errors.apiKey = keyValidation.error;
+  }
+
+  return errors;
+};
+
+export const aiPresetConnectionFingerprint = (
+  preset: AiPresetConnectionInput,
+): string =>
+  JSON.stringify([
+    preset.provider || "",
+    (preset.url || "").trim().replace(/\/+$/, ""),
+    (preset.model || "").trim(),
+    preset.apiKey || "",
+  ]);
+
+export const requiresAiPresetConnectionTest = (
+  provider?: AIProviderType,
+): boolean =>
+  provider === "openai" ||
+  provider === "anthropic" ||
+  provider === "custom" ||
+  provider === "native-ollama";
+
+export const shouldRequireAiPresetConnectionTest = (
+  current: AiPresetConnectionInput,
+  original?: AiPresetConnectionInput | null,
+  isDuplicating = false,
+): boolean =>
+  requiresAiPresetConnectionTest(current.provider) &&
+  (isDuplicating ||
+    !original ||
+    aiPresetConnectionFingerprint(current) !== aiPresetConnectionFingerprint(original));
+
+const findProviderErrorMessage = (value: unknown, depth = 0): string | null => {
+  if (depth > 4 || value == null) return null;
+  if (typeof value === "string") return value.trim() || null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const message = findProviderErrorMessage(item, depth + 1);
+      if (message) return message;
+    }
+    return null;
+  }
+  if (typeof value !== "object") return null;
+
+  const record = value as Record<string, unknown>;
+  for (const key of ["message", "detail", "error", "errors"]) {
+    const message = findProviderErrorMessage(record[key], depth + 1);
+    if (message) return message;
+  }
+  return null;
+};
+
+export const extractAiProviderErrorMessage = (
+  body: string,
+  fallback = "Request failed",
+): string => {
+  const trimmed = body.trim();
+  if (!trimmed) return fallback;
+  try {
+    return (findProviderErrorMessage(JSON.parse(trimmed)) || fallback).slice(0, 300);
+  } catch {
+    return trimmed.slice(0, 300);
+  }
+};
 
 // Field-specific validators
 export const validateField = (
@@ -198,6 +433,9 @@ export const sanitizeValue = (field: ExtendedSettingsKeys, value: any): any => {
     case "monitorIds":
     case "languages":
       return Array.isArray(value) ? value.filter(Boolean) : [];
+
+    case "includedUrls":
+      return Array.isArray(value) ? value : [];
       
     default:
       return value;
@@ -289,7 +527,11 @@ export const validateUrl = (url: string): FieldValidationResult => {
 };
 
 // API key validation
-export const validateApiKey = (apiKey: string, provider: AIProviderType): FieldValidationResult => {
+export const validateApiKey = (
+  apiKey: string,
+  provider: AIProviderType,
+  url?: string | null,
+): FieldValidationResult => {
   if (!apiKey.trim()) {
     return { isValid: false, error: "API key is required" };
   }
@@ -301,13 +543,18 @@ export const validateApiKey = (apiKey: string, provider: AIProviderType): FieldV
       }
       break;
     case "anthropic":
-    case "acp":
       if (!apiKey.startsWith("sk-ant-")) {
         return { isValid: false, error: "Anthropic API keys should start with 'sk-ant-'" };
       }
       break;
     case "custom":
       // No length check — local providers (e.g. Ollama) use short keys
+      if (isGeminiApiUrl(url) && !apiKey.startsWith("AIza")) {
+        return {
+          isValid: true,
+          warning: "Gemini API keys usually start with 'AIza'; the connection test will verify it",
+        };
+      }
       break;
   }
   

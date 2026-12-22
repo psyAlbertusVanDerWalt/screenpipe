@@ -5,6 +5,7 @@
 import { localFetch } from "@/lib/api";
 import type { Suggestion } from "@/lib/hooks/use-auto-suggestions";
 import type { ConnectionSetupSuggestion } from "@/components/chat/summary-cards";
+import { PRIORITY_CONNECTION_IDS } from "@/lib/constants/connections";
 
 const CONNECTION_SUGGESTION_LIMIT = 3;
 const VISIBLE_SUGGESTION_LIMIT = 2;
@@ -25,6 +26,41 @@ export type ConnectionListItem = ConnectedIntegration & {
   supports_oauth_instances?: boolean;
 };
 export type ActivityAppItem = { name: string; count: number; app_name?: string };
+type ComparableConnectionState = ConnectedIntegration &
+  Partial<
+    Pick<
+      ConnectionListItem,
+      | "connected"
+      | "mcp"
+      | "mcp_server_id"
+      | "is_oauth"
+      | "supports_oauth_instances"
+    >
+  >;
+
+export function connectionListsEqual(
+  left: ComparableConnectionState[],
+  right: ComparableConnectionState[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  return left.every((connection, index) => {
+    const candidate = right[index];
+    return (
+      connection.id === candidate.id &&
+      connection.name === candidate.name &&
+      connection.icon === candidate.icon &&
+      connection.category === candidate.category &&
+      connection.description === candidate.description &&
+      connection.connected === candidate.connected &&
+      connection.mcp === candidate.mcp &&
+      connection.mcp_server_id === candidate.mcp_server_id &&
+      connection.is_oauth === candidate.is_oauth &&
+      connection.supports_oauth_instances ===
+        candidate.supports_oauth_instances
+    );
+  });
+}
 
 export function normalizeConnectionForPlatform<T extends ConnectedIntegration>(connection: T, isWindows: boolean): T {
   if (isWindows && connection.id === "apple-calendar") {
@@ -299,15 +335,18 @@ export function buildConnectionSetupSuggestions(
   connections: ConnectionListItem[],
   appItems: ActivityAppItem[]
 ): ConnectionSetupSuggestion[] {
+  // Same priority as the settings suggested row: calendar and mail first, then
+  // the rest of the daily-context surface. Kept in one place so the two
+  // surfaces cannot drift apart.
   const fallbackConnectionOrder = [
+    ...PRIORITY_CONNECTION_IDS,
     "slack",
+    "obsidian",
+    "notion",
     "github",
     "github-issues",
     "linear",
-    "google-calendar",
-    "notion",
     "google-docs",
-    "obsidian",
     "jira",
   ];
 
@@ -347,7 +386,7 @@ export function buildConnectionSetupSuggestions(
   };
 
   return connections
-    .filter((connection) => !connection.connected && connection.id !== "owned-default")
+    .filter((connection) => !connection.connected)
     .map((connection) => {
       return {
         suggestion: {

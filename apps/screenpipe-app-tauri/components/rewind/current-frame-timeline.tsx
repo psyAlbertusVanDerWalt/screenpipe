@@ -4,7 +4,10 @@
 import { StreamTimeSeriesResponse } from "@/components/rewind/timeline";
 import React, { FC, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { useFrameContext } from "@/lib/hooks/use-frame-context";
-import { useFrameTextData } from "@/lib/hooks/use-frame-text-data";
+import {
+	type TextPosition,
+	useFrameTextData,
+} from "@/lib/hooks/use-frame-text-data";
 import { usePlatform } from "@/lib/hooks/use-platform";
 import { formatShortcutDisplay } from "@/lib/chat-utils";
 import { TextOverlay, extractUrlsFromText, isUrl, normalizeUrl } from "@/components/text-overlay";
@@ -15,15 +18,69 @@ import { useSettings } from "@/lib/hooks/use-settings";
 import { ImageOff, ChevronLeft, ChevronRight, Copy, ImageIcon, Link2, MessageCircle, Type } from "lucide-react";
 import { usePipes } from "@/lib/hooks/use-pipes";
 import { toast } from "@/components/ui/use-toast";
-import { useFrameLoading } from "@/components/rewind/hooks/use-frame-loading";
+import {
+	type FrameLoadSuccessDetails,
+	useFrameLoading,
+} from "@/components/rewind/hooks/use-frame-loading";
 import { useLiveText } from "@/components/rewind/hooks/use-live-text";
 import { useFrameActions } from "@/components/rewind/hooks/use-frame-actions";
 import { commands } from "@/lib/utils/tauri";
 import { selectTimelineDevice } from "@/lib/hooks/timeline-playback-navigation";
+import {
+	type SearchMatch,
+	useKeywordSearchStore,
+} from "@/lib/hooks/use-keyword-search-store";
+import { useGT } from "gt-react";
+
 
 export interface DetectedUrl {
 	normalized: string;
 	display: string;
+}
+
+export function timelineSearchHighlightPositions(
+	allTextPositions: TextPosition[],
+	searchHighlightActive: boolean,
+	activeSearchMatch: SearchMatch | undefined,
+	displayedFrameId: string | undefined,
+): TextPosition[] {
+	if (!searchHighlightActive) return allTextPositions;
+	if (!activeSearchMatch) return [];
+	if (
+		!displayedFrameId ||
+		Number(displayedFrameId) !== activeSearchMatch.frame_id
+	) {
+		return [];
+	}
+	return activeSearchMatch.text_positions;
+}
+
+export function selectTimelineDisplayDevice<
+	T extends { device_id: string; frame_id: string },
+>(
+	devices: readonly T[] | null | undefined,
+	selectedDeviceId: string | undefined,
+	searchHighlightActive: boolean,
+	highlightFrameId: number | null,
+): T | undefined {
+	if (!devices?.length) return undefined;
+
+	// Search navigation targets an exact frame. Prefer the device containing that
+	// frame even when Timeline was previously filtered to another monitor.
+	if (searchHighlightActive && highlightFrameId !== null) {
+		const highlightedDevice = devices.find(
+			(candidate) => Number(candidate.frame_id) === highlightFrameId,
+		);
+		if (highlightedDevice) return highlightedDevice;
+	}
+
+	const explicitDeviceSelected =
+		Boolean(selectedDeviceId) && selectedDeviceId !== "all";
+	if (explicitDeviceSelected) {
+		return selectTimelineDevice(devices, selectedDeviceId);
+	}
+
+	return devices[0];
 }
 
 interface CurrentFrameTimelineProps {
@@ -33,6 +90,7 @@ interface CurrentFrameTimelineProps {
 	canNavigateNext?: boolean;
 	onFrameUnavailable?: () => void;
 	onFrameLoadError?: () => void;
+	onFrameLoadSuccess?: (details: FrameLoadSuccessDetails) => void;
 	onUrlsDetected?: (urls: DetectedUrl[]) => void;
 	/** all unique device_ids seen in this session (e.g. ["monitor_1", "monitor_4"]) */
 	allDeviceIds?: string[];
@@ -61,22 +119,6 @@ interface CurrentFrameTimelineProps {
 }
 
 
-export const SkeletonLoader: FC = () => {
-	return (
-		<div className="absolute inset-0 w-full h-full bg-gray-900/50 overflow-hidden">
-			<div
-				className="w-full h-full bg-gradient-to-r from-gray-800/30 via-gray-600/30 to-gray-800/30 animate-shimmer"
-				style={{
-					backgroundSize: "200% 100%",
-					animation: "shimmer 1.5s infinite linear",
-				}}
-			/>
-		</div>
-	);
-};
-
-
-
 export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 	currentFrame,
 	onNavigate,
@@ -84,6 +126,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 	canNavigateNext = true,
 	onFrameUnavailable,
 	onFrameLoadError,
+	onFrameLoadSuccess,
 	onUrlsDetected,
 	allDeviceIds,
 	searchNavFrame,
@@ -98,29 +141,62 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 	playbackSpeed,
 	selectedDeviceId,
 }) => {
+
+  const ui = useGT();
 	const { isMac } = usePlatform();
 	const { settings } = useSettings();
 	const { templatePipes } = usePipes();
-	const { highlightTerms, dismissed: highlightDismissed, clear: clearHighlight } = useSearchHighlight();
+	const {
+		highlightTerms,
+		highlightFrameId,
+		dismissed: highlightDismissed,
+		clear: clearHighlight,
+	} = useSearchHighlight();
+	const activeSearchMatch = useKeywordSearchStore((state) =>
+		highlightFrameId
+			? state.searchResults.find(
+				(result) => result.frame_id === highlightFrameId,
+			)
+			: undefined,
+	);
 	const [contextMenuOpen, setContextMenuOpen] = useState(false);
 	const contextMenuPositionRef = useRef<{ x: number; y: number } | null>(null);
 
 	const videoRef = useRef<HTMLVideoElement>(null);
 
-	const device = selectTimelineDevice(currentFrame?.devices, selectedDeviceId);
+	const searchHighlightActive =
+		highlightTerms.length > 0 && !highlightDismissed;
+	const explicitDeviceSelected =
+		Boolean(selectedDeviceId) && selectedDeviceId !== "all";
+	const device = selectTimelineDisplayDevice(
+		currentFrame?.devices,
+		selectedDeviceId,
+		searchHighlightActive,
+		highlightFrameId,
+	);
+	const highlightedDeviceSelected =
+		!explicitDeviceSelected &&
+		searchHighlightActive &&
+		highlightFrameId !== null &&
+		Number(device?.frame_id) === highlightFrameId;
+	const restrictToDevice =
+		explicitDeviceSelected || highlightedDeviceSelected;
 	const displayFrame = useMemo<StreamTimeSeriesResponse>(() => {
-		if (!selectedDeviceId || selectedDeviceId === "all") return currentFrame;
+		if (!restrictToDevice) return currentFrame;
 		return { ...currentFrame, devices: device ? [device] : [] };
-	}, [currentFrame, device, selectedDeviceId]);
+	}, [currentFrame, device, restrictToDevice]);
 	const displayAdjacentFrames = useMemo(() => {
-		if (!adjacentFrames || !selectedDeviceId || selectedDeviceId === "all") {
+		if (!adjacentFrames || !restrictToDevice) {
 			return adjacentFrames;
 		}
 		return adjacentFrames.flatMap((frame) => {
-			const adjacentDevice = selectTimelineDevice(frame.devices, selectedDeviceId);
+			const adjacentDevice = selectTimelineDevice(
+				frame.devices,
+				device?.device_id,
+			);
 			return adjacentDevice ? [{ ...frame, devices: [adjacentDevice] }] : [];
 		});
-	}, [adjacentFrames, selectedDeviceId]);
+	}, [adjacentFrames, device?.device_id, restrictToDevice]);
 	const frameId = device?.frame_id;
 	const filePath = device?.metadata?.file_path?.trim() ?? "";
 	const frameText =
@@ -156,6 +232,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 		onSearchNavComplete,
 		onFrameUnavailable,
 		onFrameLoadError,
+		onFrameLoadSuccess,
 		videoRef,
 		isPlaying,
 		playbackSpeed,
@@ -198,6 +275,22 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 		}
 		return result;
 	}, [ocrTextPositions, frameContext, contextLoading]);
+
+	// Desktop search filters accessibility-source results before navigation. The
+	// remaining OCR results carry the exact pixel boxes selected by the store.
+	const searchHighlightPositions = useMemo(() => {
+		return timelineSearchHighlightPositions(
+			textPositions,
+			searchHighlightActive,
+			activeSearchMatch,
+			debouncedFrame?.frameId,
+		);
+	}, [
+		activeSearchMatch,
+		debouncedFrame?.frameId,
+		searchHighlightActive,
+		textPositions,
+	]);
 
 	// URL detection: prefer context URLs, fall back to OCR-extracted URLs
 	const detectedUrls = useMemo(() => {
@@ -264,6 +357,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 	// Cmd+C fallback: when no text is selected via the overlay (e.g. accessibility-only
 	// frames without OCR bounding boxes), copy all frame text to clipboard
 	useEffect(() => {
+
 		const el = containerRef.current;
 		if (!el) return;
 
@@ -284,7 +378,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 
 			e.preventDefault();
 			commands.copyTextToClipboard(text).catch(() => {});
-			toast({ title: "copied text", description: "all frame text copied to clipboard" });
+			toast({ title: ui("Copied text"), description: ui("All frame text copied to clipboard") });
 		};
 
 		el.addEventListener("keydown", handleKeyDown);
@@ -302,10 +396,12 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 
 	const { nativeLiveTextActive } = useLiveText({
 		debouncedFrame,
+		isFrameReady: !isLoading && !hasError,
 		renderedImageInfo,
 		isSnapshotFrame,
 		isSearchModalOpen,
 		highlightTerms,
+		highlightFrameId,
 		highlightDismissed,
 		isMac,
 		containerRef,
@@ -340,7 +436,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 								</div>
 							</div>
 							<div className="text-center space-y-3">
-								<h3 className="text-xl font-mono font-semibold text-foreground uppercase tracking-wide">
+								<h3 className="text-xl font-mono font-semibold text-foreground normal-case tracking-wide">
 									No Frame Selected
 								</h3>
 								<p className="text-sm font-mono text-muted-foreground leading-relaxed">
@@ -350,11 +446,11 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 							{onNavigate && (
 								<div className="mt-8 flex gap-2">
 									<button onClick={() => onNavigate("prev")} disabled={!canNavigatePrev}
-										className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-background hover:bg-accent disabled:opacity-30 disabled:cursor-not-allowed border border-border text-foreground text-sm font-mono uppercase transition-colors">
+										className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-background hover:bg-accent disabled:opacity-30 disabled:cursor-not-allowed border border-border text-foreground text-sm font-mono normal-case transition-colors">
 										<ChevronLeft className="w-4 h-4" /> Previous
 									</button>
 									<button onClick={() => onNavigate("next")} disabled={!canNavigateNext}
-										className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-background hover:bg-accent disabled:opacity-30 disabled:cursor-not-allowed border border-border text-foreground text-sm font-mono uppercase transition-colors">
+										className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-background hover:bg-accent disabled:opacity-30 disabled:cursor-not-allowed border border-border text-foreground text-sm font-mono normal-case transition-colors">
 										Next <ChevronRight className="w-4 h-4" />
 									</button>
 								</div>
@@ -378,7 +474,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 								<ImageOff className="h-6 w-6 text-white/75" />
 							</div>
 							<div className="min-w-0 space-y-2">
-								<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono uppercase tracking-wide text-white/45">
+								<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono normal-case tracking-wide text-white/45">
 									{frameTimeLabel && <span>{frameTimeLabel}</span>}
 									{appName && (
 										<>
@@ -387,11 +483,11 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 										</>
 									)}
 								</div>
-								<h3 className="text-lg font-mono font-semibold uppercase tracking-wide">
+								<h3 className="text-lg font-mono font-semibold normal-case tracking-wide">
 									Screenshot paused
 								</h3>
 								<p className="text-sm font-mono leading-relaxed text-white/65">
-									screenpipe saved activity for this moment, but no image was saved.
+									Screenpipe saved activity for this moment, but no image was saved.
 									This usually happens during low-battery or privacy pause modes.
 								</p>
 							</div>
@@ -402,9 +498,9 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 									type="button"
 									onClick={() => {
 										commands.copyTextToClipboard(frameText).catch(() => {});
-										toast({ title: "copied text", description: "frame text copied to clipboard" });
+										toast({ title: ui("Copied text"), description: ui("Frame text copied to clipboard") });
 									}}
-									className="flex items-center justify-center gap-2 border border-white/20 bg-white/10 px-3 py-2 text-xs font-mono uppercase tracking-wide text-white/80 transition-colors hover:bg-white/20"
+									className="flex items-center justify-center gap-2 border border-white/20 bg-white/10 px-3 py-2 text-xs font-mono normal-case tracking-wide text-white/80 transition-colors hover:bg-white/20"
 								>
 									<Copy className="h-3.5 w-3.5" />
 									Copy text
@@ -416,7 +512,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 										type="button"
 										onClick={() => onNavigate("prev")}
 										disabled={!canNavigatePrev}
-										className="flex items-center justify-center gap-2 border border-white/20 bg-white/10 px-3 py-2 text-xs font-mono uppercase tracking-wide text-white/80 transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-30"
+										className="flex items-center justify-center gap-2 border border-white/20 bg-white/10 px-3 py-2 text-xs font-mono normal-case tracking-wide text-white/80 transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-30"
 									>
 										<ChevronLeft className="h-3.5 w-3.5" />
 										Previous
@@ -425,7 +521,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 										type="button"
 										onClick={() => onNavigate("next")}
 										disabled={!canNavigateNext}
-										className="flex items-center justify-center gap-2 border border-white/20 bg-white/10 px-3 py-2 text-xs font-mono uppercase tracking-wide text-white/80 transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-30"
+										className="flex items-center justify-center gap-2 border border-white/20 bg-white/10 px-3 py-2 text-xs font-mono normal-case tracking-wide text-white/80 transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-30"
 									>
 										Next
 										<ChevronRight className="h-3.5 w-3.5" />
@@ -458,6 +554,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 				>
 					{/* Copy Selected Text — only when there's an active text selection */}
 					{(() => {
+
 						const sel = getSelectableLayerText()?.trim();
 						if (!sel) return null;
 						return (
@@ -468,13 +565,13 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 									const text = getSelectableLayerText()?.trim();
 									if (text) {
 										commands.copyTextToClipboard(text).catch(() => {});
-										toast({ title: "copied selection", description: "selected text copied to clipboard" });
+										toast({ title: ui("Copied selection"), description: ui("Selected text copied to clipboard") });
 									}
 									setContextMenuOpen(false);
 								}}
 							>
 								<Type className="w-4 h-4 shrink-0" />
-								<span className="flex-1 min-w-0 truncate">copy selected text</span>
+								<span className="flex-1 min-w-0 truncate">Copy selected text</span>
 							</button>
 						);
 					})()}
@@ -485,10 +582,10 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 							copyImage();
 							setContextMenuOpen(false);
 						}}
-						title="Copy frame image to clipboard"
+						title={ui("Copy frame image to clipboard")}
 					>
 						<ImageIcon className="w-4 h-4 shrink-0" />
-						<span className="flex-1 min-w-0 truncate">copy image</span>
+						<span className="flex-1 min-w-0 truncate">Copy image</span>
 						<span className="text-xs text-muted-foreground group-hover:text-background shrink-0 ml-auto">
 							{formatShortcutDisplay(isMac ? "Super+Shift+C" : "Control+Shift+C", isMac)}
 						</span>
@@ -502,7 +599,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 						}}
 					>
 						<Copy className="w-4 h-4 shrink-0" />
-						copy text
+						Copy text
 					</button>
 					<button
 						type="button"
@@ -511,10 +608,10 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 							copyDeeplinkAction();
 							setContextMenuOpen(false);
 						}}
-						title="Copy screenpipe://frame/N link"
+						title={ui("Copy screenpipe://frame/N link")}
 					>
 						<Link2 className="w-4 h-4 shrink-0" />
-						copy deeplink
+						Copy deeplink
 					</button>
 					<button
 						type="button"
@@ -525,13 +622,13 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 						}}
 					>
 						<MessageCircle className="w-4 h-4 shrink-0" />
-						ask about this frame
+						Ask about this frame
 					</button>
 					{templatePipes.length > 0 && (
 						<>
 							<div className="h-px bg-border/30 my-0.5" />
-							<div className="px-3 py-1 text-[10px] text-muted-foreground uppercase tracking-wider">
-								run scheduled task
+							<div className="px-3 py-1 text-[10px] text-muted-foreground normal-case tracking-wider">
+								Run scheduled task
 							</div>
 							{templatePipes.map((pipe) => (
 								<button
@@ -576,7 +673,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 					src={snapshotAssetUrl}
 					className="absolute inset-0 w-full h-full object-contain"
 					style={{ zIndex: 2 }}
-					alt="Current frame"
+					alt={ui("Current frame")}
 					draggable={false}
 				/>
 			)}
@@ -588,7 +685,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 					src={displayedFallbackUrl}
 					className="absolute inset-0 w-full h-full object-contain"
 					style={{ zIndex: 2 }}
-					alt="Current frame"
+					alt={ui("Current frame")}
 					draggable={false}
 				/>
 			)}
@@ -608,7 +705,7 @@ export const CurrentFrameTimeline: FC<CurrentFrameTimelineProps> = ({
 						height: renderedImageInfo.height,
 					}}>
 						<TextOverlay
-							textPositions={textPositions}
+							textPositions={searchHighlightPositions}
 							originalWidth={naturalDimensions.width}
 							originalHeight={naturalDimensions.height}
 							displayedWidth={renderedImageInfo.width}
