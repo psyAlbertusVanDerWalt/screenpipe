@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   APP_ENTITLEMENT_CLOCK_SKEW_MS,
   APP_ENTITLEMENT_MAX_STALE_MS,
+  E2E_FORCE_BILLING_GATE_KEY,
   getLocalPlanPolicy,
   getBusinessCapacityUpgrade,
   getDeviceLimitStatus,
@@ -43,6 +44,11 @@ function user(overrides: Record<string, any>) {
   } as any;
 }
 
+// LOCAL FORK: app access is open by default. Upstream's denial cases run with the
+// billing gate forced on.
+const forceBillingGate = () =>
+  window.localStorage.setItem(E2E_FORCE_BILLING_GATE_KEY, "1");
+
 describe("app entitlement", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -61,9 +67,74 @@ describe("app entitlement", () => {
   });
 
   afterEach(() => {
+    window.localStorage.removeItem(E2E_FORCE_BILLING_GATE_KEY);
     vi.useRealTimers();
     vi.unstubAllEnvs();
   });
+
+  it.each<[string, () => any]>([
+    ["signed out", () => null],
+    [
+      "stale paid plan",
+      () =>
+        user({
+          app_entitled: true,
+          entitlement: {
+            active: true,
+            plan: "standard",
+            checked_at: "2026-06-01T11:59:59.000Z",
+            features: { app: true },
+          },
+        }),
+    ],
+    [
+      "legacy cloud flag alone",
+      () => user({ cloud_subscribed: true, entitlement: null }),
+    ],
+    [
+      "legacy cloud denial",
+      () => normalizeAppUser({ id: "u", cloud_subscribed: false }, "token"),
+    ],
+    [
+      "revoked lifetime plan",
+      () =>
+        normalizeAppUser(
+          {
+            id: "u",
+            app_entitled: false,
+            cloud_subscribed: false,
+            entitlement: {
+              active: true,
+              plan: "lifetime",
+              source: "lifetime",
+              checked_at: NOW.toISOString(),
+              features: { app: true },
+            },
+          },
+          "token",
+        ),
+    ],
+    [
+      "explicit app denial",
+      () =>
+        normalizeAppUser(
+          {
+            id: "u",
+            app_entitled: false,
+            subscription_plan: "none",
+            cloud_subscribed: true,
+          },
+          "token",
+        ),
+    ],
+  ])(
+    "opens this fork's local app without making the account paid: %s",
+    (_name, account) => {
+      expect(hasAppEntitlement(account())).toBe(true);
+      expect(hasVerifiedPaidPlan(account())).toBe(false);
+      expect(hasCloudEntitlement(account())).toBe(false);
+    },
+  );
 
   it("maps capacity plans without upselling org or top-tier accounts", () => {
     expect(getBusinessCapacityUpgrade("pro")).toEqual({
@@ -98,6 +169,7 @@ describe("app entitlement", () => {
   });
 
   it("blocks stale cached app access", () => {
+    forceBillingGate();
     const staleUser = user({
       app_entitled: true,
       entitlement: {
@@ -247,6 +319,7 @@ describe("app entitlement", () => {
   });
 
   it("does not trust a stale legacy cloud_subscribed flag by itself", () => {
+    forceBillingGate();
     expect(
       hasAppEntitlement(user({ cloud_subscribed: true, entitlement: null })),
     ).toBe(false);
@@ -383,6 +456,7 @@ describe("app entitlement", () => {
   });
 
   it("normalizes an authenticated legacy cloud denial as verified free", () => {
+    forceBillingGate();
     const normalized = normalizeAppUser(
       {
         id: "user_legacy_free",
@@ -497,6 +571,7 @@ describe("app entitlement", () => {
   });
 
   it("keeps explicit server denial at 'none' even when the entitlement names a plan", () => {
+    forceBillingGate();
     const normalized = normalizeAppUser(
       {
         id: "user_revoked",
@@ -518,6 +593,7 @@ describe("app entitlement", () => {
   });
 
   it("does not let cloud_subscribed override explicit server app denial", () => {
+    forceBillingGate();
     const normalized = normalizeAppUser(
       {
         id: "user_free",
