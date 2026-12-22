@@ -19,12 +19,12 @@
 //! to ~5ms amortized over the entire batch.
 
 use chrono::{DateTime, Utc};
-use sqlx::migrate::MigrateDatabase;
 use sqlx::{Pool, Sqlite};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tracing::instrument::WithSubscriber;
 use tracing::{debug, error, info, warn};
 
 /// Maximum writes per batch. Caps transaction size to avoid holding
@@ -67,30 +67,19 @@ pub fn request_write_resume() {
 // The old loop retried the SAME pool 3× then dropped the batch forever, silently
 // losing writes until a manual restart (see reference_db_corruption_mmap). The
 // drain loop now escalates on consecutive fatal batches:
-//   * every `WRITE_POOL_REOPEN_EVERY` it reopens its own write pool in-process
-//     (cheap; drops poisoned write connections);
 //   * at `DEGRADED_AFTER` it flips `WriteQueueHealth::degraded` so the app can
 //     surface "recording degraded";
 //   * at `PERSISTENT_FAILURE_AFTER` it fires the `on_persistent_failure` hook
-//     once — the seam the app uses to restart the engine, the only thing that
-//     rebuilds the shared WAL-index + read pool (the real cure).
+//     through the owning lifecycle, which replaces every pool together.
+//     A queue-only replacement closes clones still held by direct writers,
+//     checkpoints and storage workers, stranding them on PoolClosed.
 
-/// Reopen the write pool every N consecutive fatal batches.
-const WRITE_POOL_REOPEN_EVERY: u64 = 5;
 /// Flip the queue to `degraded` after this many consecutive fatal batches.
 const DEGRADED_AFTER: u64 = 3;
-/// Fire the persistent-failure hook (engine restart) after this many consecutive
-/// fatal batches. Each fatal batch takes ~150ms+ (3 retries with backoff), so this
-/// is ~6s+ of uninterrupted total write failure — long enough to rule out a
-/// transient blip, short enough to bound data loss.
-///
-/// NOTE this count-based rule alone is far too slow in production: batches only
-/// form when writes ARRIVE, and under normal desktop load that's one batch every
-/// ~30s — 40 consecutive fatal batches is ~20 MINUTES of lost writes, not ~6s
-/// (2026-07-02 incident: 522 storm at 07:03Z, first hook fire 09:39Z). The
-/// wall-clock rule below is the real production trigger; this stays as the fast
-/// path for write-heavy bursts and for tests.
-const PERSISTENT_FAILURE_AFTER: u64 = 40;
+/// Request owner-controlled recovery at the former queue-only reopen threshold.
+/// Preserve the wall-clock trigger for sparse writes and the refire/healthy
+/// streak rules; contention has its own longer budget below.
+const PERSISTENT_FAILURE_AFTER: u64 = 5;
 /// Wall-clock escalation: fire the hook once a fatal run has spanned this long,
 /// regardless of how few batches formed in that window.
 const PERSISTENT_FAILURE_AFTER_WALL: Duration = Duration::from_secs(120);
@@ -106,6 +95,51 @@ const FATAL_RUN_CLEAR_AFTER: u64 = 3;
 /// engine restart did not cure the wedge), refire the hook at most this often so
 /// the app can escalate further instead of wedging silently forever.
 const PERSISTENT_FAILURE_REFIRE_EVERY: Duration = Duration::from_secs(600);
+
+// ── Sustained write-lock contention ──────────────────────────────────────
+//
+// Contention is normal: `compact()` (full VACUUM) and the RESTART checkpoint
+// legitimately hold the process-wide write coordinator for longer than a
+// batch's semaphore budget, and `db/maintenance.rs` documents that as "the
+// recording briefly pauses the UI warns about". So a contended batch must
+// NOT restart the engine.
+//
+// But a *permanently* held permit — a leaked `OwnedSemaphorePermit` from a
+// hung or aborted task — is indistinguishable from that, batch by batch, and
+// had no escape at all: `BatchOutcome::Contention` set `degraded` and nothing
+// else. Every batch then timed out forever with no reopen, no hook, no cure.
+//
+// These thresholds are deliberately far past any legitimate maintenance hold
+// so the hook only fires on a genuine wedge.
+
+/// Fire the persistent-failure hook after this many *consecutive* contended
+/// batches. Each one costs a full `write_semaphore` timeout, so 60 is already
+/// ~30 minutes of uninterrupted contention; this is the fast path for
+/// write-heavy load, not the primary trigger.
+const CONTENTION_PERSISTENT_AFTER: u64 = 60;
+/// The real trigger: a contention run that has spanned this long with no
+/// successful write in between.
+///
+/// Deliberately generous. `compact()` (full VACUUM) and `backup_to()`
+/// (VACUUM INTO) hold the coordinator for as long as it takes to rewrite a
+/// multi-GB capture database, and neither announces itself — they do not use
+/// `request_write_pause`, so the drain loop cannot tell them apart from a
+/// wedge. Restarting the engine mid-VACUUM would roll back the whole thing and
+/// waste the work, so the budget has to sit clearly beyond any plausible
+/// maintenance hold rather than merely beyond a typical one.
+///
+/// Thirty minutes without a single successful write is unambiguous: capture
+/// writes arrive continuously while recording, so a run this long is either a
+/// stuck coordinator or a maintenance operation that is itself a bug.
+///
+/// The better long-term fix is for the long maintenance paths to announce
+/// their hold (the `WRITE_PAUSED` seam already exists for sleep), at which
+/// point this can come down a lot.
+const CONTENTION_PERSISTENT_AFTER_WALL: Duration = Duration::from_secs(1_800);
+/// Require this many contended batches in the run before the wall-clock rule
+/// can fire, so a single slow checkpoint on an otherwise idle machine cannot
+/// request a restart.
+const CONTENTION_PERSISTENT_MIN_BATCHES: u64 = 5;
 
 /// Pure escalation state for a fatal run — decides when the persistent-failure
 /// hook fires. Extracted from the drain loop so the count/wall-clock/refire
@@ -135,6 +169,24 @@ impl FatalRunEscalation {
             persistent_after,
             wall: PERSISTENT_FAILURE_AFTER_WALL,
             min_fatals_for_wall: PERSISTENT_FAILURE_MIN_FATALS,
+            clear_after: FATAL_RUN_CLEAR_AFTER,
+            refire_every: PERSISTENT_FAILURE_REFIRE_EVERY,
+            run_started: None,
+            fatal_in_run: 0,
+            consecutive_fatal: 0,
+            healthy_streak: 0,
+            last_fire: None,
+        }
+    }
+
+    /// Same state machine, but with the much longer budgets a *contention* run
+    /// needs. Legitimate maintenance holds the write coordinator for a while;
+    /// only a genuinely stuck coordinator should ever reach the hook.
+    fn for_contention(persistent_after: u64, wall: Duration, min_batches_for_wall: u64) -> Self {
+        Self {
+            persistent_after,
+            wall,
+            min_fatals_for_wall: min_batches_for_wall,
             clear_after: FATAL_RUN_CLEAR_AFTER,
             refire_every: PERSISTENT_FAILURE_REFIRE_EVERY,
             run_started: None,
@@ -189,6 +241,55 @@ impl FatalRunEscalation {
     }
 }
 
+// ── What a failed write actually means ───────────────────────────────────
+//
+// Two completely different failures used to be reported with the same
+// fabricated `sqlx::Error::PoolTimedOut`, which `send_error_to_all` then
+// flattened into `Error::Protocol(String)`. Both reached callers — and
+// Sentry — as the single string "encountered unexpected or invalid data:
+// pool timed out while waiting for an open connection", so:
+//
+//   * SCREENPIPE-CLI-SQ conflated "another writer holds the lock" (expected
+//     during VACUUM, retry) with "the pool has no connections" (a real
+//     starvation fault) and could not be triaged;
+//   * no caller could branch on the cause, because the variant was gone.
+//
+// These messages are the stable contract. They are matched by the predicates
+// below rather than re-derived at each call site, so a wording change cannot
+// silently turn a retryable stall into a reported fault.
+
+/// A batch never obtained the process-wide SQLite write coordinator inside its
+/// budget: some other writer (a sibling batch, `compact()`, a checkpoint) still
+/// holds it. The write did not happen, but nothing is broken.
+pub const WRITE_LOCK_HELD_MESSAGE: &str =
+    "screenpipe write queue: another writer held the SQLite write lock past this batch's budget";
+
+/// A batch owned the write coordinator — so every ordinary writer was already
+/// excluded — and still could not check out a pooled connection. That is real
+/// pool starvation, not contention.
+pub const WRITE_POOL_STARVED_MESSAGE: &str =
+    "screenpipe write queue: no write-pool connection became available inside this batch's budget";
+
+/// True when the write failed only because another writer held the SQLite write
+/// lock. Expected during maintenance; retry rather than reporting a fault.
+pub fn is_write_lock_contention(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Protocol(msg) if msg == WRITE_LOCK_HELD_MESSAGE)
+}
+
+/// True when the write pool itself was starved of connections.
+pub fn is_write_pool_starved(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Protocol(msg) if msg == WRITE_POOL_STARVED_MESSAGE)
+        || matches!(error, sqlx::Error::PoolTimedOut)
+}
+
+/// True when the write is worth retrying: the database is healthy, this batch
+/// just lost a race for the write path. Callers use this to keep expected
+/// stalls out of their error paths (and out of Sentry) without also swallowing
+/// genuine faults.
+pub fn is_retryable_write_stall(error: &sqlx::Error) -> bool {
+    is_write_lock_contention(error) || is_write_pool_starved(error)
+}
+
 /// Outcome of draining one batch, used by the drain loop to drive recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchOutcome {
@@ -207,9 +308,9 @@ pub(crate) enum BatchOutcome {
 }
 
 #[derive(Clone, Copy)]
-struct BatchTimeouts {
-    write_semaphore: Duration,
-    write_pool: Duration,
+pub(crate) struct BatchTimeouts {
+    pub(crate) write_semaphore: Duration,
+    pub(crate) write_pool: Duration,
 }
 
 const BATCH_TIMEOUTS: BatchTimeouts = BatchTimeouts {
@@ -230,7 +331,6 @@ struct WriteQueueHealthInner {
     total_fatal_batches: std::sync::atomic::AtomicU64,
     consecutive_contention: std::sync::atomic::AtomicU64,
     total_contention_batches: std::sync::atomic::AtomicU64,
-    write_pool_reopens: std::sync::atomic::AtomicU64,
     persistent_failure_signals: std::sync::atomic::AtomicU64,
     /// Advances only after the escalation state observes the full healthy
     /// streak required to end a fatal run. A recovery hook snapshots this
@@ -275,9 +375,10 @@ impl WriteQueueHealth {
     pub fn consecutive_contention_batches(&self) -> u64 {
         self.inner.consecutive_contention.load(Ordering::SeqCst)
     }
-    /// How many times the write pool was reopened in-process.
+    /// Legacy health field retained for API compatibility. Recovery now goes
+    /// through the owner; this queue never replaces a shared pool independently.
     pub fn write_pool_reopens(&self) -> u64 {
-        self.inner.write_pool_reopens.load(Ordering::SeqCst)
+        0
     }
     /// How many times the persistent-failure hook fired (engine-restart requests).
     pub fn persistent_failure_signals(&self) -> u64 {
@@ -353,9 +454,6 @@ impl WriteQueueHealth {
         }
         first_for_manager
     }
-    fn note_reopen(&self) {
-        self.inner.write_pool_reopens.fetch_add(1, Ordering::SeqCst);
-    }
     fn note_persistent_signal(&self) {
         self.inner
             .persistent_failure_signals
@@ -368,33 +466,44 @@ impl WriteQueueHealth {
     }
 }
 
-/// Hook invoked once when writes have failed persistently — the seam the app uses
-/// to restart the engine (rebuilding every pool + the shared WAL-index).
+/// Why the database layer needs the owning process to rebuild every live pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DatabaseRestartReason {
+    PersistentWriteFailure,
+    SqliteHardFault,
+}
+
+/// Hook used by the database layer to ask its owner for a full lifecycle
+/// restart (rebuilding every pool + the shared WAL-index).
+pub type DatabaseRestartHook = Arc<dyn Fn(DatabaseRestartReason) + Send + Sync>;
+
+/// Legacy write-wedge hook retained for source compatibility. New owners should
+/// install a [`DatabaseRestartHook`] so they can observe every restart reason.
 pub type PersistentFailureHook = Arc<dyn Fn() + Send + Sync>;
 
 /// A slot the app fills (after `DatabaseManager` is built) with the
 /// persistent-failure hook. Shared so the drain loop reads whatever the app
 /// last set; empty until wired.
 pub(crate) struct PersistentFailureState {
-    hook: std::sync::Mutex<Option<PersistentFailureHook>>,
+    hook: std::sync::Mutex<Option<DatabaseRestartHook>>,
     hard_fault_signaled: AtomicBool,
 }
 
 pub(crate) type PersistentFailureSlot = Arc<PersistentFailureState>;
 
 impl PersistentFailureState {
-    pub(crate) fn hook(&self) -> Option<PersistentFailureHook> {
+    pub(crate) fn hook(&self) -> Option<DatabaseRestartHook> {
         self.hook.lock().unwrap().clone()
     }
 
-    pub(crate) fn set_hook(&self, hook: PersistentFailureHook) {
+    pub(crate) fn set_hook(&self, hook: DatabaseRestartHook) {
         *self.hook.lock().unwrap() = Some(hook);
     }
 
     /// Return the installed hook exactly once for a hard-fault generation.
     /// If no hook is installed yet, leave the gate open so late app wiring can
     /// deliver the already-observed startup fault.
-    pub(crate) fn take_hard_fault_hook(&self) -> Option<PersistentFailureHook> {
+    pub(crate) fn take_hard_fault_hook(&self) -> Option<DatabaseRestartHook> {
         let hook = self.hook()?;
         self.hard_fault_signaled
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -403,9 +512,7 @@ impl PersistentFailureState {
     }
 }
 
-pub(crate) fn persistent_failure_slot(
-    hook: Option<PersistentFailureHook>,
-) -> PersistentFailureSlot {
+pub(crate) fn persistent_failure_slot(hook: Option<DatabaseRestartHook>) -> PersistentFailureSlot {
     Arc::new(PersistentFailureState {
         hook: std::sync::Mutex::new(hook),
         hard_fault_signaled: AtomicBool::new(false),
@@ -426,55 +533,27 @@ pub(crate) fn capture_pool_options() -> sqlx::sqlite::SqlitePoolOptions {
         .max_lifetime(None)
 }
 
-/// Rebuilds the write pool from the same options used at startup, so the drain
-/// loop can drop poisoned connections in-process without a full restart.
-#[derive(Clone)]
-pub(crate) struct WritePoolRebuilder {
-    options: sqlx::sqlite::SqliteConnectOptions,
-    max_connections: u32,
-    min_connections: u32,
-    acquire_timeout: Duration,
-}
-
-impl WritePoolRebuilder {
-    pub(crate) fn new(
-        options: sqlx::sqlite::SqliteConnectOptions,
-        max_connections: u32,
-        min_connections: u32,
-        acquire_timeout: Duration,
-    ) -> Self {
-        Self {
-            options,
-            max_connections,
-            min_connections,
-            acquire_timeout,
-        }
-    }
-    async fn rebuild(&self) -> Result<Pool<Sqlite>, sqlx::Error> {
-        capture_pool_options()
-            .max_connections(self.max_connections)
-            .min_connections(self.min_connections)
-            .acquire_timeout(self.acquire_timeout)
-            .connect_with(self.options.clone())
-            .await
-    }
-}
-
-/// Optional recovery wiring for the drain loop. `Default` keeps the production
-/// thresholds and disables the rebuilder/hook (used by `spawn_write_drain` and the
-/// existing tests — behaviour unchanged).
+/// Recovery wiring for the drain loop. The lifecycle owner rebuilds all pools;
+/// this queue only reports failures and requests that transition.
 pub(crate) struct WriteDrainOpts {
-    pub rebuilder: Option<WritePoolRebuilder>,
+    pub admission_gate: Option<Arc<tokio::sync::Mutex<()>>>,
     pub on_persistent_failure: PersistentFailureSlot,
     pub health: WriteQueueHealth,
-    /// Reopen the write pool every N consecutive fatal batches.
-    pub reopen_every: u64,
     /// Flip `degraded` after this many consecutive fatal batches.
     pub degraded_after: u64,
     /// Fire the persistent-failure hook after this many consecutive fatal batches.
     pub persistent_after: u64,
+    /// Fire the persistent-failure hook after this many consecutive *contended*
+    /// batches, or once a contention run has spanned `contention_wall` with at
+    /// least `contention_min_batches` batches. Injectable so the stuck-coordinator
+    /// escape can be tested without waiting out the production budget.
+    pub contention_persistent_after: u64,
+    pub contention_wall: Duration,
+    pub contention_min_batches: u64,
+    /// Per-batch acquisition budgets. Injectable for the same reason.
+    pub batch_timeouts: BatchTimeouts,
     /// Cancelled on `DatabaseManager::close()`. The drain loop exits and closes
-    /// its current write pool (which may be a rebuilt one only it holds) so no
+    /// its shared write pool so no
     /// SQLite connection survives teardown.
     pub shutdown: tokio_util::sync::CancellationToken,
 }
@@ -482,12 +561,15 @@ pub(crate) struct WriteDrainOpts {
 impl Default for WriteDrainOpts {
     fn default() -> Self {
         Self {
-            rebuilder: None,
+            admission_gate: None,
             on_persistent_failure: persistent_failure_slot(None),
             health: WriteQueueHealth::default(),
-            reopen_every: WRITE_POOL_REOPEN_EVERY,
             degraded_after: DEGRADED_AFTER,
             persistent_after: PERSISTENT_FAILURE_AFTER,
+            contention_persistent_after: CONTENTION_PERSISTENT_AFTER,
+            contention_wall: CONTENTION_PERSISTENT_AFTER_WALL,
+            contention_min_batches: CONTENTION_PERSISTENT_MIN_BATCHES,
+            batch_timeouts: BATCH_TIMEOUTS,
             shutdown: tokio_util::sync::CancellationToken::new(),
         }
     }
@@ -709,6 +791,7 @@ pub(crate) enum WriteOp {
     /// INSERT...RETURNING id queries that element insertion requires.
     InsertDeferredElements {
         frame_id: i64,
+        expected_generation: Option<i64>,
         ocr_text_json: Option<String>,
         accessibility_tree_json: Option<String>,
     },
@@ -853,8 +936,8 @@ pub(crate) fn spawn_write_drain(
     )
 }
 
-/// Like [`spawn_write_drain`] but with recovery wiring (in-process write-pool
-/// rebuild + persistent-failure hook + shared health). The caller keeps a clone
+/// Like [`spawn_write_drain`] but with owner-controlled recovery and shared
+/// health. The caller keeps a clone
 /// of `opts.health` to observe degradation.
 pub(crate) fn spawn_write_drain_with(
     write_pool: Pool<Sqlite>,
@@ -864,30 +947,40 @@ pub(crate) fn spawn_write_drain_with(
 ) -> WriteQueue {
     let (tx, rx) = mpsc::channel::<PendingWrite>(CHANNEL_CAPACITY);
 
-    tokio::spawn(drain_loop(rx, write_pool, write_semaphore, db_path, opts));
+    tokio::spawn(
+        drain_loop(rx, write_pool, write_semaphore, db_path, opts).with_current_subscriber(),
+    );
 
     WriteQueue { tx }
 }
 
 async fn drain_loop(
     mut rx: mpsc::Receiver<PendingWrite>,
-    mut write_pool: Pool<Sqlite>,
+    write_pool: Pool<Sqlite>,
     write_semaphore: Arc<Semaphore>,
     db_path: Arc<str>,
     opts: WriteDrainOpts,
 ) {
     let WriteDrainOpts {
-        rebuilder,
+        admission_gate,
         on_persistent_failure,
         health,
-        reopen_every,
         degraded_after,
         persistent_after,
+        contention_persistent_after,
+        contention_wall,
+        contention_min_batches,
+        batch_timeouts,
         shutdown,
     } = opts;
     let mut batch: Vec<PendingWrite> = Vec::with_capacity(MAX_BATCH_SIZE);
     // Count + wall-clock + refire escalation rules (see FatalRunEscalation).
     let mut escalation = FatalRunEscalation::new(persistent_after);
+    let mut contention_escalation = FatalRunEscalation::for_contention(
+        contention_persistent_after,
+        contention_wall,
+        contention_min_batches,
+    );
 
     loop {
         // Block until at least one write arrives, then take up to MAX_BATCH_SIZE
@@ -897,9 +990,7 @@ async fn drain_loop(
         let n = tokio::select! {
             n = rx.recv_many(&mut batch, MAX_BATCH_SIZE) => n,
             // DatabaseManager::close(): exit WITHOUT flushing — the pools are
-            // being closed right now, and this loop may hold a rebuilt pool
-            // only it can close. Leaked-writer data loss is bounded by the
-            // caller having already decided to tear the engine down.
+            // being closed right now by their authoritative lifecycle owner.
             _ = shutdown.cancelled() => {
                 write_pool.close().await;
                 debug!("write_queue: drain loop shut down via close token");
@@ -935,13 +1026,14 @@ async fn drain_loop(
         }
 
         debug!("write_queue: draining batch of {} writes", batch.len());
-        let outcome = execute_batch(
+        let outcome = execute_batch_with_gate(
             &write_pool,
             &write_semaphore,
             &mut batch,
             &db_path,
             &health,
-            BATCH_TIMEOUTS,
+            batch_timeouts,
+            admission_gate.as_ref(),
         )
         .await;
         batch.clear();
@@ -955,12 +1047,15 @@ async fn drain_loop(
                     );
                 }
                 health.record_success();
+                contention_escalation.on_healthy();
                 if escalation.on_healthy() {
                     health.note_fatal_run_recovered();
                     info!("write_queue: fatal run cleared");
                 }
             }
             BatchOutcome::Contention => {
+                let now = std::time::Instant::now();
+                let fire_hook = contention_escalation.on_fatal(now);
                 let consecutive_contention = health.record_contention();
                 warn!(
                     "write_queue: SQLite write contention exceeded the retry budget ({} consecutive batch(es))",
@@ -972,6 +1067,26 @@ async fn drain_loop(
                 // SQLite writer, but this must surface immediately and recover
                 // only after a later successful batch.
                 health.set_degraded();
+
+                // A held permit that never comes back is a permanent wedge:
+                // every batch times out, `degraded` is already set, and there
+                // was no further escape — no reopen (correctly, it cannot help)
+                // and no restart request. Restarting the engine drops the
+                // leaked permit with the process, so it IS the cure here, but
+                // only once the run has clearly outlived legitimate maintenance
+                // (see CONTENTION_PERSISTENT_AFTER_WALL).
+                if fire_hook {
+                    health.note_persistent_signal();
+                    error!(
+                        "write_queue: SQLite write lock held by another writer for {:?} across {} batch(es) — requesting engine restart to clear the stuck coordinator",
+                        contention_escalation.run_elapsed(now),
+                        contention_escalation.fatal_in_run
+                    );
+                    let hook = on_persistent_failure.hook();
+                    if let Some(hook) = hook {
+                        hook(DatabaseRestartReason::PersistentWriteFailure);
+                    }
+                }
             }
             BatchOutcome::FatalConnection => {
                 let now = std::time::Instant::now();
@@ -979,52 +1094,26 @@ async fn drain_loop(
                 let consecutive_fatal = health.record_fatal();
                 debug_assert_eq!(consecutive_fatal, escalation.consecutive_fatal);
 
-                // Tier 2: reopen our write pool in-process every N fatal batches.
-                // Drops poisoned write connections without a full restart. Cheap
-                // (~ms) and idempotent; retried periodically until writes recover.
-                if reopen_every != 0 && consecutive_fatal.is_multiple_of(reopen_every) {
-                    if let Some(rb) = &rebuilder {
-                        match rb.rebuild().await {
-                            Ok(new_pool) => {
-                                let old = std::mem::replace(&mut write_pool, new_pool);
-                                old.close().await;
-                                health.note_reopen();
-                                warn!(
-                                    "write_queue: reopened write pool after {} consecutive fatal I/O batches",
-                                    consecutive_fatal
-                                );
-                            }
-                            Err(e) => {
-                                warn!("write_queue: write pool reopen failed (will retry): {}", e)
-                            }
-                        }
-                    }
-                }
-
-                // Tier 3a: surface degradation early so the app/health route reports it.
+                // Surface degradation early so the app/health route reports it.
                 if consecutive_fatal >= degraded_after {
                     health.set_degraded();
                 }
 
-                // Tier 3b: fire the engine-restart hook. A restart is the only thing
-                // that rebuilds the shared WAL-index + read pool — the cure for a
-                // process-wide desync that an in-process reopen can't fix. Two
-                // triggers (see FatalRunEscalation): the count rule (fast under
-                // write-heavy load) and the wall-clock rule (batches arrive ~every
-                // 30s on an idle desktop, so counting alone takes ~20 min to
-                // notice). Refires at most every PERSISTENT_FAILURE_REFIRE_EVERY
-                // while the same run persists, so a restart that did NOT cure the
-                // wedge gets escalated again instead of wedging silently forever.
+                // Recovery must replace every pool through its lifecycle owner.
+                // Closing only the queue's clone permanently closes direct writers
+                // and background capabilities while a private replacement can
+                // falsely report successful capture. Keep one shared generation
+                // until the existing owner-controlled shutdown/reopen completes.
                 if fire_hook {
                     health.note_persistent_signal();
                     error!(
-                        "write_queue: persistent write failure ({} fatal batches over {:?}) — requesting engine restart to rebuild all pools + WAL-index",
+                        "write_queue: persistent write failure ({} fatal batches over {:?}) — requesting owner-controlled restart; shared pools retained until shutdown",
                         escalation.fatal_in_run,
                         escalation.run_elapsed(now)
                     );
                     let hook = on_persistent_failure.hook();
                     if let Some(hook) = hook {
-                        hook();
+                        hook(DatabaseRestartReason::PersistentWriteFailure);
                     }
                 }
             }
@@ -1049,7 +1138,7 @@ async fn drain_loop(
                 shutdown.cancel();
                 let hook = on_persistent_failure.take_hard_fault_hook();
                 if let Some(hook) = hook {
-                    hook();
+                    hook(DatabaseRestartReason::SqliteHardFault);
                 }
                 write_pool.close().await;
                 return;
@@ -1065,13 +1154,14 @@ async fn drain_loop(
             "write_queue: shutdown — flushing {} remaining writes",
             tail_batch.len()
         );
-        let _ = execute_batch(
+        let _ = execute_batch_with_gate(
             &write_pool,
             &write_semaphore,
             &mut tail_batch,
             &db_path,
             &health,
-            BATCH_TIMEOUTS,
+            batch_timeouts,
+            admission_gate.as_ref(),
         )
         .await;
         tail_batch.clear();
@@ -1079,6 +1169,7 @@ async fn drain_loop(
     debug!("write_queue: drain loop exited");
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn execute_batch(
     write_pool: &Pool<Sqlite>,
     write_semaphore: &Arc<Semaphore>,
@@ -1086,6 +1177,27 @@ async fn execute_batch(
     db_path: &str,
     health: &WriteQueueHealth,
     timeouts: BatchTimeouts,
+) -> BatchOutcome {
+    execute_batch_with_gate(
+        write_pool,
+        write_semaphore,
+        batch,
+        db_path,
+        health,
+        timeouts,
+        None,
+    )
+    .await
+}
+
+async fn execute_batch_with_gate(
+    write_pool: &Pool<Sqlite>,
+    write_semaphore: &Arc<Semaphore>,
+    batch: &mut Vec<PendingWrite>,
+    db_path: &str,
+    health: &WriteQueueHealth,
+    timeouts: BatchTimeouts,
+    admission_gate: Option<&Arc<tokio::sync::Mutex<()>>>,
 ) -> BatchOutcome {
     // Acquire write semaphore once for the entire batch
     let _permit: OwnedSemaphorePermit = match tokio::time::timeout(
@@ -1102,12 +1214,23 @@ async fn execute_batch(
         }
         Err(_) => {
             warn!("write_queue: semaphore acquisition timed out for batch");
-            send_error_to_all(batch, sqlx::Error::PoolTimedOut);
+            // Say what actually happened. This is NOT a pool timeout: the pool
+            // was never consulted. Reporting it as one made CLI-SQ impossible
+            // to tell apart from genuine starvation below.
+            send_error_to_all(
+                batch,
+                sqlx::Error::Protocol(WRITE_LOCK_HELD_MESSAGE.to_string()),
+            );
             // Another serialized writer still owns admission. Rebuilding the
             // pool cannot release that owner, but calling this healthy clears
             // degradation and suppresses the sustained-contention signal.
             return BatchOutcome::Contention;
         }
+    };
+
+    let _admission = match admission_gate {
+        Some(gate) => Some(Arc::clone(gate).lock_owned().await),
+        None => None,
     };
 
     // Acquire connection and BEGIN IMMEDIATE with retry logic
@@ -1151,6 +1274,7 @@ async fn execute_batch(
                     continue;
                 }
                 let fatal = should_recycle_sqlite_connection(&e);
+                warn!(error = %e, "write_queue: write pool acquisition failed");
                 send_error_to_all(batch, e);
                 return if fatal {
                     BatchOutcome::FatalConnection
@@ -1159,10 +1283,18 @@ async fn execute_batch(
                 };
             }
             Err(_) => {
-                send_error_to_all(batch, sqlx::Error::PoolTimedOut);
+                warn!(
+                    pool_size = write_pool.size(),
+                    idle_connections = write_pool.num_idle(),
+                    "write_queue: write pool acquisition timed out while holding the SQLite write coordinator"
+                );
+                send_error_to_all(
+                    batch,
+                    sqlx::Error::Protocol(WRITE_POOL_STARVED_MESSAGE.to_string()),
+                );
                 // We already own the single write coordinator, so every normal
                 // writer is excluded. Exhausting the connection wait here means
-                // the pool itself is starved; drive the existing reopen/restart
+                // the pool itself is starved; drive owner-controlled restart
                 // recovery instead of incorrectly resetting health.
                 return BatchOutcome::FatalConnection;
             }
@@ -1295,7 +1427,7 @@ async fn execute_batch(
             // per-attempt ROLLBACK didn't clear within the budget. Treating it
             // as Healthy would leave the wedge in place (writes silently fail,
             // SCREENPIPE-CLI-RC) — escalate to FatalConnection so the drain
-            // loop's pool reopen recovers it, same as for IOERR/CANTOPEN.
+            // owner can recover every writer together.
             let hard_fault = is_hard_fault(&e);
             let contention = is_busy_error(&e);
             let fatal = should_recycle_sqlite_connection(&e) || is_nested_transaction_error(&e);
@@ -1694,9 +1826,29 @@ async fn execute_single_write(
 
         WriteOp::InsertDeferredElements {
             frame_id,
+            expected_generation,
             ocr_text_json,
             accessibility_tree_json,
         } => {
+            let authoritative;
+            let (ocr_text_json, accessibility_tree_json) = if let Some(generation) =
+                expected_generation
+            {
+                authoritative = sqlx::query_as::<_,(String,Option<String>,Option<String>)>("SELECT p.state,f.text_json,f.accessibility_tree_json FROM frames f JOIN frame_payloads p ON p.frame_id=f.id WHERE f.id=? AND p.generation=?")
+                    .bind(frame_id).bind(generation).fetch_optional(&mut **conn).await?;
+                let Some((state, ocr, tree)) = authoritative.as_ref() else {
+                    return Ok(WriteResult::Unit);
+                };
+                // Sealing preserves this generation's bytes. Its queued
+                // inputs remain valid while the catalog names that generation.
+                if state == "sealed" {
+                    (ocr_text_json, accessibility_tree_json)
+                } else {
+                    (ocr, tree)
+                }
+            } else {
+                (ocr_text_json, accessibility_tree_json)
+            };
             if let Some(ref text_json) = ocr_text_json {
                 if !text_json.is_empty() {
                     crate::db::DatabaseManager::insert_ocr_elements(conn, *frame_id, text_json)
@@ -1777,11 +1929,20 @@ async fn execute_single_write(
             // FrameLinker emits UPDATEs after pairing a trigger event with
             // the frame it caused us to capture. `frame_id IS NULL` guards
             // against accidental clobber if a duplicate update is enqueued.
-            sqlx::query("UPDATE ui_events SET frame_id = ?1 WHERE id = ?2 AND frame_id IS NULL")
-                .bind(frame_id)
-                .bind(row_id)
-                .execute(&mut **conn)
-                .await?;
+            // A delayed scroll capture may belong to a newer window/page.
+            // Validate persisted identity in the existing writer transaction.
+            sqlx::query(
+                "UPDATE ui_events SET frame_id = ?1 WHERE id = ?2 AND frame_id IS NULL
+                 AND EXISTS (SELECT 1 FROM frames f WHERE f.id = ?1
+                   AND NULLIF(ui_events.app_name, '') = NULLIF(f.app_name, '')
+                   AND NULLIF(ui_events.window_title, '') = NULLIF(f.window_name, '')
+                   AND (NULLIF(ui_events.browser_url, '') IS NULL
+                        OR ui_events.browser_url = NULLIF(f.browser_url, '')))",
+            )
+            .bind(frame_id)
+            .bind(row_id)
+            .execute(&mut **conn)
+            .await?;
             Ok(WriteResult::Unit)
         }
 
@@ -2088,8 +2249,11 @@ async fn execute_single_write(
                 .iter()
                 .map(|(id, pos)| format!("WHEN {} THEN {}", id, pos))
                 .collect();
+            // Keep all bindings anonymous. SQLx counts anonymous parameters
+            // separately from numbered ones: mixing ?1 with ? reuses chunk_id
+            // as the first frame ID and omits the final frame in the batch.
             let sql = format!(
-                "UPDATE frames SET video_chunk_id = ?1, offset_index = CASE id {} ELSE offset_index END, snapshot_path = NULL WHERE id IN ({}) AND snapshot_path IS NOT NULL",
+                "UPDATE frames SET video_chunk_id = ?, offset_index = CASE id {} ELSE offset_index END, snapshot_path = NULL WHERE id IN ({}) AND snapshot_path IS NOT NULL",
                 case_clauses.join(" "), placeholders.join(",")
             );
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(chunk_id);
@@ -2282,13 +2446,41 @@ async fn insert_ui_event_row(
     Ok(result.last_insert_rowid())
 }
 
+/// Fail every caller in `batch` with `error`.
+///
+/// The variant is preserved for the transport-level unit variants so callers
+/// can still `matches!` on them — flattening *everything* into
+/// `Error::Protocol(String)` is what made every write failure look alike to
+/// every caller. `Error::Database` and friends are not `Clone`, so those keep
+/// the existing stringified `Protocol` form, which is all issue #7331781144
+/// asked for (the original *message* must survive, unmasked).
 fn send_error_to_all(batch: &mut Vec<PendingWrite>, error: sqlx::Error) {
     let err_str = error.to_string();
     for pw in batch.drain(..) {
-        let _ = pw.respond.send(Err(sqlx::Error::Protocol(err_str.clone())));
+        let cloned = match &error {
+            sqlx::Error::PoolTimedOut => sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed => sqlx::Error::PoolClosed,
+            sqlx::Error::WorkerCrashed => sqlx::Error::WorkerCrashed,
+            // Already a Protocol error: re-wrapping stacks another
+            // "encountered unexpected or invalid data: " prefix onto the
+            // message and breaks exact-message classification.
+            sqlx::Error::Protocol(msg) => sqlx::Error::Protocol(msg.clone()),
+            _ => sqlx::Error::Protocol(err_str.clone()),
+        };
+        let _ = pw.respond.send(Err(cloned));
     }
-    // Log the original error that caused the batch failure
-    error!("write_queue: batch failed: {}", error);
+    // Log the original error that caused the batch failure. Contention is an
+    // expected stall, not a fault: logging it at error! made every VACUUM and
+    // checkpoint raise a Sentry issue (SCREENPIPE-CLI-SQ). The drain loop still
+    // counts it and escalates a sustained run.
+    if is_write_lock_contention(&error) {
+        warn!(
+            "write_queue: batch stalled behind another writer: {}",
+            error
+        );
+    } else {
+        error!("write_queue: batch failed: {}", error);
+    }
 }
 
 /// Lowercased-message check shared with `is_connection_error`. Pulled
@@ -2420,16 +2612,31 @@ async fn ensure_db_openable(db_path: &str) -> bool {
         Some(p) if !p.as_os_str().is_empty() && !p.exists() => return false,
         _ => {}
     }
-    let connection_string = format!("sqlite:{}", db_path);
-    // create_database opens with create_if_missing(true) then closes; it is a
-    // no-op (does not truncate) if the file already exists.
-    match sqlx::Sqlite::create_database(&connection_string).await {
+    let path = std::path::Path::new(db_path);
+    if path.exists() {
+        return true;
+    }
+
+    // Opening an existing live database through SQLite's default VFS can
+    // release macOS unix-excl's process-wide POSIX lock while its pooled
+    // handles still believe the lock is held. Only create a genuinely missing
+    // file here; the rebuilt capture pool performs the first SQLite open with
+    // the recorder's configured VFS.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
         Ok(_) => {
             warn!("db: recreated empty database file {}", db_path);
             true
         }
-        Err(e) => {
-            warn!("db: failed to recreate database file {}: {}", db_path, e);
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(error) => {
+            warn!(
+                "db: failed to recreate database file {}: {}",
+                db_path, error
+            );
             false
         }
     }
@@ -2440,12 +2647,72 @@ async fn ensure_db_openable(db_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::migrate::MigrateDatabase;
+
+    #[tokio::test]
+    async fn deferred_elements_survive_sealing_and_retire_after_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let db =
+            crate::DatabaseManager::new_hybrid(root.path(), Default::default(), Default::default())
+                .await
+                .unwrap();
+        let json = serde_json::json!([{
+            "block_num":"0","conf":"95","page_num":"0","left":"0.2","height":"0.1",
+            "level":"0","text":"original word","par_num":"0","top":"0.3","word_num":"0","width":"0.4","line_num":"0"
+        }]).to_string();
+        for id in [1, 2] {
+            let mut tx = db.begin_immediate_with_retry().await.unwrap();
+            sqlx::query("INSERT INTO frames(id,timestamp,full_text,text_json) VALUES(?,'2026-09-11T12:00:00Z','original word',?)")
+                .bind(id).bind(&json).execute(&mut **tx.conn()).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        db.seal_frame_payloads().await.unwrap();
+        let mut replacement = db
+            .frame_payloads(&[2], crate::storage::Projection::All)
+            .await
+            .unwrap()
+            .remove(&2)
+            .unwrap();
+        replacement.full_text = Some("changed".into());
+        replacement.text_json = Some("[]".into());
+        assert!(db
+            .replace_frame_payload(&replacement, "", 0, None, None)
+            .await
+            .unwrap());
+        for id in [1, 2] {
+            let mut tx = db.begin_immediate_with_retry().await.unwrap();
+            execute_single_write(
+                &WriteOp::InsertDeferredElements {
+                    frame_id: id,
+                    expected_generation: Some(1),
+                    ocr_text_json: Some(json.clone()),
+                    accessibility_tree_json: None,
+                },
+                tx.conn(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT frame_id,text FROM elements ORDER BY frame_id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, vec![(1, "original word".into())]);
+        db.close().await;
+    }
 
     #[test]
     fn capture_pool_connections_live_until_authoritative_shutdown() {
-        let options = capture_pool_options();
-        assert_eq!(options.get_idle_timeout(), None);
-        assert_eq!(options.get_max_lifetime(), None);
+        for options in [
+            capture_pool_options(),
+            crate::storage::bulk::pool_options(None, true),
+            crate::storage::bulk::pool_options(None, false),
+        ] {
+            assert_eq!(options.get_idle_timeout(), None);
+            assert_eq!(options.get_max_lifetime(), None);
+        }
     }
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -2453,6 +2720,179 @@ mod tests {
 
     fn esc() -> FatalRunEscalation {
         FatalRunEscalation::new(PERSISTENT_FAILURE_AFTER)
+    }
+
+    fn contention_esc() -> FatalRunEscalation {
+        FatalRunEscalation::for_contention(
+            CONTENTION_PERSISTENT_AFTER,
+            CONTENTION_PERSISTENT_AFTER_WALL,
+            CONTENTION_PERSISTENT_MIN_BATCHES,
+        )
+    }
+
+    /// A permanently held write coordinator used to be unrecoverable: the
+    /// `Contention` arm set `degraded` and stopped there — no pool reopen
+    /// (correctly, it cannot help) and no restart request. Every subsequent
+    /// batch timed out forever. A restart drops the leaked permit with the
+    /// process, so the hook must eventually fire.
+    #[test]
+    fn sustained_contention_eventually_requests_a_restart() {
+        let mut e = contention_esc();
+        let t0 = std::time::Instant::now();
+
+        // Enough batches to satisfy the minimum, but not yet long enough.
+        for i in 0..CONTENTION_PERSISTENT_MIN_BATCHES {
+            assert!(
+                !e.on_fatal(t0 + Duration::from_secs(i)),
+                "a short contention run must not request a restart"
+            );
+        }
+
+        assert!(
+            e.on_fatal(t0 + CONTENTION_PERSISTENT_AFTER_WALL),
+            "a contention run past the wall-clock budget must request a restart"
+        );
+    }
+
+    /// `compact()` (full VACUUM) and the RESTART checkpoint hold the same
+    /// process-wide coordinator by design, and `db/maintenance.rs` documents
+    /// the resulting pause as expected. Escalating those into an engine
+    /// restart would be worse than the stall.
+    #[test]
+    fn legitimate_maintenance_holds_do_not_request_a_restart() {
+        let mut e = contention_esc();
+        let t0 = std::time::Instant::now();
+
+        // A ten-minute VACUUM on a multi-GB capture database: far past a batch
+        // budget, still well inside ours. Restarting mid-VACUUM would roll the
+        // whole thing back.
+        let maintenance = Duration::from_secs(600);
+        assert!(
+            maintenance < CONTENTION_PERSISTENT_AFTER_WALL,
+            "the escalation budget must sit beyond a realistic maintenance hold"
+        );
+        for i in 0..CONTENTION_PERSISTENT_MIN_BATCHES * 2 {
+            let at = t0 + maintenance * (i as u32) / (CONTENTION_PERSISTENT_MIN_BATCHES * 2) as u32;
+            assert!(
+                !e.on_fatal(at),
+                "maintenance-length contention must not request a restart"
+            );
+        }
+
+        // Maintenance finishes and writes resume: the run clears.
+        for _ in 0..FATAL_RUN_CLEAR_AFTER {
+            e.on_healthy();
+        }
+
+        // A fresh run then starts from zero rather than inheriting the old clock.
+        assert!(
+            !e.on_fatal(t0 + CONTENTION_PERSISTENT_AFTER_WALL * 2),
+            "a recovered run must not carry its old elapsed time into the next stall"
+        );
+    }
+
+    /// The unit rules above prove the state machine. This drives the *real*
+    /// drain loop against a genuinely stuck coordinator — the production
+    /// failure — and proves three things end to end:
+    ///   1. every queued write is failed with a classifiable contention error
+    ///      (not a fabricated pool timeout),
+    ///   2. the queue reports itself degraded, and
+    ///   3. the restart hook fires, which is the only thing that can drop a
+    ///      leaked permit.
+    ///
+    /// Before this change (3) never happened: the `Contention` arm set
+    /// `degraded` and stopped, so the wedge was permanent.
+    #[tokio::test]
+    async fn a_stuck_write_coordinator_is_escalated_by_the_real_drain_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let semaphore = Arc::new(Semaphore::new(1));
+
+        // A leaked permit: the exact production shape of a hung or aborted
+        // task that never gives the coordinator back.
+        let leaked_permit = semaphore.clone().acquire_owned().await.unwrap();
+
+        let health = WriteQueueHealth::default();
+        let restart_requested = Arc::new(AtomicBool::new(false));
+        let hook_flag = restart_requested.clone();
+
+        let queue = spawn_write_drain_with(
+            pool.clone(),
+            semaphore.clone(),
+            Arc::from("sqlite::memory:"),
+            WriteDrainOpts {
+                health: health.clone(),
+                on_persistent_failure: persistent_failure_slot(Some(Arc::new(move |_| {
+                    hook_flag.store(true, AtomicOrdering::SeqCst);
+                }))),
+                // Escalate on the count rule so the test does not have to wait
+                // out a wall-clock budget. The wall-clock rule itself is
+                // covered by `sustained_contention_eventually_requests_a_restart`.
+                contention_persistent_after: 3,
+                contention_wall: Duration::from_secs(600),
+                contention_min_batches: 3,
+                batch_timeouts: BatchTimeouts {
+                    write_semaphore: Duration::from_millis(10),
+                    write_pool: Duration::from_millis(10),
+                },
+                ..Default::default()
+            },
+        );
+
+        for i in 0..3 {
+            let error = queue
+                .submit(WriteOp::InsertAudioChunk {
+                    file_path: format!("/tmp/wedged-{i}.wav"),
+                    timestamp: None,
+                })
+                .await
+                .expect_err("a stuck coordinator must fail the write");
+            assert!(
+                is_write_lock_contention(&error),
+                "caller must be able to tell this is contention, got: {error}"
+            );
+        }
+
+        assert!(
+            health.is_degraded(),
+            "a stuck coordinator must report the write path degraded"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !restart_requested.load(AtomicOrdering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a stuck write coordinator must request an engine restart");
+
+        drop(leaked_permit);
+        drop(queue);
+        pool.close().await;
+    }
+
+    /// One lucky commit in the middle of a wedge must not reset the clock, or
+    /// an intermittently-available coordinator defers escalation forever. This
+    /// is the contention twin of `escalation_single_success_does_not_reset_the_run`.
+    #[test]
+    fn a_single_success_does_not_clear_a_contention_run() {
+        let mut e = contention_esc();
+        let t0 = std::time::Instant::now();
+
+        for i in 0..CONTENTION_PERSISTENT_MIN_BATCHES {
+            e.on_fatal(t0 + Duration::from_secs(i));
+        }
+        assert!(!e.on_healthy(), "one success must not clear the run");
+
+        assert!(
+            e.on_fatal(t0 + CONTENTION_PERSISTENT_AFTER_WALL),
+            "the run must still escalate despite an intervening success"
+        );
     }
 
     #[test]
@@ -2866,7 +3306,116 @@ mod tests {
 
         assert_eq!(outcome, BatchOutcome::Contention);
         let error = response.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("pool timed out"));
+        // The pool was never consulted here, so this must not claim a pool
+        // timeout. Callers branch on this to keep an expected stall out of
+        // their error paths.
+        assert!(
+            is_write_lock_contention(&error),
+            "semaphore starvation must report lock contention, got: {error}"
+        );
+        assert!(
+            !is_write_pool_starved(&error),
+            "semaphore starvation must not masquerade as pool starvation: {error}"
+        );
+        assert!(is_retryable_write_stall(&error));
+    }
+
+    /// The two batch timeouts have opposite meanings — "someone else is
+    /// writing, retry" versus "this pool has no connections, recover" — and
+    /// both used to be reported as a fabricated `PoolTimedOut`, flattened to
+    /// the same string. SCREENPIPE-CLI-SQ was therefore untriageable: one
+    /// Sentry issue for two unrelated faults. They must stay distinguishable.
+    #[tokio::test]
+    async fn lock_contention_and_pool_starvation_are_distinguishable() {
+        async fn run(starve_pool: bool) -> sqlx::Error {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            let semaphore = Arc::new(Semaphore::new(1));
+            // Hold whichever resource the scenario is about.
+            let _held_permit = if starve_pool {
+                None
+            } else {
+                Some(semaphore.clone().acquire_owned().await.unwrap())
+            };
+            let _starved_connection = if starve_pool {
+                Some(pool.acquire().await.unwrap())
+            } else {
+                None
+            };
+            let health = WriteQueueHealth::default();
+            let (respond, response) = tokio::sync::oneshot::channel();
+            let mut batch = vec![PendingWrite {
+                op: WriteOp::InsertAudioChunk {
+                    file_path: "/tmp/distinguishable.wav".to_string(),
+                    timestamp: None,
+                },
+                respond,
+            }];
+            execute_batch(
+                &pool,
+                &semaphore,
+                &mut batch,
+                "sqlite::memory:",
+                &health,
+                BatchTimeouts {
+                    write_semaphore: Duration::from_millis(10),
+                    write_pool: Duration::from_millis(10),
+                },
+            )
+            .await;
+            response.await.unwrap().unwrap_err()
+        }
+
+        let contention = run(false).await;
+        let starvation = run(true).await;
+
+        assert_ne!(
+            contention.to_string(),
+            starvation.to_string(),
+            "the two failures must not share one message"
+        );
+        assert!(is_write_lock_contention(&contention));
+        assert!(!is_write_lock_contention(&starvation));
+        assert!(is_write_pool_starved(&starvation));
+        assert!(!is_write_pool_starved(&contention));
+        // Both are worth retrying, so a caller that only wants to suppress
+        // expected stalls can use the one predicate.
+        assert!(is_retryable_write_stall(&contention));
+        assert!(is_retryable_write_stall(&starvation));
+    }
+
+    /// `send_error_to_all` used to flatten every error into
+    /// `Error::Protocol(String)`, so no caller could ever `matches!` on the
+    /// transport variants. SCREENPIPE-CLI-SN's collateral-abort signal
+    /// (`WorkerCrashed`) and the shutdown signal (`PoolClosed`) both depend on
+    /// the variant surviving.
+    #[test]
+    fn send_error_to_all_preserves_transport_variants() {
+        for original in [
+            sqlx::Error::PoolClosed,
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::WorkerCrashed,
+        ] {
+            let expected = std::mem::discriminant(&original);
+            let (respond, response) = tokio::sync::oneshot::channel();
+            let mut batch = vec![PendingWrite {
+                op: WriteOp::InsertAudioChunk {
+                    file_path: "/tmp/variant.wav".into(),
+                    timestamp: None,
+                },
+                respond,
+            }];
+            send_error_to_all(&mut batch, original);
+            let received = response.blocking_recv().unwrap().unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&received),
+                expected,
+                "variant must survive the queue, got: {received}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2903,7 +3452,14 @@ mod tests {
 
         assert_eq!(outcome, BatchOutcome::FatalConnection);
         let error = response.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("pool timed out"));
+        assert!(
+            is_write_pool_starved(&error),
+            "pool starvation must be reported as such, got: {error}"
+        );
+        assert!(
+            !is_write_lock_contention(&error),
+            "pool starvation must not masquerade as lock contention: {error}"
+        );
     }
 
     #[tokio::test]
@@ -3360,7 +3916,7 @@ mod tests {
         assert!(is_nested_transaction_error(&stuck));
 
         // The exhausted-retries decision escalates it to FatalConnection
-        // (so the drain loop reopens the pool) even though it is NOT in the
+        // (so the lifecycle owner recovers the pools) even though it is NOT in the
         // plain recycle set — that's the gap this guards.
         assert!(!should_recycle_sqlite_connection(&stuck));
         assert!(should_recycle_sqlite_connection(&stuck) || is_nested_transaction_error(&stuck));

@@ -336,3 +336,89 @@ async fn dry_run_does_not_touch_disk_or_cursor() {
         "dry run must not advance the cursor"
     );
 }
+
+#[tokio::test]
+async fn unsettled_frames_wait_for_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path();
+    let db_path = data_dir.join("db.sqlite");
+    let db = DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
+        .await
+        .expect("create export-test database");
+
+    let settled = seed_frame(
+        &db,
+        Utc::now() - chrono::Duration::minutes(10),
+        "Slack",
+        "general",
+        "settled",
+        1,
+    )
+    .await;
+    seed_frame(&db, Utc::now(), "Slack", "general", "just captured", 2).await;
+
+    let summary = screenpipe_engine::export::run_once(data_dir, false)
+        .await
+        .expect("export run");
+    assert_eq!(summary.frames_seen, 1);
+    assert_eq!(
+        summary.last_frame_id, settled,
+        "the cursor must not pass a frame whose neighbours may still be attaching"
+    );
+}
+
+#[tokio::test]
+async fn export_reads_beside_a_live_owner_and_leaves_the_schema_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path();
+    let db_path = data_dir.join("db.sqlite");
+    let db = DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
+        .await
+        .expect("create export-test database");
+    // Model a recorder that predates the newest migration.
+    db.execute_raw_sql_write("DROP INDEX idx_frames_parsed_timestamp")
+        .await
+        .unwrap();
+    db.execute_raw_sql_write("DELETE FROM _sqlx_migrations WHERE version = 20261021170000")
+        .await
+        .unwrap();
+    seed_frame(&db, local(2026, 3, 30, 10, 0), "Slack", "general", "hi", 1).await;
+
+    assert!(
+        DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
+            .await
+            .is_err(),
+        "a second owner is refused, which is why the export cannot use one"
+    );
+    let live = screenpipe_engine::export::run_once(data_dir, false)
+        .await
+        .expect("export beside the live owner");
+    assert_eq!(live.records_written, 1);
+
+    // The recorder must still be able to write, and a run with no recorder
+    // open must work too.
+    let later = seed_frame(&db, local(2026, 3, 30, 11, 0), "Slack", "general", "yo", 2).await;
+    db.close().await;
+    drop(db);
+    let offline = screenpipe_engine::export::run_once(data_dir, false)
+        .await
+        .expect("export without a recorder");
+    assert_eq!(offline.last_frame_id, later);
+    assert_eq!(offline.frames_seen, 1);
+
+    // Reopening read-only shows the pending migration was not applied.
+    let pending: i64 = {
+        use sqlx::ConnectOptions;
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .read_only(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version = 20261021170000")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(pending, 0, "the export must never migrate the database");
+}

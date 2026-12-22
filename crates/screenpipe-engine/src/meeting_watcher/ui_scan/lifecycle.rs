@@ -185,8 +185,8 @@ pub(crate) fn handle_no_apps_running(
 /// the next scan interval (the slow no-apps idle rate, or the base rate while
 /// Ending/Confirming).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_no_apps_path(
-    db: &DatabaseManager,
+pub(crate) async fn handle_no_apps_path_with_optional_db(
+    db: Option<&DatabaseManager>,
     manual_meeting: &tokio::sync::RwLock<Option<i64>>,
     detector: &Option<Arc<screenpipe_audio::meeting_detector::MeetingDetector>>,
     in_meeting_flag: &AtomicBool,
@@ -218,10 +218,15 @@ pub(crate) async fn handle_no_apps_path(
         // a recent (output) chunk must be paired with RMS-gated voice
         // activity, else the continuously-written silent tap chunks would
         // keep an ended call alive forever here too.
-        let recent_output_chunk = db.has_recent_output_audio(30).await.unwrap_or(false);
-        let recent_voice_activity = detector.as_ref().map_or(true, |d| {
-            d.audio_active_within(AUDIO_GATE_WINDOW.as_millis() as u64)
-        });
+        let recent_output_chunk = match db {
+            Some(db) => db.has_recent_output_audio(30).await.unwrap_or(false),
+            None => detector
+                .as_ref()
+                .is_some_and(|d| d.output_chunk_within(30_000)),
+        };
+        let recent_voice_activity = detector
+            .as_ref()
+            .is_none_or(|d| d.audio_active_within(AUDIO_GATE_WINDOW.as_millis() as u64));
         let calendar_active = has_active_calendar_event(calendar_events, Utc::now());
         audio_or_calendar_keepalive(recent_output_chunk, recent_voice_activity, calendar_active)
     } else {
@@ -235,20 +240,23 @@ pub(crate) async fn handle_no_apps_path(
         *flap_count = flap_count.saturating_add(1);
     }
     *state = new_state;
-    if let Some(meeting_id) = ended_id {
+    if let (Some(db), Some(meeting_id)) = (db, ended_id) {
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         match db
             .end_meeting_with_typed_text(meeting_id, &now, true, None)
             .await
         {
-            Ok(()) => {
+            Ok(persisted_end) => {
                 // End-detection health telemetry (privacy-safe buckets only).
                 capture_meeting_outcome(db, meeting_id, "auto_timeout", *flap_count).await;
                 *flap_count = 0;
-                if let Err(e) = screenpipe_events::send_event(
-                    "meeting_ended",
-                    serde_json::json!({ "meeting_id": meeting_id }),
-                ) {
+                let event_data = crate::meeting_watcher::shared::events::meeting_ended_event_data(
+                    db,
+                    meeting_id,
+                    &persisted_end,
+                )
+                .await;
+                if let Err(e) = screenpipe_events::send_event("meeting_ended", event_data) {
                     warn!("meeting v2: failed to emit meeting_ended event: {}", e);
                 }
                 if let Ok(status) = resolve_meeting_status_from(db, manual_meeting).await {
@@ -259,6 +267,8 @@ pub(crate) async fn handle_no_apps_path(
                 error!("meeting v2: failed to end meeting {}: {}", meeting_id, e);
             }
         }
+    } else if matches!(*state, MeetingState::Idle) && was_ending {
+        *flap_count = 0;
     }
     sync_meeting_flag(
         matches!(*state, MeetingState::Active { .. }),
@@ -291,6 +301,71 @@ pub(crate) async fn handle_no_apps_path(
 /// state, and emits detection telemetry. `EndMeeting` performs the natural
 /// grace-timeout end (end_reason left NULL so the merge window still applies).
 #[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_state_action_with_optional_db(
+    action: StateAction,
+    db: Option<&DatabaseManager>,
+    next_ephemeral_meeting_id: &mut i64,
+    manual_meeting: &tokio::sync::RwLock<Option<i64>>,
+    state: &mut MeetingState,
+    flap_count: &mut u32,
+    last_explicit_stop_id: Option<i64>,
+    calendar_events: &[CalendarEventSignal],
+    scan_results: &[ScanResult],
+    has_output_audio: bool,
+) {
+    if let Some(db) = db {
+        apply_state_action(
+            action,
+            db,
+            manual_meeting,
+            state,
+            flap_count,
+            last_explicit_stop_id,
+            calendar_events,
+            scan_results,
+            has_output_audio,
+        )
+        .await;
+        return;
+    }
+
+    match action {
+        StateAction::StartMeeting { app } => {
+            *flap_count = 0;
+            let meeting_id = *next_ephemeral_meeting_id;
+            *next_ephemeral_meeting_id -= 1;
+            info!(
+                "meeting v2: meeting started without database (ephemeral_id={}, app={})",
+                meeting_id, app
+            );
+            if let MeetingState::Active {
+                app: ref a,
+                started_at,
+                last_seen,
+                is_browser,
+                ..
+            } = *state
+            {
+                *state = MeetingState::Active {
+                    meeting_id,
+                    app: a.clone(),
+                    started_at,
+                    last_seen,
+                    is_browser,
+                };
+            }
+        }
+        StateAction::EndMeeting { meeting_id } => {
+            *flap_count = 0;
+            info!(
+                "meeting v2: meeting ended without database (ephemeral_id={})",
+                meeting_id
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_state_action(
     action: StateAction,
     db: &DatabaseManager,
@@ -306,9 +381,9 @@ pub(crate) async fn apply_state_action(
         StateAction::StartMeeting { app } => {
             // Fresh meeting -> reset the flap counter for outcome telemetry.
             *flap_count = 0;
-            // Calendar enrichment: find overlapping calendar event
-            let (cal_title, cal_attendees) = find_overlapping_calendar_event(calendar_events);
-            let attendees_str = cal_attendees.as_ref().map(|a| a.join(", "));
+            // Calendar enrichment, skipped when the event already names another
+            // meeting — one calendar event describes one meeting.
+            let calendar = resolve_calendar_binding(db, calendar_events, Utc::now(), None).await;
 
             // Try to merge with recently-ended meeting. The DB query
             // already filters out explicit_stop rows; the
@@ -333,25 +408,34 @@ pub(crate) async fn apply_state_action(
                             "meeting v2: reopened recent meeting (id={}, app={})",
                             recent.id, app
                         );
-                        // Enrich reopened meeting with calendar data if it has none
-                        if cal_title.is_some() && recent.title.as_ref().is_none_or(|t| t.is_empty())
-                        {
-                            if let Err(e) = db
-                                .update_meeting(
-                                    recent.id,
-                                    None,
-                                    None,
-                                    cal_title.as_deref(),
-                                    attendees_str.as_deref(),
-                                    None,
-                                    None,
-                                )
-                                .await
-                            {
-                                warn!(
-                                    "meeting v2: failed to enrich reopened meeting {}: {}",
+                        // Enrich reopened meeting with calendar data if it has
+                        // none — but only once this meeting owns the event.
+                        if let Some(calendar) = calendar.as_ref() {
+                            match db.bind_calendar_event(recent.id, &calendar.key).await {
+                                Ok(true) if recent.title.as_ref().is_none_or(|t| t.is_empty()) => {
+                                    if let Err(e) = db
+                                        .update_meeting(
+                                            recent.id,
+                                            None,
+                                            None,
+                                            Some(calendar.title.as_str()),
+                                            calendar.attendees.as_deref(),
+                                            None,
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        warn!(
+                                            "meeting v2: failed to enrich reopened meeting {}: {}",
+                                            recent.id, e
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => warn!(
+                                    "meeting v2: failed to bind calendar event to meeting {}: {}",
                                     recent.id, e
-                                );
+                                ),
                             }
                         }
                         (recent.id, "auto_reopen")
@@ -359,32 +443,19 @@ pub(crate) async fn apply_state_action(
                     Err(e) => {
                         warn!("meeting v2: failed to reopen meeting {}: {}", recent.id, e);
                         (
-                            insert_new_meeting(
-                                db,
-                                &app,
-                                cal_title.as_deref(),
-                                attendees_str.as_deref(),
-                            )
-                            .await,
+                            insert_new_meeting(db, &app, calendar.as_ref()).await,
                             "auto_start",
                         )
                     }
                 },
                 Ok(None) => (
-                    insert_new_meeting(db, &app, cal_title.as_deref(), attendees_str.as_deref())
-                        .await,
+                    insert_new_meeting(db, &app, calendar.as_ref()).await,
                     "auto_start",
                 ),
                 Err(e) => {
                     warn!("meeting v2: failed to find recent meeting: {}", e);
                     (
-                        insert_new_meeting(
-                            db,
-                            &app,
-                            cal_title.as_deref(),
-                            attendees_str.as_deref(),
-                        )
-                        .await,
+                        insert_new_meeting(db, &app, calendar.as_ref()).await,
                         "auto_start",
                     )
                 }
@@ -432,16 +503,20 @@ pub(crate) async fn apply_state_action(
                     .end_meeting_with_typed_text(meeting_id, &now, true, None)
                     .await
                 {
-                    Ok(()) => {
+                    Ok(persisted_end) => {
                         info!("meeting v2: meeting ended (id={})", meeting_id);
                         // End-detection health telemetry (privacy-safe buckets only).
                         capture_meeting_outcome(db, meeting_id, "auto_timeout", *flap_count).await;
                         *flap_count = 0;
                         // Emit event so triggered pipes can react
-                        if let Err(e) = screenpipe_events::send_event(
-                            "meeting_ended",
-                            serde_json::json!({ "meeting_id": meeting_id }),
-                        ) {
+                        let event_data =
+                            crate::meeting_watcher::shared::events::meeting_ended_event_data(
+                                db,
+                                meeting_id,
+                                &persisted_end,
+                            )
+                            .await;
+                        if let Err(e) = screenpipe_events::send_event("meeting_ended", event_data) {
                             warn!("meeting v2: failed to emit meeting_ended event: {}", e);
                         }
                         if let Ok(status) = resolve_meeting_status_from(db, manual_meeting).await {

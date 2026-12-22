@@ -48,17 +48,55 @@ export type AppEntitlement = {
 };
 
 export type AppEnterpriseAccount = {
+  team_id?: string | null;
   org_name?: string | null;
   role?: string | null;
   requires_enterprise_app?: boolean | null;
+  restrict_consumer_build_access?: boolean | null;
+  is_screenpipe_user?: boolean | null;
+};
+
+export type AppOrgSeatAvailable = {
+  team_id?: string | null;
+  license_id?: string | null;
+  org_name?: string | null;
+  domain?: string | null;
+  request_status?: "none" | "pending" | string | null;
+  requested_at?: string | null;
+};
+
+export type AppDeviceLimitStatus = {
+  allowed?: boolean | null;
+  reason?: "device_limit_exceeded" | string | null;
+  limit?: number | null;
+  active_count?: number | null;
+  evicted_device_ids?: string[] | null;
 };
 
 export type AppUser = User & {
+  business_team?: boolean;
   app_entitled?: boolean | null;
   subscription_plan?: string | null;
   plan_expires_at?: string | null;
   entitlement?: AppEntitlement | JsonValue | null;
   enterprise_account?: AppEnterpriseAccount | JsonValue | null;
+  org_seat_available?: AppOrgSeatAvailable | JsonValue | null;
+  device_limit_status?: AppDeviceLimitStatus | JsonValue | null;
+  recording_block_reason?: string | null;
+  /**
+   * Whether Stripe holds a payment method for this account. Server-derived
+   * from the entitlement source; see website `/api/user`.
+   *
+   * Distinct from "has a plan": a cardless signup grant reports
+   * `subscription_plan: "pro"` with no card on file. Never infer payment
+   * state from a plan label.
+   *
+   * Absent on older server responses — treat `undefined` as unknown, not
+   * false.
+   */
+  has_payment_method?: boolean | null;
+  /** Why the account has access. `manual` is the cardless signup grant. */
+  entitlement_source?: string | null;
 };
 
 export type LocalPlanPolicy = "verified-free" | "verified-paid" | "unknown";
@@ -66,13 +104,15 @@ export type LocalPlanPolicy = "verified-free" | "verified-paid" | "unknown";
 export const APP_ENTITLEMENT_MAX_STALE_MS = 72 * 60 * 60 * 1000;
 export const APP_ENTITLEMENT_CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const TOKEN_HYDRATION_GRACE_MS = 60 * 1000;
-export const FREE_PLAN_RETENTION_DAYS = 7;
-export const FREE_PLAN_RETENTION_MODE = "all" as const;
 export const PRICING_URL = screenpipeWebUrl("/onboarding", "https://screenpipe.com");
-export const ENTERPRISE_BUILDS_URL = screenpipeWebUrl("/enterprise?tab=builds", "https://screenpipe.com");
-export const ENTERPRISE_DOWNLOAD_URL = screenpipeWebUrl("/api/download", "https://screenpipe.com");
+export const BUSINESS_RECORDING_UPGRADE_URL = screenpipeWebUrl("/account/billing?target_plan=pro", "https://screenpipe.com");
+export const TEAM_SEAT_REQUEST_URL = screenpipeWebUrl("/api/team/seat-request", "https://screenpipe.com");
 const VERIFIED_PAID_PLAN_IDS = new Set([
+  "basic",
   "standard",
+  "business",
+  "business_max",
+  "business_ultra",
   "pro",
   "pro_max",
   "pro_ultra",
@@ -106,6 +146,13 @@ export function isDevBillingBypassEnabled() {
   // so it's bypassed unconditionally rather than forcing a login this
   // deployment will never have. Mirrors the Rust-side app_entitled_or_dev().
   return true;
+}
+
+// Deliberately separate from the broader dev billing bypass. Most local and
+// preview builds should still exercise login unless this test-only affordance
+// was explicitly compiled into the frontend.
+export function isDevLoginSkipEnabled() {
+  return process.env.NEXT_PUBLIC_SCREENPIPE_DEV_LOGIN_SKIP === "true";
 }
 
 // Show the dev-only login helper (paste a token / screenpipe:// URL) when we are
@@ -153,6 +200,43 @@ export function getEnterpriseAccount(
   return account as AppEnterpriseAccount;
 }
 
+export function getOrgSeatAvailable(
+  user: AppUser | null | undefined,
+): AppOrgSeatAvailable | null {
+  const match = user?.org_seat_available;
+  if (!match || typeof match !== "object" || Array.isArray(match)) {
+    return null;
+  }
+  const candidate = match as AppOrgSeatAvailable;
+  const hasTarget =
+    (typeof candidate.team_id === "string" && candidate.team_id.trim().length > 0) ||
+    (typeof candidate.license_id === "string" && candidate.license_id.trim().length > 0);
+  const hasLabel =
+    (typeof candidate.org_name === "string" && candidate.org_name.trim().length > 0) ||
+    (typeof candidate.domain === "string" && candidate.domain.trim().length > 0);
+  if (!hasTarget || !hasLabel) return null;
+  return candidate;
+}
+
+export function getDeviceLimitStatus(
+  user: AppUser | null | undefined,
+): AppDeviceLimitStatus | null {
+  const status = user?.device_limit_status;
+  if (!status || typeof status !== "object" || Array.isArray(status)) {
+    return null;
+  }
+  return status as AppDeviceLimitStatus;
+}
+
+export function isDeviceLimitExceeded(
+  user: AppUser | null | undefined,
+): boolean {
+  const status = getDeviceLimitStatus(user);
+  return (
+    status?.allowed === false && status?.reason === "device_limit_exceeded"
+  );
+}
+
 function parseEntitlementTime(value: string | null | undefined) {
   if (!value) return null;
   const time = Date.parse(value);
@@ -193,7 +277,7 @@ function isEntitlementFresh(entitlement: AppEntitlement | null) {
  */
 function hasVerifiedFreePlan(user: AppUser | null | undefined): boolean {
   const stableAccountId = getStableAccountId(user);
-  if (!user || !stableAccountId || user.cloud_subscribed === true) return false;
+  if (!user || !stableAccountId || user.cloud_subscribed !== false) return false;
 
   const entitlement = asEntitlement(user.entitlement);
   // Once verified, free limits persist offline; merely waiting 72 hours must
@@ -218,10 +302,10 @@ function hasVerifiedFreePlan(user: AppUser | null | undefined): boolean {
       ? entitlement.source.trim().toLowerCase()
       : null;
   if (
-    source === "manual" ||
-    source === "enterprise" ||
-    source === "lifetime" ||
-    source === "dev" ||
+    source !== "none" ||
+    typeof entitlement?.active !== "boolean" ||
+    typeof entitlement.features?.app !== "boolean" ||
+    entitlement.features.cloud === true ||
     hasFutureGrace(entitlement)
   ) {
     return false;
@@ -243,6 +327,13 @@ export function getLocalPlanPolicy(
   return "unknown";
 }
 
+/** Free or missing/conflicting/unverified plan truth. */
+export function isFreeOrUnattributedUser(
+  user: AppUser | null | undefined,
+): boolean {
+  return getLocalPlanPolicy(user) !== "verified-paid";
+}
+
 export function hasFreePlanPolicy(user: AppUser | null | undefined): boolean {
   return getLocalPlanPolicy(user) === "verified-free";
 }
@@ -250,7 +341,11 @@ export function hasFreePlanPolicy(user: AppUser | null | undefined): boolean {
 export function isAuthenticatedFreeUser(
   user: AppUser | null | undefined,
 ): boolean {
-  return Boolean(user?.token) && hasFreePlanPolicy(user);
+  return (
+    typeof user?.token === "string" &&
+    user.token.trim().length > 0 &&
+    hasFreePlanPolicy(user)
+  );
 }
 
 function hasVerifiedPaidPlanAt(
@@ -304,6 +399,54 @@ function hasVerifiedPaidPlanAt(
 /** Explicit server-verified paid truth, without the debug billing bypass. */
 export function hasVerifiedPaidPlan(user: AppUser | null | undefined): boolean {
   return hasVerifiedPaidPlanAt(user, Date.now());
+}
+
+/**
+ * Fixed-term account grants (including hackathon access) need no card.
+ * Profile signup trials use expires_at, not a subscription period end.
+ */
+export function hasActiveManualSubscriptionGrant(
+  user: AppUser | null | undefined,
+): boolean {
+  const entitlement = asEntitlement(user?.entitlement);
+  const periodEnd = parseEntitlementTime(entitlement?.current_period_end);
+  return (
+    typeof entitlement?.source === "string" &&
+    entitlement.source.trim().toLowerCase() === "manual" &&
+    (user?.entitlement_source == null ||
+      (typeof user.entitlement_source === "string" &&
+        user.entitlement_source.trim().toLowerCase() === "manual")) &&
+    entitlement.active === true &&
+    entitlement.features?.app === true &&
+    periodEnd !== null &&
+    periodEnd > Date.now() &&
+    hasVerifiedPaidPlan(user)
+  );
+}
+
+/** Data sync is available only to eligible individual paid accounts. */
+export function canUseDataSync(user: AppUser | null | undefined): boolean {
+  if (!hasVerifiedPaidPlan(user)) return false;
+
+  const plan = user?.subscription_plan?.trim().toLowerCase();
+  const entitlement = asEntitlement(user?.entitlement);
+  const enterpriseAccount = getEnterpriseAccount(user);
+  const isScreenpipeAccount =
+    enterpriseAccount?.is_screenpipe_user === true ||
+    enterpriseAccount?.team_id?.trim().toLowerCase() === "screenpipe" ||
+    enterpriseAccount?.org_name?.trim().toLowerCase() === "screenpipe";
+  const isEnterpriseAccount =
+    Boolean(enterpriseAccount) ||
+    user?.entitlement_source?.trim().toLowerCase() === "enterprise" ||
+    entitlement?.source?.trim().toLowerCase() === "enterprise";
+
+  return (
+    (!isEnterpriseAccount || isScreenpipeAccount) &&
+    plan !== "none" &&
+    plan !== "standard" &&
+    plan !== "basic" &&
+    (isScreenpipeAccount || (plan !== "team" && plan !== "enterprise"))
+  );
 }
 
 function hasFutureGraceAt(
@@ -476,13 +619,34 @@ export function needsAppEntitlementRefresh(user: AppUser | null | undefined) {
   return appearsEntitled && !isEntitlementFresh(entitlement);
 }
 
+export function isBusinessSubscriptionPlan(plan: string | null | undefined): boolean {
+  // `cloud_subscribed` can remain true in persisted settings after the server
+  // resolves an old one-time license as Lifetime. Explicit plan truth must win
+  // or Lifetime/Basic users land in the Business-active branch with no upgrade
+  // action. Keep the no-plan fallback for older Business responses that only
+  // carried the cloud flag.
+  if (!plan) return true;
+  return [
+    "pro",
+    "business",
+    "pro_max",
+    "business_max",
+    "pro_ultra",
+    "business_ultra",
+    "team",
+    "enterprise",
+    "monthly",
+    "annual",
+  ].includes(plan.toLowerCase());
+}
+
 export function normalizePlanLabel(plan: string | null | undefined) {
   if (!plan || plan === "none") return "no active plan";
   return plan.replace(/_/g, " ");
 }
 
 // Map an internal plan id to the public pricing-page display name.
-// The pricing page (app/onboarding) renames the tiers: standard→"Basic",
+// The pricing page (app/onboarding) renames the tiers: standard→"Personal",
 // pro→"Business", enterprise→"Enterprise". Keep this in sync with the Rust
 // `plan_display_name` in src-tauri/src/tray.rs.
 //
@@ -497,7 +661,8 @@ export function planDisplayName(
 ): string {
   switch ((plan || "none").toLowerCase()) {
     case "standard":
-      return "Basic";
+    case "basic":
+      return "Personal";
     case "pro":
       return "Business";
     case "pro_max":
@@ -545,9 +710,45 @@ export function getBusinessCapacityUpgrade(
   }
 }
 
-export function normalizeAppUser(rawUser: any, token: string): AppUser {
-  const checkedAt = new Date().toISOString();
-  const rawEntitlement = asEntitlement(rawUser?.entitlement);
+function alignFreshEntitlementClock(
+  entitlement: AppEntitlement,
+  receivedAt: number,
+  requestStartedAt: number,
+): AppEntitlement {
+  const serverCheckedAt = parseEntitlementTime(entitlement.checked_at);
+  if (serverCheckedAt === null || serverCheckedAt - receivedAt <= APP_ENTITLEMENT_CLOCK_SKEW_MS) {
+    return entitlement;
+  }
+
+  // The authenticated POST generated checked_at on the server. Anchor the
+  // local snapshot at request start so response latency cannot add time to
+  // any remaining entitlement window. Never rebase a cached snapshot.
+  const localCheckedAt = Math.min(requestStartedAt, receivedAt);
+  const offset = serverCheckedAt - localCheckedAt;
+  const localTime = (value: string | null | undefined) => {
+    const timestamp = parseEntitlementTime(value);
+    return timestamp === null ? value : new Date(timestamp - offset).toISOString();
+  };
+  return {
+    ...entitlement,
+    checked_at: new Date(localCheckedAt).toISOString(),
+    current_period_end: localTime(entitlement.current_period_end),
+    expires_at: localTime(entitlement.expires_at),
+    grace_until: localTime(entitlement.grace_until),
+  };
+}
+
+export function normalizeAppUser(
+  rawUser: any,
+  token: string,
+  requestStartedAt?: number,
+): AppUser {
+  const receivedAt = Date.now();
+  const checkedAt = new Date(receivedAt).toISOString();
+  const serverEntitlement = asEntitlement(rawUser?.entitlement);
+  const rawEntitlement = serverEntitlement && requestStartedAt !== undefined
+    ? alignFreshEntitlementClock(serverEntitlement, receivedAt, requestStartedAt)
+    : serverEntitlement;
   const cloudSubscribed = rawUser?.cloud_subscribed === true;
   const appEntitled =
     typeof rawUser?.app_entitled === "boolean"
@@ -555,9 +756,16 @@ export function normalizeAppUser(rawUser: any, token: string): AppUser {
       : rawEntitlement
         ? rawEntitlement.features?.app === true
         : cloudSubscribed;
+  const legacyVerifiedFree =
+    rawUser?.cloud_subscribed === false &&
+    rawUser?.app_entitled === undefined &&
+    rawUser?.subscription_plan === undefined &&
+    rawUser?.entitlement === undefined;
   // Explicit server denial is stronger than a stale users.plan label left by a
   // canceled or refunded account.
-  const explicitlyFree = rawUser?.app_entitled === false && !cloudSubscribed;
+  const explicitlyFree =
+    legacyVerifiedFree ||
+    (rawUser?.app_entitled === false && !cloudSubscribed);
   // The server computes `subscription_plan` per request and can omit it while
   // still returning a full entitlement. The cloud_subscribed/app_entitled
   // fallbacks below invent a *label* ("pro"/"standard"), and the entitlement is

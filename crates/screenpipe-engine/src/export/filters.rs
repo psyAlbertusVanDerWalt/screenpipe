@@ -13,7 +13,7 @@
 //! denylist facts (capture timestamp, app/window/URL) are properties of the
 //! frame the semantic items were parsed from, not of the individual items.
 
-use screenpipe_a11y::url_filter::is_url_blocked;
+use screenpipe_a11y::url_filter::UrlPolicy;
 use screenpipe_config::RecordingSettings;
 use screenpipe_core::window_pattern::{matches_any, passes_includes, WindowPattern};
 use screenpipe_db::SemanticFrameContext;
@@ -52,7 +52,10 @@ fn passes_denylist(ctx: &SemanticFrameContext, settings: &RecordingSettings) -> 
     }
 
     if let Some(url) = &ctx.browser_url {
-        if is_url_blocked(url, &settings.ignored_urls) {
+        // The same policy live capture applies: legacy patterns, structured
+        // domain rules, and the domain allowlist.
+        let policy = UrlPolicy::new(&settings.ignored_urls, &settings.included_urls);
+        if !policy.should_capture(Some(url)) {
             return false;
         }
     }
@@ -64,7 +67,7 @@ fn passes_denylist(ctx: &SemanticFrameContext, settings: &RecordingSettings) -> 
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use screenpipe_config::ScheduleRule;
+    use screenpipe_config::{DomainRule, ScheduleRule, UrlRule};
     use screenpipe_semantic::Platform;
 
     fn make_ctx(
@@ -182,7 +185,7 @@ mod tests {
     fn denylist_blocks_matching_domain() {
         let ctx = make_ctx("Chrome", "Chase Bank", Some("https://chase.com/login"));
         let mut settings = RecordingSettings::default();
-        settings.ignored_urls = vec!["chase".to_string()];
+        settings.ignored_urls = vec![UrlRule::Legacy("chase".to_string())];
         assert!(!passes_denylist(&ctx, &settings));
     }
 
@@ -193,7 +196,7 @@ mod tests {
         // calls through correctly, not re-deriving the edge case.
         let ctx = make_ctx("Chrome", "Purchase", Some("https://purchase.com/cart"));
         let mut settings = RecordingSettings::default();
-        settings.ignored_urls = vec!["chase".to_string()];
+        settings.ignored_urls = vec![UrlRule::Legacy("chase".to_string())];
         assert!(passes_denylist(&ctx, &settings));
     }
 
@@ -205,5 +208,26 @@ mod tests {
         settings.schedule_rules = vec![make_rule(1, "09:00", "17:00")]; // Tuesday only — schedule fails
         settings.ignored_windows = Vec::new(); // denylist would pass
         assert!(!frame_passes(&ctx, &settings));
+    }
+
+    #[test]
+    fn structured_block_rules_and_the_domain_allowlist_apply() {
+        let domain = |domain: &str| DomainRule {
+            domain: domain.to_string(),
+            include_subdomains: true,
+            excluded_subdomains: Vec::new(),
+        };
+        let bank = make_ctx("Chrome", "Bank", Some("https://www.bank.example/account"));
+        let docs = make_ctx("Chrome", "Docs", Some("https://docs.example/page"));
+
+        let mut blocked = RecordingSettings::default();
+        blocked.ignored_urls = vec![UrlRule::Structured(domain("bank.example"))];
+        assert!(!frame_passes(&bank, &blocked));
+        assert!(frame_passes(&docs, &blocked));
+
+        let mut allowed = RecordingSettings::default();
+        allowed.included_urls = vec![domain("docs.example")];
+        assert!(!frame_passes(&bank, &allowed));
+        assert!(frame_passes(&docs, &allowed));
     }
 }

@@ -12,6 +12,7 @@ const {
   reloadFlagsMock,
   pushMock,
   openMock,
+  emitMock,
   flagPayload,
   optedOut,
   appName,
@@ -22,6 +23,7 @@ const {
   reloadFlagsMock: vi.fn(),
   pushMock: vi.fn(),
   openMock: vi.fn(() => Promise.resolve()),
+  emitMock: vi.fn(() => Promise.resolve()),
   // mutable holder so each test can set the active flag payload
   flagPayload: { current: null as unknown },
   optedOut: { current: false },
@@ -55,6 +57,7 @@ vi.mock("@tauri-apps/api/event", () => ({
       return () => set?.delete(handler);
     },
   ),
+  emit: emitMock,
 }));
 
 vi.mock("@tauri-apps/api/app", () => ({
@@ -90,6 +93,7 @@ describe("useAnnouncement", () => {
     reloadFlagsMock.mockClear();
     pushMock.mockClear();
     openMock.mockClear();
+    emitMock.mockClear();
     flagPayload.current = null;
     optedOut.current = false;
     appName.current = "screenpipe";
@@ -111,6 +115,30 @@ describe("useAnnouncement", () => {
     vi.unstubAllEnvs();
   });
 
+  it("keeps sidebar cards after CTA and remount, then persists explicit dismissal", async () => {
+    flagPayload.current = { ...FLAG, surface: "sidebar", sidebarStyle: "card", cta: { label: "Explore", route: "/home?mode=workflows" } };
+    const first = renderHook(() => useAnnouncement());
+    await flushAnnouncementEffects();
+    act(() => first.result.current.activateCta());
+    expect(pushMock).toHaveBeenCalledWith("/home?mode=workflows");
+    expect(first.result.current.announcement?.id).toBe(FLAG.id);
+    first.unmount();
+    const second = renderHook(() => useAnnouncement());
+    await flushAnnouncementEffects();
+    expect(second.result.current.announcement?.id).toBe(FLAG.id);
+    act(() => second.result.current.dismiss());
+    expect(second.result.current.announcement).toBeNull();
+    second.unmount();
+    const third = renderHook(() => useAnnouncement());
+    await flushAnnouncementEffects();
+    expect(third.result.current.announcement).toBeNull();
+    third.unmount();
+    flagPayload.current = { ...FLAG, id: "next-campaign", surface: "sidebar", sidebarStyle: "card" };
+    const next = renderHook(() => useAnnouncement());
+    await flushAnnouncementEffects();
+    expect(next.result.current.announcement?.id).toBe("next-campaign");
+  });
+
   it("surfaces the PostHog flag announcement and reports it shown once", async () => {
     flagPayload.current = FLAG;
     const { result } = renderHook(() => useAnnouncement());
@@ -128,16 +156,16 @@ describe("useAnnouncement", () => {
     });
   });
 
-  it("refreshes flags on mount and when an already-open app regains focus", async () => {
+  it("refreshes flags on mount and reuses fresh cached flags on focus", async () => {
     const { unmount } = renderHook(() => useAnnouncement());
     await flushAnnouncementEffects();
 
     expect(reloadFlagsMock).toHaveBeenCalledTimes(1);
     act(() => window.dispatchEvent(new Event("focus")));
-    expect(reloadFlagsMock).toHaveBeenCalledTimes(2);
+    expect(reloadFlagsMock).toHaveBeenCalledTimes(1);
     unmount();
     act(() => window.dispatchEvent(new Event("focus")));
-    expect(reloadFlagsMock).toHaveBeenCalledTimes(2);
+    expect(reloadFlagsMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not load remote prompts after analytics opt-out", async () => {
@@ -269,6 +297,74 @@ describe("useAnnouncement", () => {
 
     expect(openMock).toHaveBeenCalledWith("https://screenpi.pe/blog");
     expect(pushMock).not.toHaveBeenCalled();
+  });
+
+  it("activateCta opens the install dialog for a pipe cta instead of installing", async () => {
+    flagPayload.current = {
+      ...FLAG,
+      cta: { label: "install it", pipe: "daily-email-summary" },
+    };
+    const { result } = renderHook(() => useAnnouncement());
+    await flushAnnouncementEffects();
+
+    await act(async () => {
+      result.current.activateCta();
+    });
+
+    // the same event a `screenpipe://install-pipe` deep link emits, so the
+    // user still sees permissions and connections before anything is written.
+    expect(emitMock).toHaveBeenCalledWith("install-pipe", {
+      url: "registry:daily-email-summary",
+    });
+    expect(pushMock).not.toHaveBeenCalled();
+    expect(openMock).not.toHaveBeenCalled();
+    expect(captureMock).toHaveBeenCalledWith(
+      "announcement_cta_clicked",
+      expect.objectContaining({ cta_target: "pipe" }),
+    );
+  });
+
+  it("does not offer a pipe install for an announcement pushed via /notify", async () => {
+    const { result } = renderHook(() => useAnnouncement());
+    await flushAnnouncementEffects();
+
+    act(() =>
+      fireAnnouncement({
+        ...FLAG,
+        id: "local-1",
+        cta: { label: "install it", pipe: "daily-email-summary" },
+      }),
+    );
+
+    // the cta had no destination left once `pipe` was stripped, so it is gone
+    // rather than rendering a dead button.
+    expect(result.current.announcement?.id).toBe("local-1");
+    expect(result.current.announcement?.cta).toBeUndefined();
+
+    act(() => result.current.activateCta());
+    expect(emitMock).not.toHaveBeenCalled();
+  });
+
+  it("prefers the pipe destination over route and url on the same cta", async () => {
+    flagPayload.current = {
+      ...FLAG,
+      cta: {
+        label: "install it",
+        pipe: "daily-email-summary",
+        route: "/settings",
+        url: "https://screenpi.pe/blog",
+      },
+    };
+    const { result } = renderHook(() => useAnnouncement());
+    await flushAnnouncementEffects();
+
+    await act(async () => {
+      result.current.activateCta();
+    });
+
+    expect(emitMock).toHaveBeenCalledTimes(1);
+    expect(pushMock).not.toHaveBeenCalled();
+    expect(openMock).not.toHaveBeenCalled();
   });
 
   it("submits only configured survey option ids and dismisses", async () => {

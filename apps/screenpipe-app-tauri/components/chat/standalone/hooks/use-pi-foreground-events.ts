@@ -4,38 +4,57 @@
 
 import { useEffect } from "react";
 import { emit, type UnlistenFn } from "@tauri-apps/api/event";
-import { homeDir, join } from "@tauri-apps/api/path";
 import posthog from "posthog-js";
+import { piProjectDirForSession } from "@/lib/chat/pi-project-dir";
 import { mountAgentEventBus, onTerminated as onAgentTerminated } from "@/lib/events/bus";
 import { commands } from "@/lib/utils/tauri";
 import { useChatStore } from "@/lib/stores/chat-store";
+import { useAcpSessionConfig } from "@/lib/stores/acp-session-config";
 import { statusForEvent } from "@/lib/stores/pi-event-router";
 import { extractInjectedUserText } from "@/lib/chat-utils";
 import { imageDataUrlsFromPiContent } from "@/lib/chat/image-content";
+import { acpSpawnSignature } from "@/lib/chat/acp-spawn-signature";
 import {
   buildDailyLimitMessage,
   buildHostedBusyFinalMessage,
   buildHostedBusyMessage,
   buildHostedBusyRetryMessage,
+  buildModelNotAllowedMessage,
   buildRateLimitMessage,
-  classifyQuotaError,
+  classifyQuotaError as classifyHostedQuotaError,
   parseRateLimitWaitSeconds,
   PI_MAX_RATE_LIMIT_RETRIES,
 } from "@/lib/chat/quota-errors";
+import { reportChatDailyLimitWall } from "@/lib/card-ask/wall-hit";
 import {
   clearQuotaUpgrade,
   setQuotaUpgradeFromError,
 } from "@/lib/chat/quota-upgrade";
+import { clearFreeWall, setFreeWallFromError } from "@/lib/chat/free-wall";
 import { buildInvalidatedAuthTokenMessage, isInvalidatedAuthTokenError } from "@/lib/chat/auth-errors";
-import { buildNoResponseMessage, buildProviderErrorMessage } from "@/lib/chat/provider-errors";
+import { buildNoResponseMessage, buildProviderErrorPresentation } from "@/lib/chat/provider-errors";
 import { chatTelemetryContextForResponse } from "@/lib/chat/response-feedback";
 import { optimisticAssistantForUserEcho } from "@/lib/chat/cross-window-transcript-sync";
 import { qualifiedValue } from "@/lib/analytics/qualified-value";
+import { acpAdapterInfo } from "@/lib/utils/preset-appearance";
+import { normalizePlanEntries, upsertPlanBlock } from "@/lib/chat/acp-plan";
+import {
+  finalizeAssistantTextPhases,
+  markPendingAssistantTextAsCommentary,
+} from "@/lib/chat/assistant-text-phases";
+import { useAcpBootState } from "@/lib/stores/acp-boot-state";
+import { toast } from "@/components/ui/use-toast";
 import { registerPiLogListener } from "@/components/chat/standalone/hooks/pi-log-listener";
 import { registerPiReauthListener } from "@/components/chat/standalone/hooks/pi-reauth-listener";
+import { hasPendingSteerTransition } from "@/components/chat/standalone/hooks/use-chat-turn-intents";
+import { extractFinalSteerMessage } from "@/components/chat/standalone/hooks/pi-steering-helpers";
 import {
+  connectionActionFromToolResult,
   firstAgentEndAssistantError,
+  incompleteAgentEndError,
+  reportIncompleteAgentEnd,
   isRecord,
+  isTerminalQuotaError,
   piEventDataFromUnknown,
   stringValue,
   textFromAssistantMessages,
@@ -44,8 +63,15 @@ import {
 } from "@/components/chat/standalone/hooks/pi-event-handlers";
 import type { Message, ToolCall } from "@/lib/chat/types";
 import type { PiForegroundEventsOptions } from "@/components/chat/standalone/hooks/pi-types";
+import { useGT } from "gt-react";
+
 
 const POST_STREAM_SIDE_EFFECT_DELAY_MS = 1_500;
+
+/** Agents currently showing an "installing" toast, so the "connected" toast
+ *  fires only after a real install finishes, not on every cached/instant
+ *  connect (which would be noise). */
+const installingAgents = new Set<string>();
 
 export function usePiForegroundEvents({
   activePreset,
@@ -59,9 +85,13 @@ export function usePiForegroundEvents({
   flushStreamingMessageRender,
   forceQueueModeRef,
   handleAgentEventDataRef,
+  handleAgentActionEvent,
+  clearAgentActionsForSession,
   handleInvalidatedAuthToken,
   lastUserMessageRef,
   markTurnIntentConsumed,
+  onAcpExternalAuthRequired,
+  onAcpSessionReady,
   messages,
   messagesRef,
   mountedRef,
@@ -96,11 +126,35 @@ export function usePiForegroundEvents({
   setPiInfo,
   settings,
   syncThinkingLevelAfterStart,
+  turnIntentLedgerRef,
   turnIntentTextValuesMatch,
+  noteTurnLivenessEvent,
 }: PiForegroundEventsOptions) {
+  const ui = useGT();
   const getActivePreset = () => activePresetRef?.current ?? activePreset;
+  // A newly selected preset can wait until the current response finishes.
+  // Classify auth against the provider that is still running that response.
+  const getAuthProvider = () => piRunningConfigRef.current?.provider ?? getActivePreset()?.provider;
+  // Error classification names the agent rather than saying "the agent", so a
+  // refusal from the agent's own service reads as that agent's answer.
+  const presetWithAgentName = () => {
+    const preset = getActivePreset();
+    if (!preset) return preset;
+    if (preset.provider !== "acp") return preset;
+    return { ...preset, agentName: acpAdapterInfo(preset.acpAgent?.id).name };
+  };
+  const classifyQuotaError = (error: string) => {
+    // An ACP account can return 429 for exhausted credits. Keep its billing
+    // recovery instead of treating it as a brief throttle and retrying.
+    if (buildProviderErrorPresentation(error, getActivePreset())?.kind === "agent_billing") {
+      return "none";
+    }
+    return classifyHostedQuotaError(error);
+  };
   const dailyLimitMessage = (errorStr: string) => {
     setQuotaUpgradeFromError(errorStr);
+    // No-op unless this is the free-plan wall (free_chat_limit_exceeded).
+    setFreeWallFromError(errorStr);
     return buildDailyLimitMessage(errorStr);
   };
   // Listen for Pi / pipe events.
@@ -129,6 +183,39 @@ export function usePiForegroundEvents({
     // unlisten handles below so the cleanup section drains them
     // uniformly.
     const busUnregistrations: Array<() => void> = [];
+
+    const traceE2ETurnTarget = (
+      stage: string,
+      rows: Message[] = messagesRef.current,
+    ) => {
+      if (
+        process.env.NEXT_PUBLIC_SCREENPIPE_E2E !== "true" ||
+        typeof window === "undefined"
+      ) {
+        return;
+      }
+      const sessionId = piSessionIdRef.current;
+      const stored = sessionId
+        ? useChatStore.getState().sessions[sessionId]
+        : undefined;
+      const target = window as typeof window & {
+        __e2eTurnTargetTrace?: unknown[];
+      };
+      target.__e2eTurnTargetTrace = target.__e2eTurnTargetTrace ?? [];
+      target.__e2eTurnTargetTrace.push({
+        stage,
+        targetId: piMessageIdRef.current,
+        streamingText: piStreamingTextRef.current,
+        rows: rows.map((message) => ({
+          id: message.id,
+          role: message.role,
+          content: message.content.slice(0, 60),
+        })),
+        storeTargetId: stored?.streamingMessageId ?? null,
+        storeLoading: stored?.isLoading ?? null,
+        storeStreaming: stored?.isStreaming ?? null,
+      });
+    };
 
     // Shared handler for Pi event data — used by both pi_event and pipe_event.
     //
@@ -183,6 +270,114 @@ export function usePiForegroundEvents({
     const handlePiEventData = (payload: unknown) => {
       const data = piEventDataFromUnknown(payload);
       if (!data) return;
+      noteTurnLivenessEvent(data);
+
+      const pendingSteerTransition = data.type === "agent_end" && hasPendingSteerTransition(
+        turnIntentLedgerRef.current,
+        piSessionIdRef.current,
+        pendingNextPiUserIntentRef.current,
+        optimisticSteerRef.current?.turnIntentId,
+      );
+
+      const actionSessionId = piSessionIdRef.current;
+      if (actionSessionId && handleAgentActionEvent(data, actionSessionId)) return;
+
+      if (data.type === "acp_auth_cancelled") {
+        // Dismissing an interactive ACP sign-in is a user stop, not a crash.
+        // Mark the imminent termination as intentional so the normal crash
+        // recovery loop does not immediately reopen the same login card.
+        // The install attempt ended without a "ready", so clear any pending
+        // install marker (else a later instant connect fires a spurious toast).
+        installingAgents.delete(stringValue(data.agentId));
+        useAcpBootState.getState().finish(stringValue(data.agentId));
+        piStoppedIntentionallyRef.current = true;
+        setPiInfo(null);
+        setIsLoading(false);
+        setIsStreaming(false);
+        window.setTimeout(() => {
+          piStoppedIntentionallyRef.current = false;
+        }, 15_000);
+        return;
+      }
+
+      if (data.type === "acp_external_auth_required") {
+        // The agent (Cursor, Kimi, OpenCode) can't sign in over ACP — its login
+        // is a CLI step. Treat this like an intentional stop so crash recovery
+        // loop does NOT silently restart into the default provider (that was
+        // the "fell back to pi" bug); instead tell the user how to sign in.
+        useAcpBootState.getState().finish(stringValue(data.agentId));
+        piStoppedIntentionallyRef.current = true;
+        setPiInfo(null);
+        setIsLoading(false);
+        setIsStreaming(false);
+        window.setTimeout(() => {
+          piStoppedIntentionallyRef.current = false;
+        }, 15_000);
+        const agentName = stringValue(data.agentName, "This agent");
+        const agentId = stringValue(data.agentId);
+        // Install ended without a "ready"; clear the pending install marker so a
+        // later instant/cached connect doesn't fire a spurious "ready" toast.
+        installingAgents.delete(agentId);
+        const command = stringValue(data.command);
+        // A single unified sign-in dialog, deduped by the panel — not an
+        // inline message card (which could be appended twice on retries).
+        onAcpExternalAuthRequired?.({ agentId, agentName, command });
+        return;
+      }
+
+      if (data.type === "acp_status") {
+        // First-run npx download heads-up so a slow, silent startup doesn't
+        // look broken. ACP has no install-progress concept (the agent isn't up
+        // yet), so this is our own out-of-band status, like Zed's.
+        const agentId = stringValue(data.agentId);
+        const name = acpAdapterInfo(agentId).name;
+        if (stringValue(data.phase) === "downloading") {
+          installingAgents.add(agentId);
+          // Persistent in-thread state, not just this toast. The toast is gone
+          // in seconds; a cold npx fetch is not, and the rest of the wait used
+          // to look like nothing was happening.
+          useAcpBootState.getState().begin(agentId, "installing");
+          toast({
+            title: ui("Installing {value1}", { value1: name }),
+            description: ui("Downloading the agent. This can take a moment."),
+          });
+        } else if (stringValue(data.phase) === "ready") {
+          useAcpBootState.getState().finish(agentId);
+          // Only follow up when we actually showed an install toast, so a
+          // cached/instant connect stays quiet.
+          if (installingAgents.delete(agentId)) {
+            toast({
+              title: ui("{value1} ready", { value1: name }),
+              description: ui("The agent is connected. You can start chatting."),
+            });
+          }
+        }
+        return;
+      }
+
+      // ACP adapters advertise their model/mode/toggle selectors per session.
+      // The background router captures this, but the *foregrounded* chat gets
+      // events here exclusively — without this the composer's ACP selectors
+      // (e.g. OpenCode's models) never populate while you're in the chat.
+      if (data.type === "acp_session_config") {
+        useAcpSessionConfig.getState().setFromEvent(piSessionIdRef.current, data);
+        return;
+      }
+      if (data.type === "acp_update") {
+        const update = (data as { update?: { sessionUpdate?: string } }).update;
+        if (
+          update?.sessionUpdate === "current_mode_update" ||
+          update?.sessionUpdate === "config_option_update"
+        ) {
+          useAcpSessionConfig.getState().applyUpdate(piSessionIdRef.current, update);
+        }
+      }
+
+      if (data.type === "acp_ready") {
+        // The ACP session opened (auth passed or wasn't needed). If a sign-in
+        // dialog was waiting on a retry, this is the signal to close it.
+        onAcpSessionReady?.();
+      }
 
         const emitSessionActivity = (
           partial: {
@@ -236,7 +431,9 @@ export function usePiForegroundEvents({
         // thinking / tool / idle / error per `statusForEvent`.
         try {
           const sid = piSessionIdRef.current;
-          const next = sid ? statusForEvent(data) : null;
+          const next = sid
+            ? (pendingSteerTransition ? "streaming" : statusForEvent(data))
+            : null;
           if (sid && next) {
             const store = useChatStore.getState();
             const cur = store.sessions[sid]?.status;
@@ -275,8 +472,25 @@ export function usePiForegroundEvents({
           const evt = data.assistantMessageEvent;
           const delta = stringValue(evt.delta);
           if (evt.type === "text_delta" && delta) {
+            traceE2ETurnTarget("text-delta:before-target");
+            // Some Pi versions omit the assistant message_start on recovery.
+            // Foreground ownership can also move between chat surfaces during
+            // backoff, losing closure-local retry bookkeeping. Make the token
+            // boundary authoritative and fall back to the visible retry row,
+            // which is durable React transcript state in the owning surface.
+            if (!piMessageIdRef.current) {
+              const visibleRetryTargetId = messagesRef.current.findLast(
+                (message) =>
+                  message.role === "assistant" &&
+                  message.content.includes("new messages will be queued"),
+              )?.id;
+              if (visibleRetryTargetId) {
+                piMessageIdRef.current = visibleRetryTargetId;
+              }
+            }
             // First delta of a queued turn → create the placeholder lazily.
             if (!ensureAssistantPlaceholder()) return;
+            traceE2ETurnTarget("text-delta:after-target");
             piStreamingTextRef.current += delta;
             emitSessionActivity({
               status: "streaming",
@@ -295,6 +509,30 @@ export function usePiForegroundEvents({
 
             scheduleStreamingMessageRender();
 
+          } else if (evt.type === "plan_update") {
+            // ACP resends the whole plan on every change. Replace the single
+            // plan block instead of appending — appending is what stacked one
+            // collapsed copy per revision.
+            if (!ensureAssistantPlaceholder()) return;
+            const entries = normalizePlanEntries((evt as { entries?: unknown }).entries);
+            const next = upsertPlanBlock(piContentBlocksRef.current, entries);
+            if (next === piContentBlocksRef.current) return;
+            piContentBlocksRef.current = next;
+            if (piMessageIdRef.current) {
+              const msgId = piMessageIdRef.current;
+              const contentBlocks = [...next];
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === msgId
+                    ? {
+                        ...m,
+                        content: m.content === "Processing..." ? "" : m.content,
+                        contentBlocks,
+                      }
+                    : m,
+                ),
+              );
+            }
           } else if (evt.type === "thinking_start") {
             if (!ensureAssistantPlaceholder()) return;
             piThinkingStartRef.current = Date.now();
@@ -336,15 +574,77 @@ export function usePiForegroundEvents({
           if (!ensureAssistantPlaceholder()) return;
           if (piMessageIdRef.current) {
             const msgId = piMessageIdRef.current;
+            const parentToolCallId = stringValue(data.parentToolCallId);
+            const agentId = stringValue(data.agentId);
+            const toolKind = stringValue(data.kind);
             const toolCall: ToolCall = {
               id: stringValue(data.toolCallId, Date.now().toString()),
               toolName: stringValue(data.toolName, "unknown"),
               args: isRecord(data.args) ? data.args : {},
               isRunning: true,
               startedAtMs: Date.now(),
+              ...(agentId ? { agentId } : {}),
+              ...(toolKind ? { kind: toolKind } : {}),
+              ...(parentToolCallId ? { parentToolCallId } : {}),
+              ...(data.subagent === true ? { subagent: true } : {}),
             };
-            // Add tool block (text before it is already its own block)
+            // Seal prose before the tool as visible progress, then keep the
+            // tool in the same ordered transcript.
+            piContentBlocksRef.current = markPendingAssistantTextAsCommentary(
+              piContentBlocksRef.current,
+            );
             piContentBlocksRef.current.push({ type: "tool", toolCall });
+            const contentBlocks = [...piContentBlocksRef.current];
+            setMessages((prev) =>
+              prev.map((m) => m.id === msgId ? { ...m, contentBlocks } : m)
+            );
+          }
+        } else if (data.type === "tool_execution_update") {
+          // Pi streams the tool's partial output while it runs. partialResult
+          // is cumulative, so store its tail as the running tool's progress.
+          if (piMessageIdRef.current) {
+            const msgId = piMessageIdRef.current;
+            const toolCallId = stringValue(data.toolCallId);
+            const partial = textFromToolResult(data.partialResult);
+            if (partial) {
+              for (const block of piContentBlocksRef.current) {
+                if (block.type !== "tool" || block.toolCall.id !== toolCallId) continue;
+                block.toolCall.progress =
+                  partial.length > 4000 ? partial.slice(-4000) : partial;
+              }
+              const contentBlocks = [...piContentBlocksRef.current];
+              setMessages((prev) =>
+                prev.map((m) => m.id === msgId ? { ...m, contentBlocks } : m)
+              );
+            }
+          }
+        } else if (data.type === "tool_execution_progress") {
+          // Subagent heartbeats and streamed output on a running tool.
+          if (piMessageIdRef.current) {
+            const msgId = piMessageIdRef.current;
+            const toolCallId = stringValue(data.toolCallId);
+            for (const block of piContentBlocksRef.current) {
+              if (block.type !== "tool" || block.toolCall.id !== toolCallId) continue;
+              if (typeof data.elapsedSeconds === "number") {
+                block.toolCall.elapsedSeconds = data.elapsedSeconds;
+              }
+              const subagentType = stringValue(data.subagentType);
+              if (subagentType) block.toolCall.subagentType = subagentType;
+              if (data.retry !== undefined) block.toolCall.retry = data.retry;
+              const title = stringValue(data.title);
+              if (title) block.toolCall.toolName = title;
+              const agentId = stringValue(data.agentId);
+              if (agentId) block.toolCall.agentId = agentId;
+              const kind = stringValue(data.kind);
+              if (kind) block.toolCall.kind = kind;
+              if (isRecord(data.args)) block.toolCall.args = data.args;
+              const outputDelta = stringValue(data.outputDelta);
+              if (outputDelta) {
+                const combined = `${block.toolCall.progress ?? ""}${outputDelta}`;
+                block.toolCall.progress =
+                  combined.length > 4000 ? combined.slice(-4000) : combined;
+              }
+            }
             const contentBlocks = [...piContentBlocksRef.current];
             setMessages((prev) =>
               prev.map((m) => m.id === msgId ? { ...m, contentBlocks } : m)
@@ -361,16 +661,46 @@ export function usePiForegroundEvents({
             // Update the tool block in-place
             for (const block of piContentBlocksRef.current) {
               if (block.type === "tool" && block.toolCall.id === toolCallId) {
+                const toolName = stringValue(data.toolName);
+                if (toolName) block.toolCall.toolName = toolName;
+                const agentId = stringValue(data.agentId);
+                if (agentId) block.toolCall.agentId = agentId;
+                const kind = stringValue(data.kind);
+                if (kind) block.toolCall.kind = kind;
+                if (isRecord(data.args)) block.toolCall.args = data.args;
                 block.toolCall.isRunning = false;
                 block.toolCall.result = truncated;
                 block.toolCall.isError = data.isError === true;
                 block.toolCall.endedAtMs = Date.now();
               }
             }
-            const contentBlocks = [...piContentBlocksRef.current];
-            setMessages((prev) =>
-              prev.map((m) => m.id === msgId ? { ...m, contentBlocks } : m)
-            );
+            // If a connect tool asked for a connection (async fallback path),
+            // surface the connect card inline right after its tool block —
+            // unless a card for this app is already showing anywhere in the
+            // conversation (e.g. the blocking broker raised one in its own
+            // message). Dedup against all messages, not just this tool's blocks.
+            const connectCard = connectionActionFromToolResult(resultText);
+            setMessages((prev) => {
+              const cardAlreadyShown =
+                !connectCard ||
+                prev.some((m) =>
+                  m.contentBlocks?.some(
+                    (b) =>
+                      b.type === "connection_action" &&
+                      b.connectionId === connectCard.connectionId,
+                  ),
+                ) ||
+                piContentBlocksRef.current.some(
+                  (b) =>
+                    b.type === "connection_action" &&
+                    b.connectionId === connectCard.connectionId,
+                );
+              if (connectCard && !cardAlreadyShown) {
+                piContentBlocksRef.current.push(connectCard);
+              }
+              const contentBlocks = [...piContentBlocksRef.current];
+              return prev.map((m) => (m.id === msgId ? { ...m, contentBlocks } : m));
+            });
           }
         } else if (data.type === "auto_retry_start") {
           // Pi retries transient provider failures inside the same turn. Keep
@@ -390,6 +720,16 @@ export function usePiForegroundEvents({
           }
           setIsLoading(true);
           setIsStreaming(true);
+          const retrySessionId = piSessionIdRef.current;
+          if (retrySessionId) {
+            useChatStore.getState().actions.setStreaming(retrySessionId, {
+              streamingMessageId: piMessageIdRef.current,
+              streamingText: piStreamingTextRef.current,
+              contentBlocks: [...piContentBlocksRef.current],
+              isLoading: true,
+              isStreaming: true,
+            });
+          }
           emitSessionActivity({ status: "streaming" });
         } else if (data.type === "auto_retry_end" && data.success === false) {
           // Pi exhausted retries on a transient error (rate limit, overloaded, etc.)
@@ -405,7 +745,7 @@ export function usePiForegroundEvents({
           // Detect rate limit or daily limit from the error
           if (quotaErrorType === "daily" || quotaErrorType === "hosted_busy" || quotaErrorType === "rate") {
             if (quotaErrorType === "daily") {
-              posthog.capture("wall_hit", { reason: "daily_limit", source: "chat" });
+              reportChatDailyLimitWall();
             }
 
             if (piMessageIdRef.current) {
@@ -423,16 +763,22 @@ export function usePiForegroundEvents({
             if (piMessageIdRef.current) {
               const msgId = piMessageIdRef.current;
               setMessages((prev) =>
-                prev.map((m) => m.id === msgId ? { ...m, content: "This model requires an upgrade to Screenpipe Business. Switch to Auto to keep going." } : m)
+                prev.map((m) => m.id === msgId ? { ...m, content: buildModelNotAllowedMessage(errorStr) } : m)
               );
             }
           } else {
-            const providerError = buildProviderErrorMessage(errorStr, getActivePreset());
+            const providerError = buildProviderErrorPresentation(errorStr, presetWithAgentName());
             if (providerError && piMessageIdRef.current) {
               const msgId = piMessageIdRef.current;
               setMessages((prev) =>
                 prev.map((m) => m.id === msgId
-                  ? { ...m, content: providerError, retryPrompt: lastUserMessageRef.current || undefined }
+                  ? {
+                      ...m,
+                      content: providerError.message,
+                      retryPrompt: providerError.retryable
+                        ? lastUserMessageRef.current || undefined
+                        : undefined,
+                    }
                   : m)
               );
             }
@@ -476,14 +822,20 @@ export function usePiForegroundEvents({
               }
             } else if (fullError.includes("model_not_allowed")) {
               setMessages((prev) =>
-                prev.map((m) => m.id === msgId ? { ...m, content: "This model requires an upgrade to Screenpipe Business. Switch to Auto to keep going." } : m)
+                prev.map((m) => m.id === msgId ? { ...m, content: buildModelNotAllowedMessage(fullError) } : m)
               );
             } else {
-              const providerError = buildProviderErrorMessage(fullError, getActivePreset());
+              const providerError = buildProviderErrorPresentation(fullError, presetWithAgentName());
               if (providerError) {
                 setMessages((prev) =>
                   prev.map((m) => m.id === msgId
-                    ? { ...m, content: providerError, retryPrompt: lastUserMessageRef.current || undefined }
+                    ? {
+                        ...m,
+                        content: providerError.message,
+                        retryPrompt: providerError.retryable
+                          ? lastUserMessageRef.current || undefined
+                          : undefined,
+                      }
                     : m)
                 );
               } else if (fullError.includes("already processing")) {
@@ -501,6 +853,7 @@ export function usePiForegroundEvents({
           // A new turn is a fresh admission attempt. Hide the previous blocked
           // action while it runs; a repeated structured rejection restores it.
           clearQuotaUpgrade();
+          clearFreeWall();
           // Pi fires `message_start` for each user turn. When a queued
           // follow-up starts, close the previous streaming target here so the
           // next text_delta creates a fresh assistant bubble instead of
@@ -513,8 +866,18 @@ export function usePiForegroundEvents({
           // there's nothing streamed yet (clearing would orphan the
           // placeholder and re-create a duplicate on the first delta).
           const rawText = textFromMessageContent(data.message?.content);
-          const text = extractInjectedUserText(rawText) ?? rawText;
+          const unwrappedText = extractInjectedUserText(rawText) ?? rawText;
+          const text = extractFinalSteerMessage(unwrappedText) ?? unwrappedText;
           const sidForStartedUser = piSessionIdRef.current;
+          const preMatchedTurnIntent = findTurnIntentForUserStart(
+            sidForStartedUser,
+            text,
+            pendingNextPiUserDisplayRef.current,
+          );
+          const precreatedSteerAssistantId =
+            preMatchedTurnIntent?.kind === "steer"
+              ? (preMatchedTurnIntent.consumedAssistantId ?? null)
+              : null;
 
           // A sibling WebView can receive this Pi echo before React commits
           // the saved transcript and active assistant ref locally. The
@@ -541,7 +904,11 @@ export function usePiForegroundEvents({
           if (hasStreamedContent) {
             flushStreamingMessageRender();
             piStreamingTextRef.current = "";
-            piMessageIdRef.current = null;
+            // A steer owns the continuation row created at submission time.
+            // Keep that target across Pi's injected user turn so the actual
+            // steered response replaces residual old-turn text in the same
+            // row instead of creating a second assistant below it.
+            piMessageIdRef.current = precreatedSteerAssistantId;
             piContentBlocksRef.current = [];
             // Don't touch isLoading/isStreaming — pi-mono is still busy
             // processing the followUp turn.
@@ -554,7 +921,16 @@ export function usePiForegroundEvents({
             pendingOptimisticSteer.content.trim() === text.trim()
           );
           const shouldConsumePendingOptimisticSteer = isPendingOptimisticSteerEcho;
-          const preMatchedTurnIntent = findTurnIntentForUserStart(piSessionIdRef.current, text, pendingNextPiUserDisplayRef.current);
+
+          // Rust drains queued prompts only after the previous logical turn
+          // settles. A matching queued intent therefore owns a fresh response,
+          // even if foreground ownership moved and left stale streaming refs
+          // behind in this surface.
+          if (preMatchedTurnIntent?.kind === "queued") {
+            piStreamingTextRef.current = "";
+            piMessageIdRef.current = null;
+            piContentBlocksRef.current = [];
+          }
 
           if (!piMessageIdRef.current || isPendingOptimisticSteerEcho || preMatchedTurnIntent?.kind === "steer") {
             const pendingDisplay = pendingNextPiUserDisplayRef.current &&
@@ -598,7 +974,7 @@ export function usePiForegroundEvents({
             if (isOptimisticSteerEcho || shouldConsumePendingOptimisticSteer) {
               optimisticSteerRef.current = null;
             }
-            if (matchedTurnIntent?.kind === "steer") {
+            if (matchedTurnIntent) {
               markTurnIntentConsumed(matchedTurnIntent.id, queuedTurnAssistantId);
             }
             const startedUser: Message | null = isOptimisticSteerEcho ? null : {
@@ -630,6 +1006,7 @@ export function usePiForegroundEvents({
                 ? [...prev, startedUser, assistantPlaceholder]
                 : [...prev, assistantPlaceholder];
               nextRows = rows;
+              traceE2ETurnTarget("queued-user:rows-appended", rows);
               return rows;
             });
             if (nextRows) {
@@ -675,7 +1052,7 @@ export function usePiForegroundEvents({
           logLlmError("[Pi] LLM error via", data.type, ":", errMsg);
           piLastErrorRef.current = errMsg;
           emitSessionActivity({ status: "error", lastError: errMsg });
-          const authTokenInvalidated = isInvalidatedAuthTokenError(errMsg);
+          const authTokenInvalidated = isInvalidatedAuthTokenError(errMsg, getAuthProvider());
           if (authTokenInvalidated) {
             void handleInvalidatedAuthToken();
           }
@@ -683,13 +1060,13 @@ export function usePiForegroundEvents({
           if (piMessageIdRef.current) {
             const msgId = piMessageIdRef.current;
 
-            const providerError = buildProviderErrorMessage(errMsg, getActivePreset());
+            const providerError = buildProviderErrorPresentation(errMsg, getActivePreset());
             if (authTokenInvalidated) {
               setMessages((prev) =>
                 prev.map((m) => m.id === msgId ? { ...m, content: buildInvalidatedAuthTokenMessage() } : m)
               );
             } else if (quotaErrorType === "daily") {
-              posthog.capture("wall_hit", { reason: "daily_limit", source: "chat" });
+              reportChatDailyLimitWall();
               setMessages((prev) =>
                 prev.map((m) => m.id === msgId ? { ...m, content: dailyLimitMessage(errMsg) } : m)
               );
@@ -704,7 +1081,13 @@ export function usePiForegroundEvents({
             } else if (providerError) {
               setMessages((prev) =>
                 prev.map((m) => m.id === msgId
-                  ? { ...m, content: providerError, retryPrompt: lastUserMessageRef.current || undefined }
+                  ? {
+                      ...m,
+                      content: providerError.message,
+                      retryPrompt: providerError.retryable
+                        ? lastUserMessageRef.current || undefined
+                        : undefined,
+                    }
                   : m)
               );
             } else {
@@ -717,20 +1100,82 @@ export function usePiForegroundEvents({
             // made composer submissions bypass the queue during retry backoff.
           }
         } else if (data.type === "agent_end") {
+          traceE2ETurnTarget(
+            data.willRetry === true ? "agent-end:will-retry" : "agent-end:terminal",
+          );
           // When watching a pipe, agent_end fires before pipe_done — don't
           // clear pipe refs here, let pipe_done handle cleanup instead.
           const isPipeWatch = piMessageIdRef.current?.startsWith("pipe-");
+          const hasPendingQueuedFollowUp = turnIntentLedgerRef.current.some(
+            (record) =>
+              record.sessionId === piSessionIdRef.current &&
+              record.kind === "queued" &&
+              !record.consumedAssistantId,
+          );
 
-          if (!isPipeWatch && data.willRetry === true) {
+          // Native steering closes the old assistant turn before the steered
+          // continuation starts. The optimistic steering row and its fresh
+          // assistant placeholder already belong to that continuation, so the
+          // old agent_end must not finalize or clear them. Preserve one pending
+          // steering item targeted at the active turn until Pi echoes the
+          // steered user message.
+          if (!isPipeWatch && pendingSteerTransition) {
             setIsLoading(true);
             setIsStreaming(true);
+            const steeringSessionId = piSessionIdRef.current;
+            if (steeringSessionId) {
+              useChatStore.getState().actions.setStreaming(steeringSessionId, {
+                streamingMessageId: piMessageIdRef.current,
+                streamingText: piStreamingTextRef.current,
+                contentBlocks: [...piContentBlocksRef.current],
+                isLoading: true,
+                isStreaming: true,
+              });
+              useChatStore.getState().actions.patch(steeringSessionId, {
+                status: "streaming",
+              });
+            }
             emitSessionActivity({ status: "streaming" });
             return;
           }
 
+          if (!isPipeWatch && data.willRetry === true) {
+            // Pi retries anything that mentions 429 — including terminal
+            // usage-limit rejections it can't recognize (gateway codes like
+            // daily_cost_limit_exceeded). Retrying those can't succeed and
+            // burns more gateway calls while the UI shows "analyzing…" under
+            // the limit message. Stop the session and finalize the turn now.
+            if (isTerminalQuotaError(piLastErrorRef.current ?? "")) {
+              const sid = piSessionIdRef.current;
+              if (sid) {
+                piStoppedIntentionallyRef.current = true;
+                void commands.piStop(sid);
+              }
+            } else {
+              setIsLoading(true);
+              setIsStreaming(true);
+              const retrySessionId = piSessionIdRef.current;
+              if (retrySessionId) {
+                // Keep the store authoritative during Pi's retry backoff. If
+                // it remains idle here, the dispatch-guard healer clears the
+                // original assistant target before the successful retry can
+                // replace the transient error message.
+                useChatStore.getState().actions.setStreaming(retrySessionId, {
+                  streamingMessageId: piMessageIdRef.current,
+                  streamingText: piStreamingTextRef.current,
+                  contentBlocks: [...piContentBlocksRef.current],
+                  isLoading: true,
+                  isStreaming: true,
+                });
+              }
+              emitSessionActivity({ status: "streaming" });
+              return;
+            }
+          }
+
           // Always clear loading/streaming state on agent_end, even if piMessageIdRef is null
           // This fixes the "stuck loading" bug when the ref was cleared prematurely
-          if (!isPipeWatch) {
+          if (!isPipeWatch && !hasPendingQueuedFollowUp) {
             setIsLoading(false);
             setIsStreaming(false);
             emitSessionActivity({ status: "idle" });
@@ -751,11 +1196,23 @@ export function usePiForegroundEvents({
               }
             }
 
-            // Surface credits_exhausted / rate limit / connection errors from agent_end
-            if (agentEndError && !content) {
+            const incompleteError = !agentEndError && incompleteAgentEndError(
+              data, piContentBlocksRef.current, content, piActiveStopRequestedRef.current,
+            );
+            if (incompleteError) {
+              agentEndError = piLastErrorRef.current || incompleteError;
+              reportIncompleteAgentEnd(data, piSessionIdRef.current, agentEndError, getActivePreset());
+            }
+
+            const agentEndProviderError = agentEndError
+              ? buildProviderErrorPresentation(agentEndError, getActivePreset())
+              : null;
+            // Progress text is not a successful answer. Preserve terminal
+            // failures even when the model narrated its work before using tools.
+            if (agentEndError) {
               const errStr = agentEndError;
               const quotaErrorType = classifyQuotaError(errStr);
-              if (isInvalidatedAuthTokenError(errStr)) {
+              if (isInvalidatedAuthTokenError(errStr, getAuthProvider())) {
                 void handleInvalidatedAuthToken();
                 content = buildInvalidatedAuthTokenMessage();
               } else if (quotaErrorType === "daily") {
@@ -765,15 +1222,19 @@ export function usePiForegroundEvents({
               } else if (quotaErrorType === "rate") {
                 content = buildRateLimitMessage(errStr);
               } else if (errStr.includes("model_not_allowed")) {
-                content = "This model requires an upgrade to Screenpipe Business. Switch to Auto to keep going.";
+                content = buildModelNotAllowedMessage(errStr);
               } else {
-                content = buildProviderErrorMessage(errStr, getActivePreset()) || errStr;
+                content = agentEndProviderError?.message || errStr;
               }
+              content = content.startsWith("Error:") ? content : `Error: ${content}`;
             }
 
             // Snapshot refs BEFORE setMessages — React's batching may defer the
             // functional updater until after the refs are cleared below.
-            const blocksSnapshot = [...piContentBlocksRef.current];
+            const blocksSnapshot = finalizeAssistantTextPhases(
+              piContentBlocksRef.current,
+            );
+            piContentBlocksRef.current = blocksSnapshot;
             const streamedText = piStreamingTextRef.current;
             const wasStoppedByUser = piActiveStopRequestedRef.current;
             const hasNonEmptyChatResult =
@@ -783,12 +1244,14 @@ export function usePiForegroundEvents({
               );
             const isQualifiedChatResult =
               !wasStoppedByUser &&
+              !agentEndError &&
               !piLastErrorRef.current &&
               hasNonEmptyChatResult;
 
             // Check if content was already set by error handlers above
             setMessages((prev) => {
               const existing = prev.find((m) => m.id === msgId);
+              traceE2ETurnTarget("agent-end:finalize", prev);
               // Don't overwrite error messages with "Done" or empty content
               const isErrorMessage = existing?.content?.includes("daily") && existing?.content?.includes("limit") ||
                 existing?.content?.includes("free queries") ||
@@ -797,9 +1260,10 @@ export function usePiForegroundEvents({
                 existing?.content?.includes("requires an upgrade") ||
                 existing?.content?.includes("Rate limited") ||
                 existing?.content?.includes("rate limit") ||
+                existing?.content?.includes("safety policy") ||
                 existing?.content?.includes("chat is too long") ||
                 existing?.content?.startsWith("Error:");
-              if (isErrorMessage) {
+              if (isErrorMessage && !agentEndError) {
                 return prev;
               }
               // Don't overwrite if we have no new content and existing isn't "Processing..."
@@ -807,15 +1271,18 @@ export function usePiForegroundEvents({
                 return prev;
               }
               const contentBlocks = [...blocksSnapshot];
-              if (wasStoppedByUser && !content && contentBlocks.length === 0) {
+              // The turn paused for a sign-in card, or the user stopped it, with
+              // nothing rendered yet: drop the empty placeholder bubble instead
+              // of showing "No response from model". The auth flow re-sends the
+              // prompt after login.
+              const authPending = (data as { authPending?: boolean }).authPending === true;
+              if ((wasStoppedByUser || authPending) && !content && contentBlocks.length === 0) {
                 return prev.filter((m) => m.id !== msgId);
               }
-              // If no text content but we have tool/thinking blocks, don't show "no response"
-              const hasNonTextBlocks = contentBlocks.some((b) => b.type === "tool" || b.type === "thinking");
+              // Tool/thinking activity cannot replace an answer after the
+              // agent has finished its in-loop recovery.
               let emptyResponseRetryPrompt: string | undefined;
-              if (!content && hasNonTextBlocks) {
-                content = ""; // empty — tool/thinking blocks will render
-              } else if (!content) {
+              if (!content && !wasStoppedByUser && !authPending && !contentBlocks.some((b) => b.type === "connection_action" || b.type === "agent_action")) {
                 // If any error text was observed during this stream (e.g. a 429
                 // credits_exhausted or daily_cost_limit_exceeded emitted as a
                 // message_update error or auto-retry failure) classify it
@@ -823,13 +1290,16 @@ export function usePiForegroundEvents({
                 const lastErr = piLastErrorRef.current;
                 const lastErrKind = lastErr ? classifyQuotaError(lastErr) : "none";
                 if (lastErr && lastErrKind === "daily") {
-                  posthog.capture("wall_hit", { reason: "daily_limit", source: "chat" });
+                  reportChatDailyLimitWall();
                   content = dailyLimitMessage(lastErr);
                 } else if (lastErr && lastErrKind === "rate") {
                   content = buildRateLimitMessage(lastErr);
                 } else if (lastErr) {
-                  content = buildProviderErrorMessage(lastErr, getActivePreset()) || `Error: ${lastErr}`;
-                  emptyResponseRetryPrompt = lastUserMessageRef.current || undefined;
+                  const providerError = buildProviderErrorPresentation(lastErr, getActivePreset());
+                  content = providerError?.message || `Error: ${lastErr}`;
+                  if (providerError?.retryable !== false) {
+                    emptyResponseRetryPrompt = lastUserMessageRef.current || undefined;
+                  }
                 } else {
                   content = buildNoResponseMessage(getActivePreset());
                   emptyResponseRetryPrompt = lastUserMessageRef.current || undefined;
@@ -837,14 +1307,17 @@ export function usePiForegroundEvents({
               }
               // Add text as a content block if no text block exists yet
               const hasTextBlock = contentBlocks.some((b) => b.type === "text");
-              if (!streamedText && content && !hasTextBlock) {
+              if (!streamedText && content && !hasTextBlock && !agentEndError) {
                 contentBlocks.push({ type: "text", text: content });
               }
-              return prev.map((m) => m.id === msgId
+              const nextMessages = prev.map((m) => m.id === msgId
                 ? {
                     ...m,
                     content,
                     contentBlocks,
+                    retryPrompt: agentEndError && agentEndProviderError?.retryable !== false
+                      ? lastUserMessageRef.current || undefined
+                      : undefined,
                     ...(wasStoppedByUser
                       ? {
                           workDurationMs: Math.max(1, Date.now() - m.timestamp),
@@ -854,6 +1327,14 @@ export function usePiForegroundEvents({
                     ...(emptyResponseRetryPrompt ? { retryPrompt: emptyResponseRetryPrompt } : {}),
                   }
                 : m);
+              messagesRef.current = nextMessages;
+              const finalizedSessionId = piSessionIdRef.current;
+              if (finalizedSessionId) {
+                useChatStore
+                  .getState()
+                  .actions.setMessages(finalizedSessionId, nextMessages as any);
+              }
+              return nextMessages;
             });
             if (!isPipeWatch) {
               const telemetryContext = chatTelemetryContextForResponse(
@@ -882,11 +1363,26 @@ export function usePiForegroundEvents({
             piLastErrorRef.current = null;
             piActiveStopRequestedRef.current = false;
             piThinkingStartRef.current = null;
-            forceQueueModeRef.current = false;
+            forceQueueModeRef.current = hasPendingQueuedFollowUp;
             piRateLimitRetries.current = 0;
-            setIsLoading(false);
-            setIsStreaming(false);
-            emitSessionActivity({ status: "idle" });
+            setIsLoading(hasPendingQueuedFollowUp);
+            setIsStreaming(hasPendingQueuedFollowUp);
+            const settledSessionId = piSessionIdRef.current;
+            if (settledSessionId) {
+              useChatStore.getState().actions.setStreaming(settledSessionId, {
+                streamingMessageId: null,
+                streamingText: "",
+                contentBlocks: [],
+                isLoading: hasPendingQueuedFollowUp,
+                isStreaming: hasPendingQueuedFollowUp,
+              });
+              useChatStore.getState().actions.patch(settledSessionId, {
+                status: hasPendingQueuedFollowUp ? "streaming" : "idle",
+              });
+            }
+            emitSessionActivity({
+              status: hasPendingQueuedFollowUp ? "streaming" : "idle",
+            });
             if (pendingSteerBatchRef.current.some((item: { sessionId: string }) => item.sessionId === piSessionIdRef.current)) {
               void flushPendingSteerBatch();
             }
@@ -900,8 +1396,10 @@ export function usePiForegroundEvents({
             console.warn("[Pi] first-call bug hit, auto-retrying prompt:", errorStr);
             if (piMessageIdRef.current && !piFirstCallRetried.current) {
               piFirstCallRetried.current = true;
-              // Re-send the last prompt
-              const lastUserMsg = messages.findLast(m => m.role === "user");
+              // Re-send the last prompt. Read the live ref, not the `messages`
+              // prop frozen by this effect's []-deps closure — on a fresh chat
+              // that snapshot is empty, so the retry would never fire.
+              const lastUserMsg = messagesRef.current.findLast((m) => m.role === "user");
               if (lastUserMsg?.content) {
                 commands.piPrompt(piSessionIdRef.current, lastUserMsg.content, null, null).catch(() => {});
               }
@@ -922,6 +1420,12 @@ export function usePiForegroundEvents({
             piRateLimitRetries.current += 1;
             const attempt = piRateLimitRetries.current;
             const waitSecs = parseRateLimitWaitSeconds(errorStr);
+            noteTurnLivenessEvent({
+              type: "auto_retry_start",
+              attempt,
+              maxAttempts: PI_MAX_RATE_LIMIT_RETRIES,
+              delayMs: waitSecs * 1_000,
+            });
             const retrySession = piSessionIdRef.current;
             const retryPrompt = lastUserMessageRef.current;
             console.warn(`[Pi] rate limited, auto-retry ${attempt}/${PI_MAX_RATE_LIMIT_RETRIES} in ${waitSecs}s:`, errorStr);
@@ -969,14 +1473,20 @@ export function usePiForegroundEvents({
               }
             } else if (errorStr.includes("model_not_allowed")) {
               setMessages((prev) =>
-                prev.map((m) => m.id === msgId ? { ...m, content: "This model requires an upgrade to Screenpipe Business. Switch to Auto to keep going." } : m)
+                prev.map((m) => m.id === msgId ? { ...m, content: buildModelNotAllowedMessage(errorStr) } : m)
               );
             } else {
-              const providerError = buildProviderErrorMessage(errorStr, getActivePreset());
+              const providerError = buildProviderErrorPresentation(errorStr, presetWithAgentName());
               if (providerError) {
                 setMessages((prev) =>
                   prev.map((m) => m.id === msgId
-                    ? { ...m, content: providerError, retryPrompt: lastUserMessageRef.current || undefined }
+                    ? {
+                        ...m,
+                        content: providerError.message,
+                        retryPrompt: providerError.retryable
+                          ? lastUserMessageRef.current || undefined
+                          : undefined,
+                      }
                     : m)
                 );
               } else if (errorStr.includes("already processing")) {
@@ -1058,6 +1568,9 @@ export function usePiForegroundEvents({
       // Ensure the bus's Tauri listener is up before any consumer
       // (router, panel, pipes hook) starts registering. Idempotent.
       await mountAgentEventBus();
+      // If the panel unmounted during the await, cleanup already ran (with
+      // nothing yet registered), so register nothing to leak.
+      if (!mounted) return;
 
       // Termination — broadcast event, filter by current session id.
       // Replaces the prior `listen("pi_terminated", ...)`. The bus
@@ -1066,14 +1579,24 @@ export function usePiForegroundEvents({
       busUnregistrations.push(onAgentTerminated(async (payload) => {
         if (!mounted) return;
         if (payload.sessionId !== piSessionIdRef.current) return;
+        clearAgentActionsForSession(payload.sessionId);
         const terminatedPid = payload.pid;
         const termKey = `${payload.sessionId}:${typeof terminatedPid === "number" ? terminatedPid : "unknown"}`;
         const nowMs = Date.now();
+        const TERMINATION_DEDUP_WINDOW_MS = 4000;
         const lastSeen = piTerminationDedupRef.current[termKey] ?? 0;
-        if (nowMs - lastSeen < 4000) {
+        if (nowMs - lastSeen < TERMINATION_DEDUP_WINDOW_MS) {
           return;
         }
         piTerminationDedupRef.current[termKey] = nowMs;
+        // termKey includes the pid, which changes on every restart, so prune
+        // entries older than the dedup window to keep the map from growing
+        // for the panel's lifetime.
+        for (const [key, seen] of Object.entries(piTerminationDedupRef.current)) {
+          if (nowMs - seen >= TERMINATION_DEDUP_WINDOW_MS) {
+            delete piTerminationDedupRef.current[key];
+          }
+        }
         if (typeof terminatedPid === "number" && piIntentionallyStoppedPidsRef.current.delete(terminatedPid)) {
           return;
         }
@@ -1145,10 +1668,12 @@ export function usePiForegroundEvents({
 
           if (!piStartInFlightRef.current) {
             console.log("[Pi] Auto-restarting after crash");
+            // Hold the in-flight guard while starting, like the user send path;
+            // without it a concurrent send could double-start the session.
+            piStartInFlightRef.current = true;
             try {
               const providerConfig = buildProviderConfig();
-              const home = await homeDir();
-              const dir = await join(home, ".screenpipe", "pi-chat");
+              const dir = await piProjectDirForSession(piSessionIdRef.current);
               const result = await commands.piStart(piSessionIdRef.current, dir, settings.user?.token ?? null, providerConfig);
               if (result.status === "ok") {
                 setPiInfo(result.data);
@@ -1156,6 +1681,8 @@ export function usePiForegroundEvents({
                 // Keep running-config ref in sync so preset watcher doesn't re-trigger
                 if (providerConfig) {
                   piRunningConfigRef.current = {
+                    backend: providerConfig.backend === "acp" ? "acp" : null,
+                    acpAgentSignature: acpSpawnSignature(providerConfig.acpAgent),
                     provider: providerConfig.provider,
                     model: providerConfig.model,
                     url: providerConfig.url,
@@ -1173,16 +1700,22 @@ export function usePiForegroundEvents({
             } catch (e) {
               console.error("[Pi] Auto-restart exception:", e);
               setPiInfo(null);
+            } finally {
+              piStartInFlightRef.current = false;
             }
           }
         }, delay);
       }));
-      unlistenLog = await registerPiLogListener({
+      const offLog = await registerPiLogListener({
         isMounted: () => mounted,
         cancelStreamingMessageRender,
         piMessageIdRef,
         setMessages,
       });
+      // Release immediately if the panel unmounted while this was resolving;
+      // otherwise hand it to cleanup.
+      if (!mounted) offLog?.();
+      else unlistenLog = offLog;
     };
 
     setup();
@@ -1194,7 +1727,10 @@ export function usePiForegroundEvents({
       piSessionSyncedRef,
       setPiInfo,
       syncThinkingLevelAfterStart,
-    }).then(fn => { unlistenReauth = fn; });
+    }).then((fn) => {
+      if (!mounted) fn?.();
+      else unlistenReauth = fn;
+    });
 
     return () => {
       mounted = false;

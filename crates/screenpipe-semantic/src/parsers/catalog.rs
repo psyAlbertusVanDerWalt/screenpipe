@@ -6,6 +6,19 @@ use crate::{
     AccessibilityAttribute, AppIdentity, AppVersionRequirement, ParserManifest, ParserScope,
     Platform, SemanticKind,
 };
+use regex::RegexSet;
+use std::sync::LazyLock;
+
+// Use the same anchored patterns as registry routing. URL marker substrings
+// are only a cheap prefilter, never proof of an app's origin or document path.
+static PROFILE_URL_PATTERNS: LazyLock<Vec<RegexSet>> = LazyLock::new(|| {
+    BUILTIN_APP_PROFILES
+        .iter()
+        .map(|profile| {
+            RegexSet::new(profile.url_patterns).expect("built-in profile URL patterns must compile")
+        })
+        .collect()
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppFamily {
@@ -20,7 +33,7 @@ pub enum AppFamily {
 
 /// Public app identity and family membership for one built-in parser profile.
 ///
-/// The catalog describes 51 supported app targets using public app identities,
+/// The catalog describes 60 supported app targets using public app identities,
 /// URL patterns, and stable accessibility contracts.
 #[derive(Debug, Clone, Copy)]
 pub struct BuiltinAppProfile {
@@ -188,10 +201,20 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         "Discord",
         &[C],
         &["com.hnc.Discord"],
-        &["Discord", "Discord.exe", "discord"],
+        &["Discord", "Discord.exe", "discord", "DiscordCanary.exe"],
+        &[r"^https://discord\.com/"],
+        &["discord.com/"],
+        Some("https://discord.com/channels/example/channel"),
+    ),
+    profile(
+        "fastmail",
+        "Fastmail",
+        &[M],
         &[],
         &[],
-        None,
+        &[r"^https?://app\.fastmail\.com/"],
+        &["app.fastmail.com/"],
+        Some("https://app.fastmail.com/mail/Inbox/example"),
     ),
     profile(
         "fantastical",
@@ -234,6 +257,26 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         None,
     ),
     profile(
+        "github",
+        "GitHub",
+        &[C],
+        &[],
+        &[],
+        &[r"^https://github\.com/[^/?#]+/[^/?#]+/(?:issues|pull)/[0-9]+(?:[?#].*)?$"],
+        &["github.com/"],
+        Some("https://github.com/screenpipe/screenpipe/issues/1"),
+    ),
+    profile(
+        "gitlab",
+        "GitLab",
+        &[C],
+        &[],
+        &[],
+        &[r"^https://gitlab\.com/(?:[^/?#]+/)+-/(?:issues|work_items)/[0-9]+(?:[?#].*)?$"],
+        &["gitlab.com/"],
+        Some("https://gitlab.com/gitlab-org/gitlab/-/work_items/1"),
+    ),
+    profile(
         "gmail",
         "Gmail",
         &[M],
@@ -242,6 +285,26 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[r"^https://mail\.google\.com/"],
         &["mail.google.com/"],
         Some("https://mail.google.com/mail/u/0/#inbox/example"),
+    ),
+    profile(
+        "hackernews",
+        "Hacker News",
+        &[C],
+        &[],
+        &[],
+        &[r"^https://news\.ycombinator\.com/item\?id=[0-9]+(?:[&#].*)?$"],
+        &["news.ycombinator.com/"],
+        Some("https://news.ycombinator.com/item?id=1"),
+    ),
+    profile(
+        "hey",
+        "HEY",
+        &[M],
+        &[],
+        &[],
+        &[r"^https?://app\.hey\.com/"],
+        &["app.hey.com/"],
+        Some("https://app.hey.com/topics/example"),
     ),
     profile(
         "iterm2",
@@ -288,7 +351,10 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         "Outlook",
         &[M, D],
         &["com.microsoft.Outlook"],
-        &["Microsoft Outlook", "OUTLOOK.EXE", "outlook"],
+        // `olk.exe` is the "new Outlook" for Windows; classic Outlook ships as
+        // `OUTLOOK.EXE`. Without the newer executable a Windows install of the
+        // default mail client matched no parser at all.
+        &["Microsoft Outlook", "OUTLOOK.EXE", "olk.exe", "outlook"],
         &[
             r"^https?://outlook\.office\.com/",
             r"^https?://outlook\.live\.com/",
@@ -308,9 +374,9 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[C],
         &["com.microsoft.teams2"],
         &["Microsoft Teams", "ms-teams.exe", "teams"],
-        &[],
-        &[],
-        None,
+        &[r"^https://teams\.microsoft\.com/"],
+        &["teams.microsoft.com/"],
+        Some("https://teams.microsoft.com/v2/"),
     ),
     profile(
         "microsofttodo",
@@ -318,9 +384,9 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[T],
         &["com.microsoft.to-do-mac"],
         &["Microsoft To Do", "Todo.exe", "todo"],
-        &[],
-        &[],
-        None,
+        &[r"^https://to-do\.office\.com/"],
+        &["to-do.office.com/"],
+        Some("https://to-do.office.com/tasks/"),
     ),
     profile(
         "microsoftword",
@@ -339,11 +405,11 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[],
         &[],
         &[
-            r"^https?://[^/]*officeapps\.live\.com/we/wordeditorframe",
-            r"^https?://[^/]*onedrive\.live\.com/[^?#]+/_layouts/15/[Dd]oc\.aspx",
-            r"^https?://[^/]*sharepoint\.com/[^?#]+/_layouts/15/[Dd]oc\.aspx",
+            r"^https?://(?:[a-zA-Z0-9-]+\.)*officeapps\.live\.com/we/wordeditorframe",
+            r"^https?://(?:[a-zA-Z0-9-]+\.)*onedrive\.live\.com/[^?#]+/_layouts/15/[Dd]oc\.aspx",
+            r"^https?://(?:[a-zA-Z0-9-]+\.)*sharepoint\.com/[^?#]+/_layouts/15/[Dd]oc\.aspx",
             r"^https?://word\.cloud\.microsoft/",
-            r"^https?://[^/]*office\.com/[^?#]+\.docx",
+            r"^https?://(?:[a-zA-Z0-9-]+\.)*office\.com/[^?#]+\.docx",
         ],
         &[
             "officeapps.live.com/",
@@ -380,9 +446,13 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[D],
         &["notion.id"],
         &["Notion", "Notion.exe", "notion"],
-        &[],
-        &[],
-        None,
+        &[
+            r"^https://(?:www\.)?notion\.so/",
+            r"^https://app\.notion\.com/",
+            r"^https://[a-zA-Z0-9-]+\.notion\.site/",
+        ],
+        &["notion.so/", "app.notion.com/", ".notion.site/"],
+        Some("https://www.notion.so/workspace/example"),
     ),
     profile(
         "obsidian",
@@ -415,14 +485,24 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         None,
     ),
     profile(
+        "protonmail",
+        "Proton Mail",
+        &[M],
+        &["ch.protonmail.desktop"],
+        &["Proton Mail", "Proton Mail.exe", "proton-mail"],
+        &[r"^https?://mail\.proton\.me/"],
+        &["mail.proton.me/"],
+        Some("https://mail.proton.me/u/0/inbox/example"),
+    ),
+    profile(
         "slack",
         "Slack",
         &[C],
         &["com.tinyspeck.slackmacgap"],
         &["Slack", "slack.exe", "slack"],
-        &[],
-        &[],
-        None,
+        &[r"^https://app\.slack\.com/client/"],
+        &["app.slack.com/client/"],
+        Some("https://app.slack.com/client/TEXAMPLE/CEXAMPLE"),
     ),
     profile(
         "sparkdesktop",
@@ -479,6 +559,16 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         None,
     ),
     profile(
+        "thunderbird",
+        "Thunderbird",
+        &[M],
+        &["org.mozilla.thunderbird"],
+        &["Thunderbird", "thunderbird.exe", "thunderbird"],
+        &[],
+        &[],
+        None,
+    ),
+    profile(
         "todoist",
         "Todoist",
         &[T],
@@ -507,9 +597,12 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[E],
         &["com.microsoft.VSCode"],
         &["Visual Studio Code", "Code.exe", "code"],
-        &[],
-        &[],
-        None,
+        &[
+            r"^https://(?:insiders\.)?vscode\.dev/",
+            r"^https://github\.dev/",
+        ],
+        &["vscode.dev/", "github.dev/"],
+        Some("https://vscode.dev/"),
     ),
     profile(
         "warp",
@@ -540,6 +633,16 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[r"^https://web\.whatsapp\.com/"],
         &["web.whatsapp.com/"],
         Some("https://web.whatsapp.com/"),
+    ),
+    profile(
+        "wikipedia",
+        "Wikipedia",
+        &[D],
+        &[],
+        &[],
+        &[r"^https://[a-z][a-z0-9-]*\.wikipedia\.org/wiki/[^:%?#]+(?:[?#].*)?$"],
+        &[".wikipedia.org/wiki/"],
+        Some("https://en.wikipedia.org/wiki/Computer_programming"),
     ),
     profile(
         "windowsconsole",
@@ -587,6 +690,16 @@ pub static BUILTIN_APP_PROFILES: &[BuiltinAppProfile] = &[
         &[],
         None,
     ),
+    profile(
+        "zed",
+        "Zed",
+        &[E],
+        &["dev.zed.Zed"],
+        &["Zed", "zed"],
+        &[],
+        &[],
+        None,
+    ),
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -621,18 +734,30 @@ pub(crate) fn profiles_for_family(
 ) -> impl Iterator<Item = &'static BuiltinAppProfile> {
     BUILTIN_APP_PROFILES
         .iter()
-        .filter(move |profile| profile.families.contains(&family))
+        // These reading surfaces have dedicated contracts. In particular, a
+        // Markdown draft must not fall through to the document/editor family.
+        .filter(move |profile| {
+            profile.families.contains(&family) && !super::web_content::IDS.contains(&profile.id)
+        })
 }
 
 pub(crate) fn profile_for(
     family: AppFamily,
     app: &AppIdentity,
 ) -> Option<&'static BuiltinAppProfile> {
-    profiles_for_family(family).find(|profile| profile.matches(app))
+    BUILTIN_APP_PROFILES
+        .iter()
+        .enumerate()
+        .find(|(index, profile)| {
+            profile.families.contains(&family)
+                && !super::web_content::IDS.contains(&profile.id)
+                && profile.matches(app, *index)
+        })
+        .map(|(_, profile)| profile)
 }
 
 impl BuiltinAppProfile {
-    fn matches(&self, app: &AppIdentity) -> bool {
+    fn matches(&self, app: &AppIdentity, index: usize) -> bool {
         let app_id_match = app.app_id.as_deref().is_some_and(|candidate| {
             self.app_ids
                 .iter()
@@ -644,12 +769,15 @@ impl BuiltinAppProfile {
                 .iter()
                 .any(|expected| expected.eq_ignore_ascii_case(basename))
         });
-        let url_match = app.browser_url.as_deref().is_some_and(|url| {
+        if app_id_match || executable_match {
+            return true;
+        }
+        app.browser_url.as_deref().is_some_and(|url| {
             self.url_markers
                 .iter()
                 .any(|marker| contains_ascii_case_insensitive(url, marker))
-        });
-        app_id_match || executable_match || url_match
+                && PROFILE_URL_PATTERNS[index].is_match(url)
+        })
     }
 }
 
@@ -663,7 +791,7 @@ pub(crate) fn manifest_for_family(
     let profiles: Vec<_> = profiles_for_family(family).collect();
     ParserManifest {
         id: id.into(),
-        parser_version: "1".into(),
+        parser_version: "2".into(),
         schema_version: 1,
         scope: ParserScope::Family,
         platforms: vec![Platform::Macos, Platform::Windows, Platform::Linux],
@@ -690,8 +818,47 @@ pub(crate) fn manifest_for_family(
 }
 
 pub(crate) fn contains_ascii_case_insensitive(value: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     value
         .as_bytes()
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn windows_app(executable: &str) -> AppIdentity {
+        AppIdentity {
+            platform: Platform::Windows,
+            app_id: None,
+            executable: Some(executable.into()),
+            display_name: "Discord".into(),
+            version: None,
+            browser_url: None,
+        }
+    }
+
+    #[test]
+    fn discord_canary_resolves_to_the_discord_profile() {
+        // Canary is the same Electron app under a different executable name.
+        // Without this alias none of its frames ever reach the conversation
+        // parser (observed: ~22k Canary frames, zero semantic runs).
+        let app =
+            windows_app(r"C:\Users\u\AppData\Local\DiscordCanary\app-1.0.1\DiscordCanary.exe");
+        let profile =
+            profile_for(AppFamily::Conversation, &app).expect("Canary should match a profile");
+        assert_eq!(profile.id, "discord");
+    }
+
+    #[test]
+    fn stable_discord_still_resolves_to_the_discord_profile() {
+        let app = windows_app(r"C:\Users\u\AppData\Local\Discord\app-1.0.1\Discord.exe");
+        let profile =
+            profile_for(AppFamily::Conversation, &app).expect("Discord should match a profile");
+        assert_eq!(profile.id, "discord");
+    }
 }

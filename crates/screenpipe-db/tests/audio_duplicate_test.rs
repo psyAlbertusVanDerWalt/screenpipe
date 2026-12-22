@@ -141,11 +141,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            id2, 0,
-            "Transcription containing duplicate content should be rejected"
+        assert!(
+            id2 > 0,
+            "a longer transcript contains new information and must survive"
         );
-        println!("✓ Short-in-long cross-device duplicate was correctly rejected");
     }
 
     /// Test the production case: nearly identical transcriptions with minor Whisper variations
@@ -248,12 +247,11 @@ mod tests {
             .await
             .unwrap();
 
-        // This MUST be rejected - it was the exact bug
-        assert_eq!(
-            id2, 0,
-            "REGRESSION: This is the exact production bug - must be rejected"
+        // The repeated ending does not cover the additional sentences.
+        assert!(
+            id2 > 0,
+            "preserve the extra speech around the shared phrase"
         );
-        println!("✓ REGRESSION TEST PASSED: Production duplicate scenario is now fixed");
     }
 
     /// Test that legitimately different content from different devices is allowed
@@ -496,7 +494,7 @@ mod tests {
 
     /// Test rapid consecutive inserts (potential race condition scenario)
     #[tokio::test]
-    async fn test_rapid_inserts_deduplicated() {
+    async fn test_rapid_cross_device_echoes_do_not_erase_same_device_repetition() {
         let db = setup_test_db().await;
 
         let text = "This is a test transcription that should only appear once in the database.";
@@ -527,10 +525,9 @@ mod tests {
         }
 
         assert_eq!(
-            successful, 1,
-            "Only first of 5 rapid duplicate inserts should succeed"
+            successful, 3,
+            "retain each output occurrence while suppressing its input echo"
         );
-        println!("✓ Rapid consecutive duplicates correctly deduplicated (1 of 5 inserted)");
     }
 
     // ===========================================================================
@@ -671,5 +668,110 @@ mod tests {
 
         println!("\n✓ All deduplication scenarios working correctly");
         println!("=== TEST COMPLETE ===\n");
+    }
+}
+
+/// SCREENPIPE-CLI-SN: the cross-device dedup pre-check runs a 50-row scan on
+/// the *read* pool for every single transcription insert, and its failure used
+/// to abort the whole call with `?` — before the write was ever attempted.
+///
+/// The read pool is shared with search, the timeline, the local API and pipes,
+/// so saturating it threw away transcriptions the write path could have stored
+/// perfectly well. Dedup is an optimization; the recording is not.
+#[cfg(test)]
+mod dedup_check_is_not_load_bearing {
+    use screenpipe_config::DbConfig;
+    use screenpipe_db::{AudioDevice, DatabaseManager, DeviceType};
+
+    /// Starve the read pool and leave the write pool alone — the exact
+    /// production shape. Every read-pool acquire then times out while the write
+    /// path is perfectly healthy.
+    #[tokio::test]
+    async fn a_starved_read_pool_does_not_lose_the_transcription() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let db = DatabaseManager::new(
+            db_path.to_str().unwrap(),
+            DbConfig {
+                read_pool_max: 1,
+                read_pool_min: 1,
+                ..DbConfig::for_tier(screenpipe_config::DeviceTier::Low)
+            },
+        )
+        .await
+        .unwrap();
+
+        let device = AudioDevice {
+            name: "Microphone Array (input)".to_string(),
+            device_type: DeviceType::Input,
+        };
+
+        // Baseline: with the read pool free, the insert lands.
+        db.insert_audio_chunk_and_transcription(
+            "/tmp/sn-baseline.wav",
+            "the quick brown fox jumped over the lazy dog",
+            0,
+            "whisper-large-v3-turbo",
+            &device,
+            None,
+            Some(0.0),
+            Some(1.0),
+            None,
+        )
+        .await
+        .expect("baseline insert must succeed");
+
+        // Hold the only read connection, then release it mid-insert. This is
+        // the production shape: read-pool pressure is a burst from search /
+        // timeline / pipes, not a permanent condition. Before the fix the very
+        // first stalled read failed the whole insert and the audio was gone.
+        let hog = db.pool.acquire().await.unwrap();
+        tokio::spawn(async move {
+            // Longer than the read pool's own 5s acquire timeout, so the
+            // first lookup genuinely fails — that is the production failure.
+            // Shorter than the retry budget, so a retry can still succeed.
+            tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+            drop(hog);
+        });
+
+        let result = db
+            .insert_audio_chunk_and_transcription(
+                "/tmp/sn-starved.wav",
+                "a completely different sentence worth keeping",
+                0,
+                "whisper-large-v3-turbo",
+                &device,
+                None,
+                Some(0.0),
+                Some(1.0),
+                None,
+            )
+            .await;
+
+        // Before the fix this returned Err from the pre-read phase and the
+        // audio was gone. The write path was never even asked.
+        assert!(
+            result.is_ok(),
+            "a starved read pool must not lose a transcription the write path could store: {:?}",
+            result.err()
+        );
+
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT t.transcription FROM audio_transcriptions t \
+             JOIN audio_chunks c ON c.id = t.audio_chunk_id \
+             WHERE c.file_path = ?1",
+        )
+        .bind("/tmp/sn-starved.wav")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the transcription must be on the timeline, not dropped"
+        );
+        assert_eq!(rows[0].0, "a completely different sentence worth keeping");
+
+        db.close().await;
     }
 }

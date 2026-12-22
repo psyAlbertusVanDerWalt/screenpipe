@@ -15,8 +15,9 @@
 //!
 //! Pipeline, one `run_once` call:
 //! 1. Load cursor -> `last_frame_id`.
-//! 2. Page `db.get_semantic_items_since(last_frame_id, batch_limit)` until a
-//!    page returns fewer than `batch_limit` rows.
+//! 2. Page `SemanticHistoryReader::get_semantic_items_since(last_frame_id,
+//!    batch_limit)` until a page returns fewer than `batch_limit` rows or
+//!    reaches frames too recent to have settled.
 //! 3. Per frame: schedule + denylist gate (`export::filters::frame_passes`).
 //!    Failing frames still advance the cursor past their `frame_id` — they
 //!    must never be reconsidered just because they didn't export.
@@ -36,14 +37,20 @@ pub mod upload;
 
 use std::path::Path;
 
-use screenpipe_config::{DbConfig, RecordingSettings};
-use screenpipe_db::DatabaseManager;
+use screenpipe_config::RecordingSettings;
+use screenpipe_db::SemanticHistoryReader;
 use screenpipe_sync::cursor::Cursor;
 use tracing::{info, warn};
 
 use config::ExportConfig;
 use cursor_state::ExportCursorState;
 use record::RecordBuilder;
+
+/// Frames younger than this wait for the next run. The recorder attaches parse
+/// results to frames asynchronously and batches repeated screens, so a newer
+/// frame can become visible before an older one. Advancing the cursor over that
+/// gap would skip the older frame forever.
+const EXPORT_SETTLE_DELAY: chrono::Duration = chrono::Duration::seconds(60);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExportSummary {
@@ -72,8 +79,9 @@ pub async fn run_once(data_dir: &Path, dry_run: bool) -> anyhow::Result<ExportSu
         Cursor::<ExportCursorState>::at(data_dir.join("export").join("state").join("cursor.json"));
     let state = cursor.load();
 
-    let db_path = data_dir.join("db.sqlite");
-    let db = DatabaseManager::new(&db_path.to_string_lossy(), DbConfig::default()).await?;
+    // Read-only on purpose: the recorder is normally running and exclusively
+    // owns the database, and a batch export must never migrate it.
+    let mut history = SemanticHistoryReader::open(data_dir).await?;
 
     let record_builder = RecordBuilder::new(data_dir, &config.redaction_labels).await?;
     let output_dir = config.resolved_output_dir(data_dir);
@@ -85,8 +93,10 @@ pub async fn run_once(data_dir: &Path, dry_run: bool) -> anyhow::Result<ExportSu
     let mut all_records = Vec::new();
     let mut cursor_frame_id = state.last_frame_id;
 
-    loop {
-        let page = db
+    let settled_before = chrono::Utc::now() - EXPORT_SETTLE_DELAY;
+
+    'pages: loop {
+        let page = history
             .get_semantic_items_since(cursor_frame_id, config.batch_limit)
             .await?;
         if page.is_empty() {
@@ -95,6 +105,10 @@ pub async fn run_once(data_dir: &Path, dry_run: bool) -> anyhow::Result<ExportSu
         let page_len = page.len();
 
         for ctx in &page {
+            // Leave this frame, and everything after it, for the next run.
+            if ctx.timestamp > settled_before {
+                break 'pages;
+            }
             summary.frames_seen += 1;
             cursor_frame_id = cursor_frame_id.max(ctx.frame_id);
 

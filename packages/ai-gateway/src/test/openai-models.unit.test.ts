@@ -6,6 +6,7 @@ import { describe, it, expect, mock } from 'bun:test';
 import { handleModelListing } from '../handlers/models';
 import { createProvider } from '../providers';
 import { OpenAIProvider, applyGpt56PromptCaching } from '../providers/openai';
+import { ScreenpipeGlmProvider } from '../providers/screenpipe-glm';
 import { getModelCost, inferProvider, isZeroCostModel } from '../services/cost-tracker';
 import { getModelWeight, isModelAllowed } from '../services/usage-tracker';
 
@@ -59,29 +60,28 @@ describe('OpenAI API model catalog', () => {
 		expect(ids).not.toContain('gpt-5.3-codex');
 	});
 
-	it('hides OpenAI models until OPENAI_API_KEY is configured', async () => {
+	it('advertises Gateway-backed OpenAI models without a direct provider key', async () => {
 		const ids = await listedModelIds({ OPENAI_API_KEY: '' });
 
-		expect(ids).not.toContain('gpt-5.6-terra');
-		expect(ids).not.toContain('gpt-5.5');
-		expect(ids).not.toContain('gpt-5.5-pro');
-		expect(ids).not.toContain('gpt-5.4');
-		expect(ids).not.toContain('gpt-5.4-pro');
+		expect(ids).toContain('gpt-5.6-terra');
+		expect(ids).toContain('gpt-5.5');
+		expect(ids).toContain('gpt-5.5-pro');
+		expect(ids).toContain('gpt-5.4');
+		expect(ids).toContain('gpt-5.4-pro');
 		expect(ids).not.toContain('gpt-5.3-codex');
-		expect(ids).not.toContain('gpt-5.4-mini');
-		expect(ids).not.toContain('gpt-5.4-nano');
+		expect(ids).toContain('gpt-5.4-mini');
+		expect(ids).toContain('gpt-5.4-nano');
 	});
 
-	it('hides OpenAI models when OPENAI_API_KEY is a placeholder', async () => {
+	it('ignores a placeholder direct key for Gateway-backed OpenAI models', async () => {
 		const ids = await listedModelIds({ OPENAI_API_KEY: 'placeholder' });
 
-		expect(ids).not.toContain('gpt-5.5');
-		expect(ids).not.toContain('gpt-5.4-mini');
+		expect(ids).toContain('gpt-5.5');
+		expect(ids).toContain('gpt-5.4-mini');
 	});
 
-	it('publishes zero query weights when Cloudflare manages hosted-chat allowance', async () => {
+	it('publishes zero query weights because Cloudflare manages hosted-chat allowance', async () => {
 		const models = await listedModels({
-			HOSTED_CHAT_GATEWAY_MODE: 'cloudflare',
 			CLOUDFLARE_AI_GATEWAY_ID: 'screenpipe-staging',
 		});
 		expect(models.length).toBeGreaterThan(0);
@@ -113,10 +113,32 @@ describe('OpenAI API model catalog', () => {
 		expect(ids).toContain('claude-fable-5');
 	});
 
+	it('advertises the exact quantized GLM model only when its container key exists', async () => {
+		const model = 'glm-5.3-flash-reap50-iq3m';
+		expect(await listedModelIds()).not.toContain(model);
+
+		const models = await listedModels({ TINFOIL_GLM_API_KEY: 'glm-container-secret' });
+		const glm = models.find(entry => entry.id === model);
+		expect(glm).toMatchObject({
+			owned_by: 'screenpipe',
+			context_window: 32768,
+			max_output_tokens: 8192,
+		});
+	});
+
 	it('publishes the full Claude 5 output budget for agent tool calls', async () => {
 		const models = await listedModels();
 		for (const id of ['claude-sonnet-5', 'claude-opus-5', 'claude-fable-5']) {
 			expect(models.find(model => model.id === id)?.max_output_tokens).toBe(128_000);
+		}
+	});
+
+	it('publishes complete limits for every catalog model', async () => {
+		const models = await listedModels();
+		for (const model of models) {
+			expect(model.context_window).toBeGreaterThan(0);
+			expect(model.max_output_tokens).toBeGreaterThan(0);
+			expect(model.max_output_tokens).toBeLessThanOrEqual(model.context_window);
 		}
 	});
 
@@ -190,6 +212,240 @@ describe('OpenAI API accounting and routing', () => {
 		expect(inferProvider('gpt-5.4-mini')).toBe('openai');
 		expect(inferProvider('gpt-5.6-luna')).toBe('openai');
 		expect(inferProvider('o4-mini')).toBe('openai');
+	});
+
+	it('routes the active GLM model to the text-only Screenpipe enclave provider', () => {
+		const model = 'glm-5.3-flash-reap50-iq3m';
+		const provider = createProvider(model, env({ TINFOIL_GLM_API_KEY: 'glm-container-secret' }));
+		expect(provider).toBeInstanceOf(ScreenpipeGlmProvider);
+		expect(provider.supportsTools).toBe(true);
+		expect(provider.supportsVision).toBe(false);
+		expect(inferProvider(model)).toBe('screenpipe-tinfoil');
+		expect(isZeroCostModel(model)).toBe(true);
+		expect(isModelAllowed(model, 'logged_in')).toBe(false);
+		expect(isModelAllowed(model, 'subscribed')).toBe(true);
+	});
+
+	it('forwards Pi function tools to the Screenpipe GLM enclave', async () => {
+		const provider = new ScreenpipeGlmProvider('glm-container-secret') as any;
+		const tools = [{
+			type: 'function',
+			function: {
+				name: 'read',
+				description: 'Read a local file',
+				parameters: {
+					type: 'object',
+					properties: { file_path: { type: 'string' } },
+					required: ['file_path'],
+				},
+			},
+		}];
+		let capturedParams: Record<string, unknown> | null = null;
+		provider.client.chat.completions.create = mock(async (params: Record<string, unknown>) => {
+			capturedParams = params;
+			return { choices: [{ message: { role: 'assistant', content: null, tool_calls: [] } }] };
+		});
+
+		await provider.createCompletion({
+			model: 'glm-5.3-flash-reap50-iq3m',
+			messages: [{ role: 'user', content: 'Read the screenpipe skill.' }],
+			tools,
+			tool_choice: 'required',
+		});
+
+		expect(capturedParams).not.toBeNull();
+		expect(capturedParams!['tools']).toEqual(tools);
+		expect(capturedParams!['tool_choice']).toBe('required');
+	});
+
+	it('compacts the Pi catalog to fit GLM while preserving core Screenpipe capabilities', async () => {
+		const provider = new ScreenpipeGlmProvider('glm-container-secret') as any;
+		const coreSkill = `  <skill>\n    <name>screenpipe-api</name>\n    <description>Query local history</description>\n  </skill>`;
+		const unrelatedSkill = `  <skill>\n    <name>talking-head-recut</name>\n    <description>Edit a video</description>\n  </skill>`;
+		const readTool = {
+			type: 'function',
+			function: { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: {} } },
+		};
+		const subagentTool = {
+			type: 'function',
+			function: { name: 'subagent', description: 'Large orchestration schema', parameters: { type: 'object', properties: {} } },
+		};
+		let capturedParams: Record<string, any> | null = null;
+		provider.client.chat.completions.create = mock(async (params: Record<string, any>) => {
+			capturedParams = params;
+			return { choices: [{ message: { role: 'assistant', content: 'done' } }] };
+		});
+
+		await provider.createCompletion({
+			model: 'glm-5.3-flash-reap50-iq3m',
+			messages: [{
+				role: 'system',
+				content: `Keep this system policy.\n<available_skills>\n${coreSkill}\n${unrelatedSkill}\n</available_skills>`,
+			}, { role: 'user', content: 'Summarize today.' }],
+			tools: [readTool, subagentTool],
+			max_completion_tokens: 1,
+		});
+
+		expect(capturedParams).not.toBeNull();
+		const system = capturedParams!.messages[0].content as string;
+		expect(system).toContain('Keep this system policy.');
+		expect(system).toContain('<name>screenpipe-api</name>');
+		expect(system).not.toContain('talking-head-recut');
+		expect(capturedParams!.tools).toEqual([readTool]);
+		expect(capturedParams!.max_completion_tokens).toBe(4096);
+	});
+
+	it('preserves an intentional small GLM output limit outside Pi context compaction', async () => {
+		const provider = new ScreenpipeGlmProvider('glm-container-secret') as any;
+		let capturedParams: Record<string, any> | null = null;
+		provider.client.chat.completions.create = mock(async (params: Record<string, any>) => {
+			capturedParams = params;
+			return { choices: [{ message: { role: 'assistant', content: 'ok' } }] };
+		});
+
+		await provider.createCompletion({
+			model: 'glm-5.3-flash-reap50-iq3m',
+			messages: [{ role: 'user', content: 'Reply with one token.' }],
+			max_tokens: 1,
+		});
+
+		expect(capturedParams).not.toBeNull();
+		expect(capturedParams!.max_tokens).toBe(1);
+	});
+
+	it('compacts oversized Pi tool results while retaining their beginning and end', async () => {
+		const provider = new ScreenpipeGlmProvider('glm-container-secret') as any;
+		let capturedParams: Record<string, any> | null = null;
+		provider.client.chat.completions.create = mock(async (params: Record<string, any>) => {
+			capturedParams = params;
+			return { choices: [{ message: { role: 'assistant', content: 'done' } }] };
+		});
+		const oversizedResult = `ACTIVITY SUMMARY\n${'evidence '.repeat(5000)}END OF RESULT`;
+
+		await provider.createCompletion({
+			model: 'glm-5.3-flash-reap50-iq3m',
+			messages: [{
+				role: 'system',
+				content: '<available_skills><skill><name>screenpipe-api</name></skill></available_skills>',
+			}, {
+				role: 'assistant',
+				content: '',
+				tool_calls: [{
+					id: 'call_screenpipe_activity',
+					type: 'function',
+					function: { name: 'read', arguments: '{"path":"screenpipe-api/SKILL.md"}' },
+				}],
+			}, {
+				role: 'tool',
+				tool_call_id: 'call_screenpipe_activity',
+				content: oversizedResult,
+			}],
+			max_completion_tokens: 1,
+		});
+
+		expect(capturedParams).not.toBeNull();
+		const toolMessage = capturedParams!.messages.find((message: { role?: string }) => message.role === 'tool');
+		const compacted = toolMessage.content as string;
+		expect(compacted).toHaveLength(8000);
+		expect(compacted).toStartWith('ACTIVITY SUMMARY');
+		expect(compacted).toContain('tool result compacted for GLM 32K context');
+		expect(compacted).toEndWith('END OF RESULT');
+		expect(toolMessage.tool_call_id).toBe('call_screenpipe_activity');
+	});
+
+	it('normalizes GLM native tagged content into an executable Pi tool call', async () => {
+		const provider = new ScreenpipeGlmProvider('glm-container-secret') as any;
+		provider.client.chat.completions.create = mock(async () => ({
+			choices: [{
+				message: {
+					role: 'assistant',
+					content: '<tool_call>read<arg_key>path</arg_key><arg_value>/tmp/pi-tool-test</arg_value></tool_call>',
+				},
+			}],
+		}));
+
+		const response = await provider.createCompletion({
+			model: 'glm-5.3-flash-reap50-iq3m',
+			messages: [{ role: 'user', content: 'Read the test file.' }],
+			tools: [{
+				type: 'function',
+				function: {
+					name: 'read',
+					description: 'Read a local file',
+					parameters: {
+						type: 'object',
+						properties: { path: { type: 'string' } },
+						required: ['path'],
+					},
+				},
+			}],
+			tool_choice: 'required',
+		});
+		const payload: any = await response.json();
+
+		expect(payload.choices[0].message.content).toBeNull();
+		expect(payload.choices[0].message.tool_calls).toHaveLength(1);
+		expect(payload.choices[0].message.tool_calls[0].function.name).toBe('read');
+		expect(JSON.parse(payload.choices[0].message.tool_calls[0].function.arguments)).toEqual({
+			path: '/tmp/pi-tool-test',
+		});
+		expect(payload.choices[0].finish_reason).toBe('tool_calls');
+	});
+
+	it('normalizes GLM bare JSON content into an executable Pi tool call', async () => {
+		const provider = new ScreenpipeGlmProvider('glm-container-secret') as any;
+		provider.client.chat.completions.create = mock(async () => ({
+			choices: [{
+				message: {
+					role: 'assistant',
+					content: '{"name":"read","arguments":{"path":"/tmp/pi-tool-test"}}',
+				},
+			}],
+		}));
+
+		const response = await provider.createCompletion({
+			model: 'glm-5.3-flash-reap50-iq3m',
+			messages: [{ role: 'user', content: 'Read the test file.' }],
+			tools: [{
+				type: 'function',
+				function: {
+					name: 'read',
+					description: 'Read a local file',
+					parameters: { type: 'object', properties: { path: { type: 'string' } } },
+				},
+			}],
+		});
+		const payload: any = await response.json();
+
+		expect(payload.choices[0].message.content).toBeNull();
+		expect(payload.choices[0].message.tool_calls[0].function.name).toBe('read');
+		expect(JSON.parse(payload.choices[0].message.tool_calls[0].function.arguments)).toEqual({
+			path: '/tmp/pi-tool-test',
+		});
+	});
+
+	it('does not promote unknown GLM tags into executable tool calls', async () => {
+		const provider = new ScreenpipeGlmProvider('glm-container-secret') as any;
+		provider.client.chat.completions.create = mock(async () => ({
+			choices: [{ message: { role: 'assistant', content: '<tool_call>delete_everything{}' } }],
+		}));
+
+		const response = await provider.createCompletion({
+			model: 'glm-5.3-flash-reap50-iq3m',
+			messages: [{ role: 'user', content: 'Say hello.' }],
+			tools: [{
+				type: 'function',
+				function: {
+					name: 'read',
+					description: 'Read a local file',
+					parameters: { type: 'object', properties: { path: { type: 'string' } } },
+				},
+			}],
+		});
+		const payload: any = await response.json();
+
+		expect(payload.choices[0].message.content).toBe('<tool_call>delete_everything{}');
+		expect(payload.choices[0].message.tool_calls).toBeUndefined();
 	});
 
 	it('keeps Argus internal and sends the non-thinking tool-compatible template option', async () => {
@@ -294,6 +550,32 @@ describe('OpenAI API accounting and routing', () => {
 		expect(params['max_tokens']).toBeUndefined();
 	});
 
+	it('accepts nested and flattened json_schema response formats', async () => {
+		const formats = [
+			{ type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object' } } },
+			{ type: 'json_schema', name: 'answer', schema: { type: 'object' } },
+		];
+		for (const response_format of formats) {
+			const provider = new OpenAIProvider('sk-test') as any;
+			let capturedParams: any;
+			provider.client.chat.completions.create = mock(async (params: any) => {
+				capturedParams = params;
+				return { choices: [{ message: { content: 'ok' } }] };
+			});
+			await provider.createCompletion({
+				model: 'gpt-5.6-sol',
+				messages: [{ role: 'user', content: 'hello' }],
+				response_format,
+			} as any);
+			expect(capturedParams.response_format.json_schema).toEqual({
+				name: 'answer',
+				description: undefined,
+				schema: { type: 'object' },
+				strict: true,
+			});
+		}
+	});
+
 	it('adds stable GPT-5.6 explicit prompt-cache fields at the last leading system block', async () => {
 		const params: any = {
 			model: 'gpt-5.6-luna',
@@ -318,23 +600,206 @@ describe('OpenAI API accounting and routing', () => {
 		expect(params.messages[2].prompt_cache_breakpoint).toBeUndefined();
 	});
 
-	it('changes the GPT-5.6 cache key when the system prefix or tools change', async () => {
+	it('adds history breakpoints after leading system and developer instructions', async () => {
+		const params: any = {
+			model: 'gpt-5.6-luna',
+			messages: [
+				{ role: 'system', content: 'stable base' },
+				{ role: 'developer', content: 'stable policy' },
+				{ role: 'user', content: 'first turn' },
+				{ role: 'assistant', content: 'first answer' },
+				{ role: 'user', content: 'second turn' },
+			],
+		};
+
+		await applyGpt56PromptCaching(params, true);
+
+		expect(params.messages[0].content).toBe('stable base');
+		expect(params.messages[1].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+		expect(params.messages[2].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+		expect(params.messages[3].content).toBe('first answer');
+		expect(params.messages[4].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+	});
+
+	it('keeps only the newest 49 history breakpoints plus one instruction breakpoint', async () => {
+		const history = Array.from({ length: 55 }, (_, index) => [
+			{ role: 'user', content: `u${index}` },
+			{ role: 'assistant', content: `a${index}` },
+		]).flat();
+		const params: any = {
+			model: 'gpt-5.6-sol',
+			messages: [{ role: 'system', content: 'stable' }, ...history],
+		};
+
+		await applyGpt56PromptCaching(params, true);
+
+		const markedMessages = params.messages.filter((message: any) =>
+			Array.isArray(message.content)
+			&& message.content.some((part: any) => part.prompt_cache_breakpoint?.mode === 'explicit'),
+		);
+		expect(markedMessages).toHaveLength(50);
+		for (let index = 0; index < 55; index++) {
+			const user = params.messages[1 + index * 2];
+			expect(Array.isArray(user.content)).toBe(index >= 6);
+		}
+	});
+
+	it('marks only the last message in consecutive user and tool-result runs', async () => {
+		const params: any = {
+			model: 'gpt-5.6-terra',
+			messages: [
+				{ role: 'system', content: 'stable' },
+				{ role: 'user', content: 'u0' },
+				{ role: 'user', content: 'u1' },
+				{
+					role: 'assistant',
+					content: '',
+					tool_calls: [
+						{ id: 'call_0', type: 'function', function: { name: 'search', arguments: '{}' } },
+						{ id: 'call_1', type: 'function', function: { name: 'search', arguments: '{}' } },
+					],
+				},
+				{ role: 'tool', content: 't0', tool_call_id: 'call_0' },
+				{ role: 'tool', content: 't1', tool_call_id: 'call_1' },
+				{ role: 'assistant', content: 'a2' },
+				{ role: 'user', content: 'steer' },
+				{
+					role: 'assistant',
+					content: '',
+					tool_calls: [
+						{ id: 'call_2', type: 'function', function: { name: 'search', arguments: '{}' } },
+						{ id: 'call_3', type: 'function', function: { name: 'search', arguments: '{}' } },
+					],
+				},
+				{ role: 'tool', content: 't2', tool_call_id: 'call_2' },
+				{ role: 'tool', content: 't3', tool_call_id: 'call_3' },
+			],
+		};
+
+		await applyGpt56PromptCaching(params, true);
+
+		const marked = params.messages.map((message: any) =>
+			Array.isArray(message.content)
+			&& message.content.some((part: any) => part.prompt_cache_breakpoint),
+		);
+		expect(marked).toEqual([true, false, true, false, false, true, false, true, false, false, true]);
+	});
+
+	it('marks preceding multipart text without adding cache fields to media blocks', async () => {
+		const imagePart = {
+			type: 'image_url',
+			image_url: { url: 'data:image/png;base64,AA', detail: 'high' },
+		};
+		const filePart = { type: 'file', file: { file_id: 'file_123' } };
+		const audioPart = { type: 'input_audio', input_audio: { data: 'AA', format: 'wav' } };
+		const params: any = {
+			model: 'gpt-5.6-luna',
+			messages: [
+				{ role: 'system', content: 'stable' },
+				{ role: 'user', content: [{ type: 'text', text: 'look' }, imagePart, { type: 'text', text: '' }] },
+				{ role: 'assistant', content: 'seen' },
+				{ role: 'user', content: [{ type: 'text', text: 'read' }, filePart, { type: 'text', text: '' }] },
+				{ role: 'assistant', content: 'read' },
+				{ role: 'user', content: [{ type: 'text', text: 'listen' }, audioPart, { type: 'text', text: '' }] },
+			],
+		};
+
+		await applyGpt56PromptCaching(params, true);
+
+		expect(params.messages[1].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+		expect(params.messages[1].content[1]).toEqual(imagePart);
+		expect(params.messages[3].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+		expect(params.messages[3].content[1]).toEqual(filePart);
+		expect(params.messages[5].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+		expect(params.messages[5].content[1]).toEqual(audioPart);
+	});
+
+	it('recomputes GPT-5.6 breakpoints idempotently after rewritten history', async () => {
+		const params: any = {
+			model: 'gpt-5.6-luna',
+			messages: [
+				{ role: 'system', content: 'stable' },
+				{ role: 'user', content: '[Old tool result removed]' },
+				{ role: 'assistant', content: 'previous answer' },
+				{ role: 'user', content: 'current turn' },
+			],
+		};
+
+		await applyGpt56PromptCaching(params, true);
+		const once = structuredClone(params);
+		await applyGpt56PromptCaching(params, true);
+
+		expect(params).toEqual(once);
+		await applyGpt56PromptCaching(params, false);
+		const remainingMarkers = params.messages.flatMap((message: any) =>
+			Array.isArray(message.content)
+				? message.content.filter((part: any) => part.prompt_cache_breakpoint)
+				: [],
+		);
+		expect(remainingMarkers).toHaveLength(1);
+	});
+
+	it('changes the GPT-5.6 cache key when stable instructions, tools, or response schema change', async () => {
 		const base: any = {
 			model: 'gpt-5.6-sol',
-			messages: [{ role: 'system', content: 'base' }, { role: 'user', content: 'hello' }],
+			messages: [{ role: 'system', content: 'base' }, { role: 'developer', content: 'policy' }, { role: 'user', content: 'hello' }],
 			tools: [],
 		};
 		const changedSystem = structuredClone(base);
 		changedSystem.messages[0].content = 'different';
 		const changedTools = structuredClone(base);
 		changedTools.tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }];
+		const changedSchema = structuredClone(base);
+		changedSchema.response_format = { type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object' } } };
 		await Promise.all([
 			applyGpt56PromptCaching(base),
 			applyGpt56PromptCaching(changedSystem),
 			applyGpt56PromptCaching(changedTools),
+			applyGpt56PromptCaching(changedSchema),
 		]);
 		expect(changedSystem.prompt_cache_key).not.toBe(base.prompt_cache_key);
 		expect(changedTools.prompt_cache_key).not.toBe(base.prompt_cache_key);
+		expect(changedSchema.prompt_cache_key).not.toBe(base.prompt_cache_key);
+	});
+
+	it('applies identical history caching metadata to streaming and non-streaming calls', async () => {
+		const messages: any = [
+			{ role: 'system', content: 'stable' },
+			{ role: 'user', content: 'first' },
+			{ role: 'assistant', content: 'answer' },
+			{ role: 'user', content: 'second' },
+		];
+		const nonStreaming = new OpenAIProvider('sk-test') as any;
+		let nonStreamingParams: any;
+		nonStreaming.client.chat.completions.create = mock(async (params: any) => {
+			nonStreamingParams = structuredClone(params);
+			return { choices: [{ message: { content: 'ok' } }] };
+		});
+		await nonStreaming.createCompletion({
+			model: 'gpt-5.6-luna',
+			messages: structuredClone(messages),
+			gpt56HistoryCacheEligible: true,
+		});
+
+		const streaming = new OpenAIProvider('sk-test') as any;
+		let streamingParams: any;
+		streaming.client.chat.completions.create = mock((params: any) => {
+			streamingParams = structuredClone(params);
+			return (async function* () {
+				yield { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] };
+			})();
+		});
+		await readStream(await streaming.createStreamingCompletion({
+			model: 'gpt-5.6-luna',
+			messages: structuredClone(messages),
+			stream: true,
+			gpt56HistoryCacheEligible: true,
+		}));
+
+		expect(streamingParams.prompt_cache_key).toBe(nonStreamingParams.prompt_cache_key);
+		expect(streamingParams.prompt_cache_options).toEqual(nonStreamingParams.prompt_cache_options);
+		expect(streamingParams.messages).toEqual(nonStreamingParams.messages);
+		expect(JSON.stringify(streamingParams)).not.toContain('gpt56HistoryCacheEligible');
 	});
 
 	it('leaves pre-GPT-5.6 requests unchanged', async () => {
@@ -342,7 +807,7 @@ describe('OpenAI API accounting and routing', () => {
 			model: 'gpt-5.5',
 			messages: [{ role: 'system', content: 'stable' }, { role: 'user', content: 'hello' }],
 		};
-		await applyGpt56PromptCaching(params);
+		await applyGpt56PromptCaching(params, true);
 		expect(params.prompt_cache_key).toBeUndefined();
 		expect(params.prompt_cache_options).toBeUndefined();
 		expect(params.messages[0].content).toBe('stable');
@@ -426,20 +891,21 @@ describe('OpenAI API accounting and routing', () => {
 	// Sentry SCREENPIPE-CLI / orphan tool messages — when chat history is
 	// pruned a tool-role message can survive without its originating
 	// assistant tool_calls, which OpenAI rejects with a 400.
-	it('drops orphan tool messages whose tool_call_id never appeared', () => {
+	it('preserves orphan tool output as historical data', () => {
 		const provider = new OpenAIProvider('sk-test') as any;
 		const formatted = provider.formatMessages([
 			{ role: 'user', content: 'hi' },
 			{ role: 'tool', content: 'ghost result', tool_call_id: 'call_ghost' },
 			{ role: 'user', content: 'continue' },
 		]);
-		expect(formatted).toHaveLength(2);
-		expect(formatted.map((m: any) => m.role)).toEqual(['user', 'user']);
+		expect(formatted).toHaveLength(3);
+		expect(formatted.map((m: any) => m.role)).toEqual(['user', 'user', 'user']);
+		expect(formatted[1].content).toContain('ghost result');
 	});
 
 	// Tool messages with no tool_call_id at all are equally invalid — OpenAI
 	// requires one to bind back to the prior assistant.tool_calls turn.
-	it('drops tool messages with missing tool_call_id', () => {
+	it('preserves tool output with missing tool_call_id as historical data', () => {
 		const provider = new OpenAIProvider('sk-test') as any;
 		const formatted = provider.formatMessages([
 			{ role: 'user', content: 'list files' },
@@ -450,8 +916,9 @@ describe('OpenAI API accounting and routing', () => {
 			},
 			{ role: 'tool', content: 'orphan output, no id' },
 		]);
-		expect(formatted).toHaveLength(2);
-		expect(formatted.map((m: any) => m.role)).toEqual(['user', 'assistant']);
+		expect(formatted).toHaveLength(3);
+		expect(formatted.map((m: any) => m.role)).toEqual(['user', 'assistant', 'user']);
+		expect(formatted[2].content).toContain('orphan output, no id');
 	});
 
 	// Sentry SCREENPIPE-AI-PROXY-Y: "400 Unsupported value: 'temperature'

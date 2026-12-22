@@ -11,19 +11,139 @@ use super::{install_spawned_pid, AgentExecutor, AgentOutput, ExecutionHandle};
 use anyhow::{anyhow, Result};
 use arc_swap::ArcSwap;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
 
-pub const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent@0.83.0";
-pub const PI_AI_PACKAGE: &str = "@earendil-works/pi-ai@0.83.0";
+static USER_SKILL_SYNC_LOCK: Mutex<()> = Mutex::new(());
+static PI_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Backend runner accounting only; never infer a tenant from prompts or change auth.
+fn cloud_pipe_headers(enterprise_hash: Option<&str>) -> serde_json::Value {
+    let mut headers = json!({
+        "x-screenpipe-latency": "background",
+        "x-screenpipe-workload": "pipe"
+    });
+    if let Some(hash) = enterprise_hash.filter(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        headers["X-Screenpipe-Enterprise-Id-Hash"] = json!(hash);
+        headers["X-Screenpipe-AI-Operation"] = json!("cloud-pipes");
+    }
+    headers
+}
+
+struct PiPromptInput {
+    user_prompt: std::fs::File,
+    system_prompt: Option<tempfile::NamedTempFile>,
+}
+
+/// Which pi flag carries a pipe's instructions.
+///
+/// Anthropic gets `--append-system-prompt` (appends after pi's own generic
+/// "you are a coding assistant" preamble) to keep that preamble a stable,
+/// cacheable prefix. Every other provider gets `--system-prompt` (full
+/// replace): pi's generic coding-assistant framing isn't relevant to a pipe's
+/// job in the first place, and weaker/local models were observed losing track
+/// of the pipe's actual instructions when they're appended after a
+/// differently-themed preamble instead of being the primary framing.
+fn system_prompt_flag(resolved_provider: &str) -> &'static str {
+    if matches!(resolved_provider, "anthropic" | "anthropic-byok") {
+        "--append-system-prompt"
+    } else {
+        "--system-prompt"
+    }
+}
+
+fn prepare_pi_prompt_input(
+    prompt: &str,
+    pipe_system_prompt: Option<&str>,
+) -> Result<PiPromptInput> {
+    // Pi 0.84.1 treats piped stdin as the initial user message without adding
+    // attachment markup. A seeked tempfile avoids both the Windows command-line
+    // limit and the deadlock risk of writing a large prompt into a child pipe.
+    let mut user_prompt = tempfile::tempfile()?;
+    user_prompt.write_all(prompt.as_bytes())?;
+    user_prompt.seek(std::io::SeekFrom::Start(0))?;
+
+    // Pi resolves an existing --append-system-prompt value as a UTF-8 file.
+    // Keep the named file alive until the child exits so the user/system roles
+    // and the system-prefix caching boundary remain unchanged.
+    let system_prompt = pipe_system_prompt
+        .map(|prompt| -> Result<_> {
+            let mut file = tempfile::NamedTempFile::new()?;
+            file.write_all(prompt.as_bytes())?;
+            file.flush()?;
+            Ok(file)
+        })
+        .transpose()?;
+
+    Ok(PiPromptInput {
+        user_prompt,
+        system_prompt,
+    })
+}
+
+fn user_skill_fingerprint(root: &Path) -> std::io::Result<String> {
+    fn hash_dir(root: &Path, dir: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
+        let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
+            let file_type = entry.file_type()?;
+            if !file_type.is_dir() && !file_type.is_file() {
+                continue;
+            }
+
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+            hasher.update(if file_type.is_dir() { b"d" } else { b"f" });
+            hasher.update((relative.len() as u64).to_le_bytes());
+            hasher.update(relative.as_bytes());
+
+            if file_type.is_dir() {
+                hash_dir(root, &path, hasher)?;
+            } else {
+                let mut file = std::fs::File::open(path)?;
+                let mut buffer = [0_u8; 16 * 1024];
+                loop {
+                    let read = file.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut hasher = Sha256::new();
+    hash_dir(root, root, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent@0.84.1";
+pub const PI_AI_PACKAGE: &str = "@earendil-works/pi-ai@0.84.1";
+// Keep the required extension compatible with the pinned Pi host. Newer
+// pi-subagents releases use host APIs that 0.84.1 does not export.
+pub const REQUIRED_PI_EXTENSION_PACKAGE: &str = "npm:pi-subagents@0.70.0";
+pub const TINFOIL_SDK_VERSION: &str = "1.2.1";
 pub const PI_NAMESPACE_DIR: &str = "@earendil-works";
 pub const SCREENPIPE_API_URL: &str = "https://api.screenpipe.com/v1";
+const PI_INSTALL_ARGS: [&str; 3] = ["install", "--force", "--ignore-scripts"];
 const CUSTOM_PROVIDER_USER_AGENT: &str = "screenpipe";
+const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+const GEMINI_NATIVE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
 
-/// Apply compatibility settings required by OpenAI-compatible custom endpoints.
+/// Apply compatibility settings required by custom endpoints.
 ///
 /// The OpenAI JavaScript SDK identifies itself as `OpenAI/JS ...`. Some generic
 /// API gateways reject that user agent even though they implement the OpenAI
@@ -35,9 +155,21 @@ const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
 /// origin both serve non-API routes at `/`. Older presets commonly saved one of
 /// those bare origins; repair only those proven aliases instead of guessing that
 /// every custom provider uses `/v1`.
+///
+/// Google's Gemini OpenAI-compatible endpoint returns `thought_signature` inside
+/// `tool_calls[].extra_content.google.thought_signature`, which Pi's
+/// `openai-completions` adapter drops on follow-up turns, causing HTTP 400
+/// (`missing a thought_signature in functionCall parts`) on every tool call.
+/// Route official Gemini presets through Pi's native `google-generative-ai`
+/// adapter against `https://generativelanguage.googleapis.com/v1beta`, which
+/// preserves thought signatures natively across multi-turn tool calls.
 pub fn apply_custom_provider_compat(provider: &mut serde_json::Value) {
-    if let Some(base_url) = provider.get_mut("baseUrl").and_then(|value| value.as_str()) {
-        let trimmed = base_url.trim().trim_end_matches('/');
+    let normalized_base_url = provider
+        .get("baseUrl")
+        .and_then(serde_json::Value::as_str)
+        .map(|base_url| base_url.trim().trim_end_matches('/').to_string());
+
+    if let Some(trimmed) = normalized_base_url.as_deref() {
         if trimmed.eq_ignore_ascii_case("https://ai.ai-genesis.app")
             || trimmed.eq_ignore_ascii_case("https://api.ai-genesis.app")
         {
@@ -63,6 +195,17 @@ pub fn apply_custom_provider_compat(provider: &mut serde_json::Value) {
     {
         headers.insert("User-Agent".to_string(), json!(CUSTOM_PROVIDER_USER_AGENT));
     }
+
+    let is_gemini_endpoint = normalized_base_url.as_deref().is_some_and(|base_url| {
+        base_url.eq_ignore_ascii_case(GEMINI_OPENAI_BASE_URL)
+            || base_url.eq_ignore_ascii_case(GEMINI_NATIVE_BASE_URL)
+    });
+    if !is_gemini_endpoint {
+        return;
+    }
+
+    provider_object.insert("api".to_string(), json!("google-generative-ai"));
+    provider_object.insert("baseUrl".to_string(), json!(GEMINI_NATIVE_BASE_URL));
 }
 
 /// Windows creation flags for background agent spawns: CREATE_NO_WINDOW
@@ -140,10 +283,71 @@ impl KillOnDropJob {
 }
 
 #[cfg(windows)]
+async fn retain_child_job_or_recover_completion(
+    child: &mut tokio::process::Child,
+    assignment: std::io::Result<KillOnDropJob>,
+    description: &str,
+) -> Result<Option<KillOnDropJob>> {
+    match assignment {
+        Ok(job) => Ok(Some(job)),
+        Err(assignment_error) => {
+            // ACP commands first enter the process guard's own kill-on-close Job.
+            // Therefore a completed guard cannot leave an uncontained wrapped tree.
+            // Non-ACP builds have no equivalent guarantee and always fail closed.
+            #[cfg(feature = "acp")]
+            let observation = match child.try_wait() {
+                Ok(Some(status)) => {
+                    warn!(
+                        "{description} exited with {status} before outer cleanup Job assignment ({assignment_error}); preserving its completed result because the ACP process guard already contained the tree"
+                    );
+                    return Ok(None);
+                }
+                Ok(None) => "live child observed".to_string(),
+                Err(error) => format!("failed: {error}"),
+            };
+
+            #[cfg(not(feature = "acp"))]
+            let observation = "not attempted (ACP process guard unavailable)".to_string();
+
+            let kill_result = child.start_kill();
+            let wait_result = child.wait().await;
+            Err(anyhow!(
+                "failed to contain {description}: {assignment_error}; process-state observation: {}; cleanup request: {}; reap: {}",
+                observation,
+                kill_result
+                    .err()
+                    .map_or_else(|| "accepted".to_string(), |error| error.to_string()),
+                wait_result
+                    .err()
+                    .map_or_else(|| "completed".to_string(), |error| error.to_string())
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn install_live_child_pid(child: &tokio::process::Child, shared_pid: &super::SharedPid) {
+    if let Some(pid) = child.id() {
+        if install_spawned_pid(shared_pid, pid) {
+            let _ = kill_process_group(pid);
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Drop for KillOnDropJob {
     fn drop(&mut self) {
         unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE makes CloseHandle the native
+            // termination request for every process still assigned to the job.
+            // Stop remains asynchronous; callers must not treat guard drop as
+            // proof that Windows has finished process teardown.
+            if windows_sys::Win32::Foundation::CloseHandle(self.0) == 0 {
+                error!(
+                    "failed to close Windows process cleanup job: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
     }
 }
@@ -154,21 +358,43 @@ const MAX_RATE_LIMIT_RETRIES: usize = 3;
 const RATE_LIMIT_DEFAULT_WAIT_SECS: u64 = 10;
 /// Cap so an oversized `reset_in` can't stall a pipe run indefinitely.
 const RATE_LIMIT_MAX_WAIT_SECS: u64 = 60;
+/// Total time budget for retrying `hosted_ai_capacity_reserved` contention.
+/// Unlike a provider rate limit this error means a sibling chat/pipe is briefly
+/// holding the shared hosted-AI slot, not that anything is wrong, so it gets a
+/// time budget instead of `MAX_RATE_LIMIT_RETRIES`.
+///
+/// This must stay well below the run's enclosing timeout
+/// (`pipes::DEFAULT_TIMEOUT_SECS`, 600s). Waiting for the gateway's full
+/// reservation TTL would let contention alone consume the entire budget, so the
+/// outer `tokio::time::timeout` would kill the run at the same moment the slot
+/// freed up: the user waits the full timeout and still gets nothing done. A
+/// fraction of the timeout keeps contention survivable while leaving the
+/// majority of the run for actual work.
+const CAPACITY_RESERVED_MAX_WAIT_SECS: u64 = 180;
+
+/// Parse a `"field": <digits>` JSON number out of a pi error payload.
+fn parse_json_number_field(text: &str, field: &str) -> Option<u64> {
+    let needle = format!("\"{field}\"");
+    let idx = text.find(&needle)?;
+    let rest = &text[idx + needle.len()..];
+    let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
 
 /// Parse the rate-limit retry hint (in seconds) from a pi error payload.
 ///
-/// The cloud gateway returns a 429 body containing `"reset_in":<secs>` plus a
-/// human-readable "Please wait N seconds". We prefer the structured `reset_in`
-/// field and fall back to the prose. Returns `None` when no hint is present.
+/// The cloud gateway returns a 429 body containing `"reset_in":<secs>` for
+/// provider rate limits, or `"retry_after_seconds":<secs>` for
+/// `hosted_ai_capacity_reserved` contention, plus a human-readable "Please
+/// wait N seconds". We prefer the structured fields and fall back to the
+/// prose. Returns `None` when no hint is present.
 fn parse_rate_limit_reset_secs(text: &str) -> Option<u64> {
-    // Prefer the structured "reset_in" field.
-    if let Some(idx) = text.find("\"reset_in\"") {
-        let rest = &text[idx + "\"reset_in\"".len()..];
-        let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(secs) = digits.parse::<u64>() {
-            return Some(secs);
-        }
+    if let Some(secs) = parse_json_number_field(text, "reset_in") {
+        return Some(secs);
+    }
+    if let Some(secs) = parse_json_number_field(text, "retry_after_seconds") {
+        return Some(secs);
     }
     // Fall back to the human-readable "wait N seconds".
     let lower = text.to_lowercase();
@@ -199,6 +425,129 @@ fn is_rate_limit_error(text: &str) -> bool {
         || lower.contains("requests per minute")
         || lower.contains("too many requests")
         || lower.contains("\"reset_in\"")
+        || lower.contains("hosted_ai_capacity_reserved")
+}
+
+/// Whether a pi failure is hosted-AI capacity contention
+/// (`hosted_ai_capacity_reserved`) rather than a real provider rate limit.
+///
+/// The shared hosted-AI slot is briefly held by a sibling chat or pipe; the
+/// gateway's `retry_after_seconds` hint is honored until it clears or the
+/// reservation TTL (`CAPACITY_RESERVED_MAX_WAIT_SECS`) expires, instead of
+/// the fixed `MAX_RATE_LIMIT_RETRIES` used for other rate limits.
+fn is_capacity_reserved_error(text: &str) -> bool {
+    text.to_lowercase().contains("hosted_ai_capacity_reserved")
+}
+
+/// Outcome of [`next_rate_limit_retry`]: retry after `wait_secs`, tagged with
+/// whether this was hosted-AI capacity contention (for logging/telemetry).
+struct RateLimitRetryDecision {
+    wait_secs: u64,
+    capacity_reserved: bool,
+}
+
+/// Decide whether a failed pi run should be retried, and for how long to wait.
+///
+/// Pure retry policy, isolated from the I/O loop in `run_streaming` so it can
+/// be exercised without spawning a real pi subprocess. `plain_rate_limit_retries`
+/// and `capacity_reserved_waited_secs` are independent budget counters
+/// accumulated *before* this attempt — kept separate so a run that alternates
+/// between the two error classes doesn't let one exhaust the other's budget.
+/// Returns `None` once the applicable budget is exhausted:
+/// `MAX_RATE_LIMIT_RETRIES` attempts for a generic rate limit, or
+/// `CAPACITY_RESERVED_MAX_WAIT_SECS` of total wait for
+/// `hosted_ai_capacity_reserved` contention.
+fn next_rate_limit_retry(
+    stderr: &str,
+    plain_rate_limit_retries: usize,
+    capacity_reserved_waited_secs: u64,
+) -> Option<RateLimitRetryDecision> {
+    if !is_rate_limit_error(stderr) {
+        return None;
+    }
+    let capacity_reserved = is_capacity_reserved_error(stderr);
+    if capacity_reserved {
+        if capacity_reserved_waited_secs >= CAPACITY_RESERVED_MAX_WAIT_SECS {
+            return None;
+        }
+    } else if plain_rate_limit_retries >= MAX_RATE_LIMIT_RETRIES {
+        return None;
+    }
+    let wait_secs = parse_rate_limit_reset_secs(stderr)
+        .unwrap_or(RATE_LIMIT_DEFAULT_WAIT_SECS)
+        .clamp(1, RATE_LIMIT_MAX_WAIT_SECS);
+    Some(RateLimitRetryDecision {
+        wait_secs,
+        capacity_reserved,
+    })
+}
+
+/// Drive a failed pi run through rate-limit / capacity-contention retries
+/// until it succeeds or `next_rate_limit_retry` exhausts the applicable
+/// budget.
+///
+/// Extracted out of `run_streaming` so the retry *loop* — not just the pure
+/// `next_rate_limit_retry` policy — can be driven directly in tests via a
+/// fake `respawn`, under tokio's virtual clock, instead of only exercising
+/// the policy function in isolation.
+async fn retry_rate_limited_output<F, Fut>(
+    mut output: AgentOutput,
+    line_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    mut respawn: F,
+) -> Result<AgentOutput>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<AgentOutput>>,
+{
+    // `attempt` is a monotonic counter for logging only. The two retry
+    // budgets below stay independent so a run that alternates between plain
+    // rate limits and capacity contention can't have one exhaust the other's
+    // allowance.
+    let mut attempt = 0usize;
+    let mut plain_rate_limit_retries = 0usize;
+    let mut capacity_reserved_waited_secs = 0u64;
+    loop {
+        if output.success {
+            break;
+        }
+        let Some(decision) = next_rate_limit_retry(
+            &output.stderr,
+            plain_rate_limit_retries,
+            capacity_reserved_waited_secs,
+        ) else {
+            break;
+        };
+        attempt += 1;
+        let wait_secs = decision.wait_secs;
+        if decision.capacity_reserved {
+            capacity_reserved_waited_secs += wait_secs;
+            warn!(
+                "pi hit hosted AI capacity contention (attempt {}, {}/{}s waited), waiting {}s before retry (stderr: {})",
+                attempt,
+                capacity_reserved_waited_secs,
+                CAPACITY_RESERVED_MAX_WAIT_SECS,
+                wait_secs,
+                output.stderr.trim()
+            );
+        } else {
+            plain_rate_limit_retries += 1;
+            warn!(
+                "pi rate limited (attempt {}/{}), waiting {}s before retry (stderr: {})",
+                plain_rate_limit_retries,
+                MAX_RATE_LIMIT_RETRIES,
+                wait_secs,
+                output.stderr.trim()
+            );
+        }
+        // Surface the wait to any UI/log consumer draining line_tx.
+        let _ = line_tx.send(format!(
+            r#"{{"type":"status","kind":"rate_limit_retry","wait_secs":{},"attempt":{},"max_attempts":{},"capacity_reserved":{}}}"#,
+            wait_secs, attempt, MAX_RATE_LIMIT_RETRIES, decision.capacity_reserved
+        ));
+        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+        output = respawn().await?;
+    }
+    Ok(output)
 }
 
 /// Fetch the model catalog from the Cloudflare Worker gateway and convert
@@ -251,6 +600,19 @@ async fn fetch_models_from_gateway(
     Some(json!(models))
 }
 
+fn retired_enclave_model(model: &str) -> bool {
+    matches!(
+        model
+            .trim()
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "glm-5.3-flash-reap50-iq3m" | "gemma4-e4b" | "gemma4-e2b"
+    )
+}
+
 /// Turn the gateway catalog into Pi's provider catalog. The gateway retains
 /// locked models for UI upgrade prompts, while Pi treats every listed model as
 /// selectable. Omit locked entries here so a pipe never appears to select a
@@ -258,6 +620,7 @@ async fn fetch_models_from_gateway(
 fn gateway_models_to_pi_models(data: &[serde_json::Value]) -> Vec<serde_json::Value> {
     data.iter()
         .filter(|m| !m.get("locked").and_then(|v| v.as_bool()).unwrap_or(false))
+        .filter(|m| !retired_enclave_model(m.get("id").and_then(|v| v.as_str()).unwrap_or("")))
         .map(|m| {
             let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let name = m.get("name").and_then(|v| v.as_str()).unwrap_or(id);
@@ -282,6 +645,7 @@ fn gateway_models_to_pi_models(data: &[serde_json::Value]) -> Vec<serde_json::Va
                 "id": id,
                 "name": name,
                 "reasoning": reasoning,
+                "api": "openai-completions",
                 "input": ["text", "image"],
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
                 "contextWindow": ctx,
@@ -425,52 +789,17 @@ impl PiExecutor {
         self
     }
 
-    /// User policy: when the marker file
-    /// `~/.screenpipe/cloud_media_analysis.disabled` exists, the
-    /// screenpipe-api skill is installed WITHOUT the Gemma 4 E4B
-    /// confidential-enclave block. Default (no marker) = enabled, so
-    /// fresh installs ship the capability documented and Pi knows to
-    /// call `api.screenpipe.com` with `model: "gemma4-e4b"` for audio /
-    /// video / image analysis.
-    ///
-    /// Gating happens at install time (here) rather than by mutating
-    /// the rendered SKILL.md after the fact — those copies get
-    /// overwritten on every Pi run, so post-install edits don't stick.
-    fn cloud_media_analysis_enabled() -> bool {
-        let home = match dirs::home_dir() {
-            Some(h) => h,
-            None => return true,
-        };
-        !home
-            .join(".screenpipe")
-            .join("cloud_media_analysis.disabled")
-            .exists()
-    }
-
     fn render_screenpipe_api_skill() -> String {
-        let mut s = String::from(include_str!("../../assets/skills/screenpipe-api/SKILL.md"));
-        if Self::cloud_media_analysis_enabled() {
-            // Trim trailing whitespace before appending so we don't
-            // accumulate blank lines on rebuild.
-            while s.ends_with(char::is_whitespace) {
-                s.pop();
-            }
-            s.push('\n');
-            s.push('\n');
-            s.push_str(
-                include_str!("../../assets/skills/screenpipe-api/cloud_media_analysis_block.md")
-                    .trim_end(),
-            );
-            s.push('\n');
-        }
-        s
+        // The retired Gemma media capability must not be reinstalled, even when
+        // an older settings file still says cloudMediaAnalysisEnabled=true.
+        String::from(include_str!("../../assets/skills/screenpipe-api/SKILL.md"))
     }
 
     /// Install or wipe the `screenpipe-team` enterprise-admin skill under an
     /// app-owned, non-discovered root and return its exact skill file.
     ///
     /// This skill teaches pi how to query org-wide telemetry (devices,
-    /// search, records) via `https://screenpi.pe/api/enterprise/v1/*`. It
+    /// search, records, cited frame images) via the configured Enterprise API. It
     /// MUST only be present inside the separately distributed Enterprise app
     /// when the user is an admin with an active license, because exposing the
     /// prompts to non-admins is misleading (every call would 403) and dropping
@@ -588,8 +917,16 @@ impl PiExecutor {
         let skills: &[(&str, &str)] = &[
             ("screenpipe-api", api_skill.as_str()),
             (
+                "screenpipe-workflow-maintenance",
+                include_str!("../../assets/skills/screenpipe-workflow-maintenance/SKILL.md"),
+            ),
+            (
                 "screenpipe-cli",
                 include_str!("../../assets/skills/screenpipe-cli/SKILL.md"),
+            ),
+            (
+                "screenpipe-chats",
+                include_str!("../../assets/skills/screenpipe-chats/SKILL.md"),
             ),
             (
                 "render-html-report",
@@ -660,9 +997,11 @@ impl PiExecutor {
     /// [`Self::USER_SKILL_MARKER`], be deleted by a later sync. The desktop
     /// importer already rejects these names; this guards any folder that reaches
     /// the store another way.
-    const BASELINE_SKILL_NAMES: [&'static str; 4] = [
+    const BASELINE_SKILL_NAMES: [&'static str; 6] = [
         "screenpipe-api",
+        "screenpipe-workflow-maintenance",
         "screenpipe-cli",
+        "screenpipe-chats",
         "screenpipe-team",
         "render-html-report",
     ];
@@ -674,7 +1013,8 @@ impl PiExecutor {
     ///
     /// Idempotent + self-cleaning: each mirrored skill is stamped with
     /// [`Self::USER_SKILL_MARKER`]; on every call we refresh the contents of
-    /// skills still in the store and remove previously-mirrored skills that
+    /// skills changed in the store, skip managed copies whose recorded source
+    /// fingerprint still matches, and remove previously-mirrored skills that
     /// have left it. Baseline + hand-authored skills (no marker) are never
     /// touched. Best-effort: a single malformed skill is logged and skipped so
     /// it can never break a session.
@@ -686,6 +1026,9 @@ impl PiExecutor {
     /// Implementation of [`Self::sync_user_skills`] with the store path passed
     /// in, so it can be unit-tested without touching the real data dir.
     fn sync_user_skills_from(store: &Path, project_dir: &Path) -> Result<()> {
+        let _sync_guard = USER_SKILL_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dest_root = project_dir.join(".pi").join("skills");
 
         // Copy/refresh every store skill (a folder containing SKILL.md).
@@ -706,22 +1049,27 @@ impl PiExecutor {
                 if Self::BASELINE_SKILL_NAMES.contains(&key.as_str()) {
                     continue;
                 }
+                store_keys.insert(key.clone());
                 let dest = dest_root.join(&key);
                 let copy = (|| -> std::io::Result<()> {
+                    let fingerprint = user_skill_fingerprint(&src)?;
+                    let marker = format!(
+                        "mirrored from <data>/skills by screenpipe\nfingerprint={fingerprint}\n"
+                    );
+                    if std::fs::read_to_string(dest.join(Self::USER_SKILL_MARKER))
+                        .is_ok_and(|existing| existing == marker)
+                    {
+                        return Ok(());
+                    }
                     if dest.exists() {
                         std::fs::remove_dir_all(&dest)?;
                     }
                     crate::paths::copy_dir_all(&src, &dest)?;
-                    std::fs::write(
-                        dest.join(Self::USER_SKILL_MARKER),
-                        b"mirrored from <data>/skills by screenpipe\n",
-                    )?;
+                    std::fs::write(dest.join(Self::USER_SKILL_MARKER), marker)?;
                     Ok(())
                 })();
                 match copy {
-                    Ok(()) => {
-                        store_keys.insert(key);
-                    }
+                    Ok(()) => {}
                     Err(e) => warn!("failed to mirror user skill {:?}: {}", src, e),
                 }
             }
@@ -797,9 +1145,19 @@ impl PiExecutor {
                 Box::new(|_| true), // always installed — unified API skill
             ),
             (
+                "screenpipe-workflow-maintenance",
+                include_str!("../../assets/skills/screenpipe-workflow-maintenance/SKILL.md"),
+                Box::new(|_| true), // guidance only; existing API permissions still apply
+            ),
+            (
                 "screenpipe-cli",
                 include_str!("../../assets/skills/screenpipe-cli/SKILL.md"),
                 Box::new(|_| true), // always installed — pipe & connection management
+            ),
+            (
+                "screenpipe-chats",
+                include_str!("../../assets/skills/screenpipe-chats/SKILL.md"),
+                Box::new(|_| true), // search is read-only; unattended delivery is tool-gated
             ),
             (
                 "render-html-report",
@@ -872,6 +1230,92 @@ impl PiExecutor {
         Ok(())
     }
 
+    /// Normal tools and MCP must use the scheduled Pipe's scoped recorder access.
+    /// Interactive chats without a permissions file keep their existing auth.
+    fn configure_local_api(&self, cmd: &mut tokio::process::Command, dir: &Path) -> Result<()> {
+        let permissions = dir.join(".screenpipe-permissions.json");
+        let key = if permissions.exists() {
+            let value: serde_json::Value = serde_json::from_slice(&std::fs::read(permissions)?)?;
+            let base = value["api_base"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Pipe recorder address unavailable"))?;
+            let url = reqwest::Url::parse(base)?;
+            if url.scheme() != "http"
+                || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            {
+                anyhow::bail!("Pipe requires its local recorder");
+            }
+            let token = value["pipe_token"]
+                .as_str()
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| anyhow!("Pipe recorder token unavailable"))?;
+            cmd.env("SCREENPIPE_LOCAL_API_URL", base);
+            cmd.env(
+                "SCREENPIPE_PORT",
+                url.port_or_known_default().unwrap_or(3030).to_string(),
+            );
+            Some(token.to_owned())
+        } else {
+            self.api_auth_key.clone()
+        };
+        if let Some(key) = key {
+            cmd.env("SCREENPIPE_LOCAL_API_KEY", &key);
+            cmd.env("SCREENPIPE_API_AUTH_KEY", key); // deprecated alias
+        }
+        Ok(())
+    }
+
+    /// Install the shared self-improvement extension for native Pi sessions.
+    /// It exposes the same profile and skill-management contract ACP agents
+    /// receive from the bundled screenpipe-tools MCP server.
+    pub fn ensure_self_improvement_extension(project_dir: &Path) -> Result<()> {
+        let ext_dir = project_dir.join(".pi").join("extensions");
+        std::fs::create_dir_all(&ext_dir)?;
+        let ext_content = include_str!("../../assets/extensions/self-improvement.ts");
+        let ext_path = ext_dir.join("self-improvement.ts");
+        std::fs::write(&ext_path, ext_content)?;
+        debug!("self-improvement extension installed at {:?}", ext_path);
+        // Retire the duplicate history tools in both existing chats and tasks.
+        let legacy_memory = ext_dir.join("workflow-memory.ts");
+        if legacy_memory.exists() {
+            std::fs::remove_file(legacy_memory)?;
+        }
+        // Remove the retired workflow tool layer in existing installations too.
+        let legacy_catalog = ext_dir.join("workflow-catalog.ts");
+        if legacy_catalog.exists() {
+            std::fs::remove_file(legacy_catalog)?;
+        }
+
+        if project_dir.file_name().and_then(|name| name.to_str()) == Some("skill-learning")
+            && project_dir.join("pipe.md").is_file()
+        {
+            // The task requires its restricted tool surface. Fail the run if
+            // configuration or installation is missing; never silently fall
+            // back to the general-purpose self-improvement tools.
+            let _: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+                project_dir.join(".screenpipe-learning-config.json"),
+            )?)?;
+            std::fs::write(
+                ext_dir.join("skill-learning.ts"),
+                include_str!("../../assets/extensions/skill-learning.ts"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Install inter-chat discovery and delivery for an interactive chat.
+    /// Pipe executors do not call this: cross-chat sends are intentionally a
+    /// user-facing chat capability, not ambient automation authority.
+    pub fn ensure_chat_control_extension(project_dir: &Path) -> Result<()> {
+        let ext_dir = project_dir.join(".pi").join("extensions");
+        std::fs::create_dir_all(&ext_dir)?;
+        let ext_content = include_str!("../../assets/extensions/chat-control.ts");
+        let ext_path = ext_dir.join("chat-control.ts");
+        std::fs::write(&ext_path, ext_content)?;
+        debug!("chat-control extension installed at {:?}", ext_path);
+        Ok(())
+    }
+
     /// Install the register-artifact extension so pipes can register files
     /// as artifacts mid-execution via the local /artifacts/register API.
     pub fn ensure_register_artifact_extension(project_dir: &Path) -> Result<()> {
@@ -897,6 +1341,27 @@ impl PiExecutor {
         let _ = std::fs::remove_file(ext_dir.join("view-data.ts"));
         debug!("structured-output extension installed at {:?}", ext_path);
         Ok(())
+    }
+
+    pub fn ensure_workflow_workspace_extension(project_dir: &Path) -> Result<()> {
+        let dir = project_dir.join(".pi/extensions");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("workflow-workspace.ts"),
+            include_str!("../../assets/extensions/workflow-workspace.ts"),
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_tinfoil_extension(project_dir: &Path) -> Result<()> {
+        // Remove only the app-owned entry point from previous installations.
+        // Other extensions and cached libraries are left untouched.
+        let path = project_dir.join(".pi/extensions/tinfoil.ts");
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn ensure_context_pruning_extension(project_dir: &Path) -> Result<()> {
@@ -998,6 +1463,13 @@ impl PiExecutor {
         model: Option<&str>,
         provider_url: Option<&str>,
     ) -> Result<()> {
+        if matches!(
+            provider,
+            None | Some("screenpipe" | "screenpipe-cloud" | "pi")
+        ) && model.is_some_and(retired_enclave_model)
+        {
+            anyhow::bail!("model_retired: This confidential AI model is no longer available. Choose another AI model. No request was sent to another provider.");
+        }
         let config_dir = get_pi_config_dir()?;
         std::fs::create_dir_all(&config_dir)?;
 
@@ -1050,7 +1522,9 @@ impl PiExecutor {
             // PiExecutor only runs pipes (PipeManager: scheduled / run-now),
             // which are latency-tolerant, so tag every cloud LLM call as
             // background. The gateway then serves it on the cheaper, best-effort
-            // Vertex flex tier (resolveLatencyClass). Pi merges provider
+            // Vertex flex tier (resolveLatencyClass). The workload marker keeps
+            // safety-refusal rescue scoped to unattended Pipes rather than
+            // interactive chat or other background helpers. Pi merges provider
             // `headers` into each request (see pi-coding-agent model-registry),
             // and an old gateway simply ignores the unknown header (→ standard),
             // so there's no deploy-order coupling.
@@ -1059,7 +1533,7 @@ impl PiExecutor {
                 "api": "openai-completions",
                 "apiKey": api_key_value,
                 "authHeader": true,
-                "headers": { "x-screenpipe-latency": "background" },
+                "headers": cloud_pipe_headers(std::env::var("SCREENPIPE_ENTERPRISE_ID_HASH").ok().as_deref()),
                 "models": models
             });
 
@@ -1296,7 +1770,7 @@ impl PiExecutor {
         provider: &str,
     ) -> (String, Option<String>) {
         let base = Self::resolve_model(requested, provider);
-        if provider != "screenpipe" {
+        if provider != "screenpipe" || retired_enclave_model(&base) {
             return (base, None);
         }
 
@@ -1364,6 +1838,11 @@ impl PiExecutor {
     /// `Ok(model)`  → the requested model is allowed (or we can't validate).
     /// `Err(model)` → requested not allowed; the returned value is the fallback.
     fn pick_allowed_model(requested: &str, allowed: &[String]) -> Result<String, String> {
+        // Confidential selection is a transport promise. An unavailable model
+        // must fail rather than downgrade to a plaintext hosted provider.
+        if retired_enclave_model(requested) {
+            return Ok(requested.to_string());
+        }
         // No catalog, or only the gateway fallback sentinel → we
         // couldn't actually validate, so don't second-guess the requested
         // model. Without the sentinel check the `["auto"]` list returned by
@@ -1416,12 +1895,20 @@ impl PiExecutor {
         continue_session: bool,
         pipe_system_prompt: Option<&str>,
     ) -> Result<AgentOutput> {
-        let mut cmd = build_async_command(pi_path);
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
+        super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
+        let PiPromptInput {
+            user_prompt,
+            system_prompt,
+        } = prepare_pi_prompt_input(prompt, pipe_system_prompt)?;
+        let mut cmd = build_async_command(pi_path)?;
+        if package_lease.is_some() {
+            cmd.kill_on_drop(true);
+        }
         cmd.current_dir(working_dir);
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
         });
-        // Flags MUST come before -p on Windows (see spawn_pi_streaming comment)
         if continue_session {
             cmd.arg("--continue");
         } else {
@@ -1429,22 +1916,12 @@ impl PiExecutor {
         }
         cmd.arg("--provider").arg(resolved_provider);
         cmd.arg("--model").arg(model);
-        if let Some(sys) = pipe_system_prompt {
-            // Anthropic gets --append-system-prompt (appends after pi's own
-            // generic "you are a coding assistant" preamble) to keep that
-            // preamble a stable, cacheable prefix. Every other provider gets
-            // --system-prompt (full replace) — pi's generic coding-assistant
-            // framing isn't relevant to a pipe's job in the first place, and
-            // weaker/local models were observed losing track of the pipe's
-            // actual instructions when they're appended after a differently-
-            // themed preamble instead of being the primary framing.
-            if matches!(resolved_provider, "anthropic" | "anthropic-byok") {
-                cmd.arg("--append-system-prompt").arg(sys);
-            } else {
-                cmd.arg("--system-prompt").arg(sys);
-            }
+        if let Some(ref sys) = system_prompt {
+            cmd.arg(system_prompt_flag(resolved_provider))
+                .arg(sys.path());
         }
-        cmd.arg("-p").arg(prompt);
+        cmd.arg("-p");
+        cmd.stdin(std::process::Stdio::from(user_prompt));
 
         let cloud_token = self.current_user_token();
         if let Some(ref token) = cloud_token {
@@ -1485,10 +1962,7 @@ impl PiExecutor {
         // pipe.md files that hardcoded the old name (e.g. an older
         // meeting-summary install on disk that install_builtin_pipes won't
         // overwrite). TODO(remove next release): drop SCREENPIPE_API_AUTH_KEY.
-        if let Some(ref key) = self.api_auth_key {
-            cmd.env("SCREENPIPE_LOCAL_API_KEY", key);
-            cmd.env("SCREENPIPE_API_AUTH_KEY", key); // deprecated alias
-        }
+        self.configure_local_api(&mut cmd, working_dir)?;
 
         // Auto-auth the agent's `curl localhost:3030/...` calls via a bash
         // shim sourced from $BASH_ENV on every subshell. See bash_env.rs.
@@ -1511,24 +1985,24 @@ impl PiExecutor {
         #[cfg(windows)]
         cmd.creation_flags(BACKGROUND_SPAWN_FLAGS);
 
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
         let pid = child.id();
 
         #[cfg(windows)]
-        let _process_tree_guard = match KillOnDropJob::assign(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                warn!(
-                    "failed to assign pi process {} to cleanup job: {}",
-                    pid.unwrap_or_default(),
-                    error
-                );
-                None
-            }
-        };
+        let assignment = KillOnDropJob::assign(&child);
+        #[cfg(windows)]
+        let _process_tree_guard = retain_child_job_or_recover_completion(
+            &mut child,
+            assignment,
+            &format!("pi process {}", pid.unwrap_or_default()),
+        )
+        .await?;
+        #[cfg(windows)]
+        let pid = child.id();
 
         // Set PID synchronously. If a stop was requested before spawn
         // completed, honor it immediately against the fresh process group.
+        #[cfg(unix)]
         if let (Some(ref sp), Some(p)) = (&shared_pid, pid) {
             if install_spawned_pid(sp, p) {
                 // If the child is still entering setsid(), this first TERM can
@@ -1536,6 +2010,10 @@ impl PiExecutor {
                 // SIGKILL pass covers that short window.
                 let _ = kill_process_group(p);
             }
+        }
+        #[cfg(windows)]
+        if let Some(ref sp) = shared_pid {
+            install_live_child_pid(&child, sp);
         }
 
         let output = child.wait_with_output().await?;
@@ -1568,18 +2046,25 @@ impl PiExecutor {
         shared_pid: Option<super::SharedPid>,
         line_tx: tokio::sync::mpsc::UnboundedSender<String>,
         continue_session: bool,
+        thinking_level: Option<&str>,
         pipe_system_prompt: Option<&str>,
         mcp_server_allowlist: Option<&[String]>,
         session_owner: Option<&str>,
     ) -> Result<AgentOutput> {
-        let mut cmd = build_async_command(pi_path);
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
+        super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
+        let PiPromptInput {
+            user_prompt,
+            system_prompt,
+        } = prepare_pi_prompt_input(prompt, pipe_system_prompt)?;
+        let mut cmd = build_async_command(pi_path)?;
+        if package_lease.is_some() {
+            cmd.kill_on_drop(true);
+        }
         cmd.current_dir(working_dir);
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
         });
-        // Flags MUST come before -p on Windows: cmd.exe /C passes everything
-        // as a single string, and the long prompt text can break arg parsing
-        // if flags come after it.
         cmd.arg("--mode").arg("json");
         // pi 0.80 gates project-dir resources (.pi/extensions — mcp-bridge,
         // connection-gate, …) behind a project-trust prompt that can never be
@@ -1594,22 +2079,15 @@ impl PiExecutor {
         }
         cmd.arg("--provider").arg(resolved_provider);
         cmd.arg("--model").arg(model);
-        // Anthropic gets --append-system-prompt (appends after pi's own
-        // generic "you are a coding assistant" preamble) to keep that
-        // preamble a stable, cacheable prefix. Every other provider gets
-        // --system-prompt (full replace) — pi's generic coding-assistant
-        // framing isn't relevant to a pipe's job in the first place, and
-        // weaker/local models were observed losing track of the pipe's
-        // actual instructions when they're appended after a differently-
-        // themed preamble instead of being the primary framing.
-        if let Some(sys) = pipe_system_prompt {
-            if matches!(resolved_provider, "anthropic" | "anthropic-byok") {
-                cmd.arg("--append-system-prompt").arg(sys);
-            } else {
-                cmd.arg("--system-prompt").arg(sys);
-            }
+        if let Some(level) = thinking_level {
+            cmd.arg("--thinking").arg(level);
         }
-        cmd.arg("-p").arg(prompt);
+        if let Some(ref sys) = system_prompt {
+            cmd.arg(system_prompt_flag(resolved_provider))
+                .arg(sys.path());
+        }
+        cmd.arg("-p");
+        cmd.stdin(std::process::Stdio::from(user_prompt));
 
         let cloud_token = self.current_user_token();
         if let Some(ref token) = cloud_token {
@@ -1644,21 +2122,14 @@ impl PiExecutor {
         }
 
         // See spawn_pi above — TODO(remove next release): drop the deprecated alias.
-        if let Some(ref key) = self.api_auth_key {
-            cmd.env("SCREENPIPE_LOCAL_API_KEY", key);
-            cmd.env("SCREENPIPE_API_AUTH_KEY", key); // deprecated alias
-        }
+        self.configure_local_api(&mut cmd, working_dir)?;
 
         if let Some(ids) = mcp_server_allowlist {
             cmd.env("SCREENPIPE_MCP_SERVER_ALLOWLIST", ids.join(","));
         }
 
-        // Tag this run's local API calls with the owning chat/session so the
-        // owned-browser sidebar can route navigations to the right chat (the
-        // bash shim reads SCREENPIPE_SESSION_ID and adds x-screenpipe-session;
-        // the navigate handler forwards it to the frontend). For pipes this is
-        // `pipe:<name>`, which never matches an open chat's conversationId, so a
-        // background pipe's browser stays out of whatever chat is on screen.
+        // Tag local API calls with the originating session. The bash shim
+        // reads SCREENPIPE_SESSION_ID and adds x-screenpipe-session.
         if let Some(owner) = session_owner {
             cmd.env("SCREENPIPE_SESSION_ID", owner);
             // Expose the bare pipe name for extensions (e.g. register-artifact)
@@ -1693,20 +2164,20 @@ impl PiExecutor {
         let pid = child.id();
 
         #[cfg(windows)]
-        let _process_tree_guard = match KillOnDropJob::assign(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                warn!(
-                    "failed to assign pi process {} to cleanup job: {}",
-                    pid.unwrap_or_default(),
-                    error
-                );
-                None
-            }
-        };
+        let assignment = KillOnDropJob::assign(&child);
+        #[cfg(windows)]
+        let _process_tree_guard = retain_child_job_or_recover_completion(
+            &mut child,
+            assignment,
+            &format!("streaming pi process {}", pid.unwrap_or_default()),
+        )
+        .await?;
+        #[cfg(windows)]
+        let pid = child.id();
 
         // Set PID synchronously. If a stop was requested before spawn
         // completed, honor it immediately against the fresh process group.
+        #[cfg(unix)]
         if let (Some(ref sp), Some(p)) = (&shared_pid, pid) {
             if install_spawned_pid(sp, p) {
                 // If the child is still entering setsid(), this first TERM can
@@ -1714,6 +2185,10 @@ impl PiExecutor {
                 // SIGKILL pass covers that short window.
                 let _ = kill_process_group(p);
             }
+        }
+        #[cfg(windows)]
+        if let Some(ref sp) = shared_pid {
+            install_live_child_pid(&child, sp);
         }
 
         // Take stdout for streaming reads; stderr will be read after exit
@@ -1726,7 +2201,7 @@ impl PiExecutor {
         // BufReader::lines() which crashes on invalid UTF-8 bytes.
         // See: toggl-sync crash "stream did not contain valid UTF-8".
         let mut reader = tokio::io::BufReader::new(child_stdout);
-        let mut stdout_buf = String::new();
+        let mut stdout_buf = BoundedOutput::default();
         let mut llm_error: Option<String> = None;
         let mut line_bytes = Vec::new();
 
@@ -1772,8 +2247,7 @@ impl PiExecutor {
                 }
             }
 
-            stdout_buf.push_str(&line);
-            stdout_buf.push('\n');
+            stdout_buf.push_line(&line);
         }
 
         let status = child.wait().await?;
@@ -1805,7 +2279,7 @@ impl PiExecutor {
         };
 
         Ok(AgentOutput {
-            stdout: stdout_buf,
+            stdout: stdout_buf.into_string(),
             stderr,
             success,
             pid,
@@ -1829,6 +2303,42 @@ impl AgentExecutor for PiExecutor {
         // Provider resolution:
         // 1. Explicit provider from pipe frontmatter → use it
         // 2. No provider specified → screenpipe cloud (default)
+        let workflow_task = crate::workflows::pipeline::task_at(working_dir).is_some();
+        let workflow_provider = if workflow_task {
+            Some(crate::workflows::model_choice::selected_provider()?)
+        } else {
+            None
+        };
+        let model = workflow_provider
+            .as_ref()
+            .map_or(model, |p| p.model.as_str());
+        let provider = workflow_provider
+            .as_ref()
+            .map_or(provider, |p| p.provider.as_deref());
+        let provider_url = workflow_provider
+            .as_ref()
+            .map_or(provider_url, |p| p.url.as_deref());
+        let provider_api_key = workflow_provider
+            .as_ref()
+            .map_or(provider_api_key, |p| p.api_key.as_deref());
+        if workflow_task {
+            if !crate::workflows::pipeline::has_pending_input(working_dir).await? {
+                return Ok(AgentOutput {
+                    stdout: "No new workflow input; saved results kept.".into(),
+                    stderr: String::new(),
+                    success: true,
+                    pid: None,
+                });
+            }
+            crate::workflows::pipeline::check_admission_for_provider(
+                &self.api_url,
+                self.current_user_token().as_deref(),
+                model,
+                provider.unwrap_or("screenpipe"),
+            )
+            .await?;
+        }
+        let workflow_save_state = crate::workflows::pipeline::save_state(working_dir).await?;
         let resolved_provider = provider.unwrap_or("screenpipe").to_string();
 
         let (resolved_model, fell_back_from) = self
@@ -1859,7 +2369,9 @@ impl AgentExecutor for PiExecutor {
             &self.api_url,
         )?;
         Self::ensure_context_pruning_extension(working_dir)?;
+        Self::ensure_tinfoil_extension(working_dir)?;
         Self::ensure_orphan_guard_extension(working_dir)?;
+        Self::ensure_self_improvement_extension(working_dir)?;
         Self::ensure_mcp_bridge_extension(working_dir)?;
         Self::ensure_register_artifact_extension(working_dir)?;
         Self::ensure_structured_output_extension(working_dir)?;
@@ -1875,7 +2387,7 @@ impl AgentExecutor for PiExecutor {
             resolved_provider, resolved_model
         );
 
-        let output = self
+        let mut output = self
             .spawn_pi(
                 &pi_path,
                 prompt,
@@ -1885,7 +2397,7 @@ impl AgentExecutor for PiExecutor {
                 provider_api_key,
                 shared_pid.clone(),
                 continue_session,
-                None, // no pipe system prompt for trait-based calls
+                workflow_provider.as_ref().and_then(|p| p.prompt.as_deref()),
             )
             .await?;
 
@@ -1911,7 +2423,7 @@ impl AgentExecutor for PiExecutor {
                 provider_url,
             )
             .await?;
-            return self
+            output = self
                 .spawn_pi(
                     &pi_path,
                     prompt,
@@ -1921,11 +2433,24 @@ impl AgentExecutor for PiExecutor {
                     provider_api_key,
                     None,
                     continue_session,
-                    None,
+                    workflow_provider.as_ref().and_then(|p| p.prompt.as_deref()),
                 )
-                .await;
+                .await?;
         }
 
+        if output.success {
+            if let Err(error) =
+                crate::workflows::pipeline::verify_saved(working_dir, workflow_save_state).await
+            {
+                output.success = false;
+                output.stderr.push_str(
+                    &serde_json::json!({"error": {
+                        "code": "missing_output", "message": error.to_string()
+                    }})
+                    .to_string(),
+                );
+            }
+        }
         Ok(output)
     }
 
@@ -1940,10 +2465,58 @@ impl AgentExecutor for PiExecutor {
         shared_pid: Option<super::SharedPid>,
         line_tx: tokio::sync::mpsc::UnboundedSender<String>,
         continue_session: bool,
+        thinking_level: Option<&str>,
         pipe_system_prompt: Option<&str>,
         mcp_server_allowlist: Option<&[String]>,
         session_owner: Option<&str>,
+        _executor_config: Option<&serde_json::Value>,
     ) -> Result<AgentOutput> {
+        let workflow_task = crate::workflows::pipeline::task_at(working_dir).is_some();
+        let workflow_provider = if workflow_task {
+            Some(crate::workflows::model_choice::selected_provider()?)
+        } else {
+            None
+        };
+        let workflow_system_prompt = workflow_provider.as_ref().and_then(|preset| {
+            preset.prompt.as_deref().map(|preset_prompt| {
+                [pipe_system_prompt.unwrap_or(""), preset_prompt]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+        });
+        let pipe_system_prompt = workflow_system_prompt.as_deref().or(pipe_system_prompt);
+        let model = workflow_provider
+            .as_ref()
+            .map_or(model, |p| p.model.as_str());
+        let provider = workflow_provider
+            .as_ref()
+            .map_or(provider, |p| p.provider.as_deref());
+        let provider_url = workflow_provider
+            .as_ref()
+            .map_or(provider_url, |p| p.url.as_deref());
+        let provider_api_key = workflow_provider
+            .as_ref()
+            .map_or(provider_api_key, |p| p.api_key.as_deref());
+        if workflow_task {
+            if !crate::workflows::pipeline::has_pending_input(working_dir).await? {
+                return Ok(AgentOutput {
+                    stdout: "No new workflow input; saved results kept.".into(),
+                    stderr: String::new(),
+                    success: true,
+                    pid: None,
+                });
+            }
+            crate::workflows::pipeline::check_admission_for_provider(
+                &self.api_url,
+                self.current_user_token().as_deref(),
+                model,
+                provider.unwrap_or("screenpipe"),
+            )
+            .await?;
+        }
+        let workflow_save_state = crate::workflows::pipeline::save_state(working_dir).await?;
         let resolved_provider = provider.unwrap_or("screenpipe").to_string();
         let (resolved_model, fell_back_from) = self
             .resolve_screenpipe_model(model, &resolved_provider)
@@ -1978,7 +2551,9 @@ impl AgentExecutor for PiExecutor {
             &self.api_url,
         )?;
         Self::ensure_context_pruning_extension(working_dir)?;
+        Self::ensure_tinfoil_extension(working_dir)?;
         Self::ensure_orphan_guard_extension(working_dir)?;
+        Self::ensure_self_improvement_extension(working_dir)?;
         Self::ensure_mcp_bridge_extension(working_dir)?;
         Self::ensure_register_artifact_extension(working_dir)?;
         Self::ensure_structured_output_extension(working_dir)?;
@@ -1990,8 +2565,10 @@ impl AgentExecutor for PiExecutor {
         })?;
 
         info!(
-            "pipe streaming using provider: {}, model: {}",
-            resolved_provider, resolved_model
+            "pipe streaming using provider: {}, model: {}, effort: {}",
+            resolved_provider,
+            resolved_model,
+            thinking_level.unwrap_or("pi-default"),
         );
 
         let mut output = self
@@ -2005,6 +2582,7 @@ impl AgentExecutor for PiExecutor {
                 shared_pid.clone(),
                 line_tx.clone(),
                 continue_session,
+                thinking_level,
                 pipe_system_prompt,
                 mcp_server_allowlist,
                 session_owner,
@@ -2039,6 +2617,7 @@ impl AgentExecutor for PiExecutor {
                     None,
                     line_tx.clone(),
                     continue_session,
+                    thinking_level,
                     pipe_system_prompt,
                     mcp_server_allowlist,
                     session_owner,
@@ -2046,55 +2625,56 @@ impl AgentExecutor for PiExecutor {
                 .await?;
         }
 
-        // Retry on provider rate limiting (HTTP 429). The cloud gateway caps
+        // Retry on provider rate limiting (HTTP 429) and on hosted-AI capacity
+        // contention (`hosted_ai_capacity_reserved`). The cloud gateway caps
         // requests per minute; concurrent scheduler pressure or a single busy
-        // run can trip it. pi exits 0 but surfaces the 429 as an assistant
-        // error, so `output.success` is false with the payload (including
-        // "reset_in") in stderr. Honor that hint, wait, and re-run instead of
-        // failing the whole pipe — which previously left automations silently
-        // doing nothing. (Runs that legitimately exceed the per-minute budget
-        // also need scheduler pacing, but a wait-and-retry still beats a hard
-        // stop.)
-        let mut rate_limit_retries = 0usize;
-        while !output.success
-            && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
-            && is_rate_limit_error(&output.stderr)
-        {
-            rate_limit_retries += 1;
-            let wait_secs = parse_rate_limit_reset_secs(&output.stderr)
-                .unwrap_or(RATE_LIMIT_DEFAULT_WAIT_SECS)
-                .clamp(1, RATE_LIMIT_MAX_WAIT_SECS);
-            warn!(
-                "pi rate limited (attempt {}/{}), waiting {}s before retry (stderr: {})",
-                rate_limit_retries,
-                MAX_RATE_LIMIT_RETRIES,
-                wait_secs,
-                output.stderr.trim()
-            );
-            // Surface the wait to any UI/log consumer draining line_tx.
-            let _ = line_tx.send(format!(
-                r#"{{"type":"status","kind":"rate_limit_retry","wait_secs":{},"attempt":{},"max_attempts":{}}}"#,
-                wait_secs, rate_limit_retries, MAX_RATE_LIMIT_RETRIES
-            ));
-            tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
-            output = self
-                .spawn_pi_streaming(
-                    &pi_path,
-                    prompt,
-                    &resolved_model,
-                    working_dir,
-                    &resolved_provider,
-                    provider_api_key,
-                    None,
-                    line_tx.clone(),
-                    continue_session,
-                    pipe_system_prompt,
-                    mcp_server_allowlist,
-                    session_owner,
-                )
-                .await?;
-        }
+        // run can trip it, and the shared hosted-AI slot can briefly be held
+        // by a sibling chat or pipe. pi exits 0 but surfaces the 429 as an
+        // assistant error, so `output.success` is false with the payload
+        // (including "reset_in" or "retry_after_seconds") in stderr. Honor
+        // that hint, wait, and re-run instead of failing the whole run —
+        // which previously left automations silently doing nothing.
+        //
+        // Capacity contention isn't a real error — someone else is just using
+        // the shared slot — so it gets a time budget
+        // (`CAPACITY_RESERVED_MAX_WAIT_SECS`) instead of
+        // `MAX_RATE_LIMIT_RETRIES`: contention outlasting three short waits
+        // would otherwise kill the run even though the slot frees up shortly
+        // after. That budget is deliberately a fraction of the enclosing run
+        // timeout so waiting can never consume the whole run.
+        // See `retry_rate_limited_output`.
+        output = retry_rate_limited_output(output, &line_tx, || {
+            self.spawn_pi_streaming(
+                &pi_path,
+                prompt,
+                &resolved_model,
+                working_dir,
+                &resolved_provider,
+                provider_api_key,
+                None,
+                line_tx.clone(),
+                continue_session,
+                thinking_level,
+                pipe_system_prompt,
+                mcp_server_allowlist,
+                session_owner,
+            )
+        })
+        .await?;
 
+        if output.success {
+            if let Err(error) =
+                crate::workflows::pipeline::verify_saved(working_dir, workflow_save_state).await
+            {
+                output.success = false;
+                output.stderr.push_str(
+                    &serde_json::json!({"error": {
+                        "code": "missing_output", "message": error.to_string()
+                    }})
+                    .to_string(),
+                );
+            }
+        }
         Ok(output)
     }
 
@@ -2111,17 +2691,6 @@ impl AgentExecutor for PiExecutor {
     }
 
     async fn ensure_installed(&self) -> Result<()> {
-        if find_pi_executable().is_some() {
-            // Check if local install matches expected version; upgrade if stale
-            if !is_local_pi_version_current() {
-                info!("pi version mismatch — upgrading to {}", PI_PACKAGE);
-                // Fall through to install
-            } else {
-                debug!("pi already installed");
-                return Ok(());
-            }
-        }
-
         let bun = find_bun_executable()
             .ok_or_else(|| anyhow!("bun not found — install from https://bun.sh"))?;
 
@@ -2129,24 +2698,39 @@ impl AgentExecutor for PiExecutor {
             .ok_or_else(|| anyhow!("cannot determine home directory for Pi install"))?;
 
         std::fs::create_dir_all(&install_dir)?;
+        let _package_lease = try_lock_managed_pi_package(&install_dir, true)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Screenpipe's Pi installation is in use; retry after the active work finishes",
+            )
+        })?;
 
         // Log the exact command + bun version up front so a failed install is
         // reproducible from the log alone (and a bun that can't even run —
         // e.g. SIGILL on an unsupported CPU — is exposed before the install).
-        let args = ["add", PI_PACKAGE, PI_AI_PACKAGE, "@anthropic-ai/sdk"];
         info!(
             "installing pi into {} via bun at {} (version: {}); command: bun {}",
             install_dir.display(),
             bun,
             bun_version_string(&bun),
-            args.join(" "),
+            PI_INSTALL_ARGS.join(" "),
         );
 
-        // Seed package.json with overrides to fix lru-cache resolution on Windows
-        seed_pi_package_json(&install_dir);
+        // Keep the manifest authoritative, then rematerialize the complete tree.
+        // A prior interrupted install can leave the pinned top-level Pi package
+        // present while a transitive dependency is absent. Plain `bun install`
+        // trusts that tree, so `--force` is required to repair it generically.
+        seed_pi_package_json(&install_dir)?;
 
+        #[cfg(all(windows, feature = "acp"))]
+        let mut cmd = guarded_async_command(&bun)?;
+        #[cfg(not(all(windows, feature = "acp")))]
         let mut cmd = tokio_bun_command(&bun);
-        cmd.current_dir(&install_dir).args(args);
+        // CREATE_NO_WINDOW only covers this Bun process. Lifecycle scripts can
+        // launch new consoles, so disable them for this pinned managed install.
+        cmd.current_dir(&install_dir)
+            .args(PI_INSTALL_ARGS)
+            .kill_on_drop(true);
 
         #[cfg(windows)]
         {
@@ -2154,7 +2738,7 @@ impl AgentExecutor for PiExecutor {
             cmd.creation_flags(BACKGROUND_SPAWN_FLAGS);
         }
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             anyhow!(
                 "pi installation failed: could not run bun at {}: {}",
                 bun,
@@ -2162,13 +2746,12 @@ impl AgentExecutor for PiExecutor {
             )
         })?;
         #[cfg(windows)]
-        let _process_tree_guard = match KillOnDropJob::assign(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                warn!("failed to assign pi installer to cleanup job: {}", error);
-                None
-            }
-        };
+        let assignment = KillOnDropJob::assign(&child);
+        #[cfg(windows)]
+        let _process_tree_guard =
+            retain_child_job_or_recover_completion(&mut child, assignment, "pi installer")
+                .await
+                .map_err(|error| anyhow!("pi installation failed: {error}"))?;
         let output = child.wait_with_output().await.map_err(|e| {
             anyhow!(
                 "pi installation failed while waiting for bun at {}: {}",
@@ -2237,7 +2820,230 @@ pub fn pi_config_dir() -> Result<PathBuf> {
         _ => crate::paths::default_screenpipe_data_dir().join("pi-config"),
     };
     seed_pi_config_from_global(&dir);
+    ensure_pi_settings_defaults(&dir)?;
     Ok(dir)
+}
+
+/// Maintain compatible managed packages and conservative compaction defaults.
+/// Pi's 20k recent-history default leaves too little room for the system prompt,
+/// skill instructions and a summary on 32k models. Use its standard setting for
+/// both chat and Pipes. Explicit user settings (including disabled compaction)
+/// remain authoritative; no model selection or summarization logic lives here.
+fn managed_bun_command_to_repair(settings: &serde_json::Value) -> Option<&str> {
+    let command = settings.get("npmCommand")?.as_array()?;
+    if command.len() != 1 {
+        return None;
+    }
+    let executable = command.first()?.as_str()?;
+    let path = Path::new(executable);
+    let is_bun = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("bun") || name.eq_ignore_ascii_case("bun.exe")
+        });
+    (path.is_absolute() && is_bun && !path.exists()).then_some(executable)
+}
+
+fn apply_pi_package_manager_settings(
+    settings: &mut serde_json::Value,
+    bun: &str,
+) -> Option<String> {
+    if settings.get("npmCommand").is_none() {
+        settings["npmCommand"] = json!([bun]);
+        return Some(String::new());
+    }
+    let stale = managed_bun_command_to_repair(settings)?.to_string();
+    settings["npmCommand"] = json!([bun]);
+    Some(stale)
+}
+
+fn write_pi_settings_atomic(config_dir: &Path, settings: &serde_json::Value) -> Result<()> {
+    std::fs::create_dir_all(config_dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(config_dir)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), settings)?;
+    temporary.persist(config_dir.join("settings.json"))?;
+    Ok(())
+}
+
+/// Persist Screenpipe's resolved Bun for fresh profiles and repair a stale
+/// Screenpipe-managed Bun path. Explicit custom package managers and commands
+/// with arguments remain authoritative.
+pub fn ensure_pi_package_manager_settings(config_dir: &Path, bun: &str) -> Result<()> {
+    let _guard = PI_SETTINGS_LOCK
+        .lock()
+        .map_err(|_| anyhow!("pi package-manager settings lock poisoned"))?;
+    let path = config_dir.join("settings.json");
+    let mut settings: serde_json::Value = match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    if !settings.is_object() {
+        return Ok(());
+    }
+    let Some(previous) = apply_pi_package_manager_settings(&mut settings, bun) else {
+        return Ok(());
+    };
+    if let Err(error) = write_pi_settings_atomic(config_dir, &settings) {
+        if !previous.is_empty() {
+            warn!(
+                stale_path = %previous,
+                replacement_path = %bun,
+                reason = "managed Bun executable is missing",
+                outcome = "failed",
+                error = %error,
+                "failed to repair Pi package-manager command"
+            );
+        }
+        return Err(error);
+    }
+    if !previous.is_empty() {
+        info!(
+            stale_path = %previous,
+            replacement_path = %bun,
+            reason = "managed Bun executable is missing",
+            outcome = "repaired",
+            "repaired Pi package-manager command"
+        );
+    }
+    Ok(())
+}
+
+fn ensure_pi_settings_defaults(config_dir: &Path) -> Result<()> {
+    let bun = find_bun_executable();
+    ensure_pi_startup_settings_inner(config_dir, bun.as_deref())
+}
+
+/// Apply the settings migration used before scheduled/chat Pi startup with an
+/// already resolved runnable Bun. This is public for the isolated runtime eval.
+pub fn ensure_pi_startup_settings(config_dir: &Path, bun: &str) -> Result<()> {
+    ensure_pi_startup_settings_inner(config_dir, Some(bun))
+}
+
+fn ensure_pi_startup_settings_inner(config_dir: &Path, bun: Option<&str>) -> Result<()> {
+    let _guard = PI_SETTINGS_LOCK
+        .lock()
+        .map_err(|_| anyhow!("pi settings lock poisoned"))?;
+    let path = config_dir.join("settings.json");
+    let mut settings: serde_json::Value = match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            // Leave malformed/user-owned configuration intact for Pi to report.
+            Err(_) => return Ok(()),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(object) = settings.as_object_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+    let mut repaired_bun = None;
+    let compaction = object.entry("compaction").or_insert_with(|| json!({}));
+    if let Some(compaction) = compaction.as_object_mut() {
+        if !compaction.contains_key("keepRecentTokens") {
+            compaction.insert("keepRecentTokens".into(), json!(8192));
+            changed = true;
+        }
+    }
+    // Scheduled tasks use this path without opening desktop chat. Pi's package
+    // resolver replaces a mismatched installed version before loading extensions.
+    // Do not add optional packages to profiles that never enabled subagents.
+    if settings
+        .get("packages")
+        .and_then(|v| v.as_array())
+        .is_some_and(|packages| {
+            packages.iter().any(|package| {
+                pi_extension_package_source(package).is_some_and(is_required_pi_extension_source)
+            })
+        })
+    {
+        changed |= normalize_required_pi_extension_setting(&mut settings)?;
+        if let Some(bun) = bun {
+            if let Some(previous) = apply_pi_package_manager_settings(&mut settings, bun) {
+                changed = true;
+                if !previous.is_empty() {
+                    repaired_bun = Some((previous, bun.to_string()));
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    if let Err(error) = write_pi_settings_atomic(config_dir, &settings) {
+        if let Some((previous, bun)) = repaired_bun.as_ref() {
+            warn!(
+                stale_path = %previous,
+                replacement_path = %bun,
+                reason = "managed Bun executable is missing",
+                outcome = "failed",
+                error = %error,
+                "failed to repair Pi package-manager command"
+            );
+        }
+        return Err(error);
+    }
+    if let Some((previous, bun)) = repaired_bun {
+        info!(
+            stale_path = %previous,
+            replacement_path = %bun,
+            reason = "managed Bun executable is missing",
+            outcome = "repaired",
+            "repaired Pi package-manager command"
+        );
+    }
+    Ok(())
+}
+
+fn pi_extension_package_source(package: &serde_json::Value) -> Option<&str> {
+    package
+        .as_str()
+        .or_else(|| package.get("source").and_then(|v| v.as_str()))
+}
+
+fn is_required_pi_extension_source(source: &str) -> bool {
+    pi_package_source_matches(&source.to_ascii_lowercase(), "pi-subagents")
+}
+
+/// Register the tested subagent package without dropping unrelated settings.
+pub fn normalize_required_pi_extension_setting(settings: &mut serde_json::Value) -> Result<bool> {
+    if !settings.is_object() {
+        *settings = json!({});
+    }
+    let obj = settings
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Pi settings must be a JSON object"))?;
+    let packages = obj
+        .entry("packages".to_string())
+        .or_insert_with(|| json!([]));
+    if !packages.is_array() {
+        *packages = json!([]);
+    }
+    let entries = packages
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("Pi packages must be a JSON array"))?;
+    let already_canonical = entries
+        .iter()
+        .filter(|package| {
+            pi_extension_package_source(package).is_some_and(is_required_pi_extension_source)
+        })
+        .count()
+        == 1
+        && entries
+            .iter()
+            .any(|package| package.as_str() == Some(REQUIRED_PI_EXTENSION_PACKAGE));
+    if already_canonical {
+        return Ok(false);
+    }
+    // Keep the tested version and all of its tools enabled. A filtered object
+    // can otherwise list pi-subagents while silently hiding its tool.
+    entries.retain(|package| {
+        !pi_extension_package_source(package).is_some_and(is_required_pi_extension_source)
+    });
+    entries.push(json!(REQUIRED_PI_EXTENSION_PACKAGE));
+    Ok(true)
 }
 
 fn pi_package_source_matches(source: &str, package_name: &str) -> bool {
@@ -2297,6 +3103,29 @@ pub fn apply_pi_isolation_env(apply: &mut dyn FnMut(&str, &str)) {
     // We pin the pi version ourselves (ensure_installed); don't let the
     // subprocess phone pi.dev for update checks on every run.
     apply("PI_SKIP_VERSION_CHECK", "1");
+    // Bun's native-first import bypasses Pi's host SDK aliases. Extensions
+    // with top-level await (pi-subagents) can then be only partly initialized
+    // when jiti retries them. Use jiti's alias-aware loader from the start;
+    // nested Pi processes inherit the same setting.
+    apply("JITI_TRY_NATIVE", "0");
+    // Same reasoning one layer out: the bundled skills tell agents to run the
+    // screenpipe CLI, and `bun x screenpipe@latest` spends ~1.5s resolving the
+    // registry on every single call. Hand them an already-resolved native
+    // binary when one is published; the skills fall back to `bun x` when this
+    // is unset, so an unpublished launcher is slow, never broken.
+    // `default_screenpipe_data_dir` is the one authority for this path on every
+    // platform — including Windows, where `%LOCALAPPDATA%\screenpipe` holds
+    // bundled tooling (git-portable, bun) but *not* the data dir.
+    let dir = crate::paths::default_screenpipe_data_dir();
+    if let Some(cli) = super::cli_runtime::resolved_cli_binary(&dir) {
+        apply(super::cli_runtime::CLI_ENV_VAR, &cli.to_string_lossy());
+    }
+    // Due-or-missing launcher: resolve out of band so the *next* run is fast.
+    // Single-flighted and best-effort — this never blocks the spawn it is
+    // attached to, and a failure just leaves the `bun x` fallback in place.
+    if let Some(bun) = find_bun_executable() {
+        super::cli_runtime::maybe_refresh_in_background(&dir, std::path::Path::new(&bun));
+    }
 }
 
 /// Marker file recording that the one-time seed from `~/.pi/agent` ran.
@@ -2689,6 +3518,112 @@ pub fn describe_exit_status_code(code: i32) -> String {
     format!("exit code {code}")
 }
 
+/// Head bytes kept verbatim by [`BoundedOutput`] — enough for the run's setup.
+const BOUNDED_OUTPUT_HEAD: usize = 64 * 1024;
+/// Trailing bytes kept by [`BoundedOutput`] — where the result or error lands.
+const BOUNDED_OUTPUT_TAIL: usize = 192 * 1024;
+
+/// A run's captured stdout, bounded in memory while keeping both ends.
+///
+/// The agent's stdout was accumulated into an unbounded `String` for the whole
+/// run, so a long agent turn with large tool results held all of it resident.
+/// Live JSON events are decoded before buffering. The scheduler also checks
+/// the stored final event, so an oversized agent_end keeps its final assistant
+/// outcome without retaining a second copy of the entire tool history.
+///
+/// Both ends are kept deliberately: the head carries the run's setup and the
+/// tail carries the result or the error, which are the two things anyone
+/// reading a failed run actually needs.
+#[derive(Default)]
+pub struct BoundedOutput {
+    head: String,
+    tail: String,
+    dropped: usize,
+}
+
+impl BoundedOutput {
+    pub fn push_line(&mut self, line: &str) {
+        let compact = compact_oversized_agent_end(line);
+        let line = compact.as_deref().unwrap_or(line);
+        // `self.tail.is_empty()` closes the head for good once anything has
+        // spilled. Without it a short line still fits the head's leftover
+        // capacity after longer lines have already gone to the tail, and the
+        // record silently reorders itself.
+        if self.tail.is_empty() && self.head.len() + line.len() + 1 <= BOUNDED_OUTPUT_HEAD {
+            self.head.push_str(line);
+            self.head.push('\n');
+            return;
+        }
+        self.tail.push_str(line);
+        self.tail.push('\n');
+        // Trim whole lines off the front so the tail stays a run of complete
+        // lines rather than resuming mid-token.
+        while self.tail.len() > BOUNDED_OUTPUT_TAIL {
+            let Some(cut) = self.tail.find('\n').map(|i| i + 1) else {
+                break;
+            };
+            self.dropped += cut;
+            self.tail.drain(..cut);
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        if self.tail.is_empty() {
+            return self.head;
+        }
+        if self.dropped == 0 {
+            return self.head + &self.tail;
+        }
+        format!(
+            "{}\n...[{} bytes elided to bound memory]...\n{}",
+            self.head, self.dropped, self.tail
+        )
+    }
+}
+
+// Pi repeats the complete run history (including images) in agent_end. Keep
+// its terminal outcome small enough to survive the same bounded stdout buffer.
+fn compact_oversized_agent_end(line: &str) -> Option<String> {
+    if line.len() <= BOUNDED_OUTPUT_TAIL || !line.contains("agent_end") {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    if event["type"] != "agent_end" {
+        return None;
+    }
+    let last = event["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")?;
+    let reason = last["stopReason"].as_str()?;
+    if !matches!(reason, "stop" | "error" | "aborted" | "length") {
+        return None;
+    }
+    let text: String = last["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .flat_map(str::chars)
+        .take(8192)
+        .collect();
+    let error: String = last["errorMessage"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(2048)
+        .collect();
+    Some(
+        serde_json::json!({"type":"agent_end","messages":[{
+            "role":"assistant","stopReason":reason,"errorMessage":error,
+            "content":[{"type":"text","text":text}]
+        }]})
+        .to_string(),
+    )
+}
+
 /// Last `max` bytes of a captured process stream, lossy-decoded and
 /// char-boundary safe, with an "(empty)" placeholder so a silent subprocess
 /// can never reduce an error message to nothing.
@@ -2759,14 +3694,18 @@ pub fn scrub_bun_runtime_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// bun is a console program, so the flag belongs here and not at the call
+/// sites. A factory that hands out an unguarded `Command` makes every caller
+/// responsible for remembering it, and the callers that spawn directly instead
+/// of going through a `*_output` helper did not.
 fn std_bun_command(bun: &str) -> std::process::Command {
-    let mut cmd = std::process::Command::new(bun);
+    let mut cmd = crate::no_window::no_window_command(bun);
     scrub_bun_runtime_env(&mut cmd);
     cmd
 }
 
 fn tokio_bun_command(bun: &str) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(bun);
+    let mut cmd = crate::no_window::no_window_command_async(bun);
     if should_scrub_bun_runtime_env() {
         cmd.env_remove("LD_LIBRARY_PATH");
     }
@@ -2776,6 +3715,44 @@ fn tokio_bun_command(bun: &str) -> tokio::process::Command {
 /// Returns the screenpipe-managed pi install directory (`~/.screenpipe/pi-agent/` or SCREENPIPE_DATA_DIR/pi-agent).
 fn pi_local_install_dir() -> Option<PathBuf> {
     Some(crate::paths::default_screenpipe_data_dir().join("pi-agent"))
+}
+
+/// Coordinate access to an existing managed Pi directory across Screenpipe processes.
+/// Hold the returned file for the full install or runtime operation. Leave the
+/// lock file in place so all callers continue locking the same file.
+pub fn try_lock_managed_pi_package(
+    install_dir: &Path,
+    exclusive: bool,
+) -> std::io::Result<Option<std::fs::File>> {
+    let lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(install_dir.join(".package.lock"))?;
+    let acquired = if exclusive {
+        lease.try_lock()
+    } else {
+        lease.try_lock_shared()
+    };
+    match acquired {
+        Ok(()) => Ok(Some(lease)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn try_read_managed_pi_package(entrypoint: &Path) -> Result<Option<std::fs::File>> {
+    let Some(install_dir) = pi_local_install_dir().filter(|dir| entrypoint.starts_with(dir)) else {
+        return Ok(None);
+    };
+    let lease = try_lock_managed_pi_package(&install_dir, false)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Screenpipe is updating Pi; retry after installation finishes",
+        )
+    })?;
+    Ok(Some(lease))
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
@@ -2811,6 +3788,8 @@ pub fn pi_child_path(existing_path: &OsStr) -> Option<OsString> {
     std::env::join_paths(paths).ok()
 }
 
+// Windows builds its own PATH inline in the .cmd-shim branch below.
+#[cfg(not(windows))]
 fn apply_pi_child_path(cmd: &mut tokio::process::Command) {
     let current_path = std::env::var_os("PATH").unwrap_or_default();
     if let Some(path) = pi_child_path(&current_path) {
@@ -2818,48 +3797,17 @@ fn apply_pi_child_path(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Check whether the locally-installed Pi version matches `PI_PACKAGE`.
-fn is_local_pi_version_current() -> bool {
-    let dir = match pi_local_install_dir() {
-        Some(d) => d,
-        None => return false,
-    };
-    let pkg_json = dir
-        .join("node_modules")
-        .join(PI_NAMESPACE_DIR)
-        .join("pi-coding-agent")
-        .join("package.json");
-    let contents = match std::fs::read_to_string(&pkg_json) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(&contents) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let installed = match parsed.get("version").and_then(|v| v.as_str()) {
-        Some(v) => v,
-        None => return false,
-    };
-    // PI_PACKAGE is "<scope>/pi-coding-agent@<ver>" — extract version after last '@'
-    let expected = PI_PACKAGE.rsplit('@').next().unwrap_or("");
-    if installed != expected {
-        info!(
-            "local pi version {} differs from expected {}",
-            installed, expected
-        );
-        return false;
-    }
-    true
-}
-
-/// Seed the pi-agent package.json with overrides + strip legacy deps.
+/// Seed the pi-agent package.json with pinned direct deps and overrides.
 /// `hosted-git-info` requires `lru-cache@^10`, but bun on Windows can hoist
 /// an ESM-only lru-cache@7.x that breaks CJS `require()`. Also drops any
 /// stale `@mariozechner/*` keys carried over from before the upstream
 /// namespace rename (issue #3527).
-fn seed_pi_package_json(install_dir: &Path) {
+fn seed_pi_package_json(install_dir: &Path) -> Result<()> {
     let pkg_path = install_dir.join("package.json");
+    let expected_pi_version = json!(PI_PACKAGE.rsplit('@').next().unwrap_or(""));
+    let expected_pi_ai_version = json!(PI_AI_PACKAGE.rsplit('@').next().unwrap_or(""));
+    let expected_sdk = json!("^0.91.1");
+    let expected_tinfoil = json!(TINFOIL_SDK_VERSION);
     let expected_overrides = json!({
         "hosted-git-info": {
             "lru-cache": "^10.0.0"
@@ -2897,44 +3845,76 @@ fn seed_pi_package_json(install_dir: &Path) {
                     obj.insert("overrides".to_string(), expected_overrides.clone());
                     changed = true;
                 }
-                if let Some(deps_obj) = obj.get_mut("dependencies").and_then(|d| d.as_object_mut())
-                {
-                    let legacy: Vec<String> = deps_obj
-                        .keys()
-                        .filter(|k| k.starts_with("@mariozechner/"))
-                        .cloned()
-                        .collect();
-                    for k in &legacy {
-                        deps_obj.remove(k);
+                let deps = obj.entry("dependencies").or_insert_with(|| json!({}));
+                if !deps.is_object() {
+                    *deps = json!({});
+                    changed = true;
+                }
+                let deps_obj = deps
+                    .as_object_mut()
+                    .expect("dependencies was normalized to an object");
+                let legacy: Vec<String> = deps_obj
+                    .keys()
+                    .filter(|k| k.starts_with("@mariozechner/"))
+                    .cloned()
+                    .collect();
+                for k in &legacy {
+                    deps_obj.remove(k);
+                    changed = true;
+                }
+                for (name, version) in [
+                    ("@earendil-works/pi-coding-agent", &expected_pi_version),
+                    ("@earendil-works/pi-ai", &expected_pi_ai_version),
+                    ("@anthropic-ai/sdk", &expected_sdk),
+                    ("tinfoil", &expected_tinfoil),
+                ] {
+                    if deps_obj.get(name) != Some(version) {
+                        deps_obj.insert(name.to_string(), version.clone());
                         changed = true;
                     }
                 }
             }
             if changed {
-                if let Ok(new_contents) = serde_json::to_string_pretty(&pkg) {
-                    let _ = std::fs::write(&pkg_path, new_contents);
-                    let _ = std::fs::remove_file(install_dir.join("bun.lock"));
-                    let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
-                    info!("Patched pi-agent package.json (overrides + legacy dep cleanup)");
-                }
+                let new_contents = serde_json::to_string_pretty(&pkg)
+                    .map_err(|e| anyhow!("failed to serialize Pi package.json: {}", e))?;
+                std::fs::write(&pkg_path, new_contents).map_err(|e| {
+                    anyhow!(
+                        "failed to write Pi package.json at {}: {}",
+                        pkg_path.display(),
+                        e
+                    )
+                })?;
+                let _ = std::fs::remove_file(install_dir.join("bun.lock"));
+                let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
+                info!("Patched pi-agent package.json (managed deps + overrides)");
             }
-            return;
+            return Ok(());
         }
     }
     let pkg_json = json!({
+        "dependencies": {
+            "@earendil-works/pi-coding-agent": expected_pi_version,
+            "@earendil-works/pi-ai": expected_pi_ai_version,
+            "@anthropic-ai/sdk": expected_sdk,
+            "tinfoil": expected_tinfoil,
+        },
         "overrides": {
             "hosted-git-info": {
                 "lru-cache": "^10.0.0"
             }
         }
     });
-    match std::fs::write(
-        &pkg_path,
-        serde_json::to_string_pretty(&pkg_json).unwrap_or_default(),
-    ) {
-        Ok(_) => info!("Seeded pi-agent package.json with lru-cache overrides"),
-        Err(e) => warn!("Failed to seed pi-agent package.json: {}", e),
-    }
+    let contents = serde_json::to_string_pretty(&pkg_json)
+        .map_err(|e| anyhow!("failed to serialize Pi package.json: {}", e))?;
+    std::fs::write(&pkg_path, contents).map_err(|e| {
+        anyhow!(
+            "failed to write Pi package.json at {}: {}",
+            pkg_path.display(),
+            e
+        )
+    })?;
+    info!("Seeded pi-agent package.json with managed deps + overrides");
+    Ok(())
 }
 
 /// Find the JS entrypoint for the locally-installed pi package.
@@ -3042,7 +4022,7 @@ pub fn find_pi_executable() -> Option<String> {
 /// shell metacharacters (`|`, `&`, `>`, `<`, `^`), which breaks multi-line
 /// prompts passed via `-p`. To avoid this we resolve the JS entry point
 /// from the `.cmd` shim and run it directly — no cmd.exe involved.
-fn build_async_command(path: &str) -> tokio::process::Command {
+fn build_async_command(path: &str) -> Result<tokio::process::Command> {
     #[cfg(windows)]
     {
         // Try to resolve the JS entry point from .cmd shim to avoid cmd.exe.
@@ -3055,12 +4035,12 @@ fn build_async_command(path: &str) -> tokio::process::Command {
         let mut cmd = if let Some(ref js_path) = js_entry {
             // Run JS entry point directly with bun (preferred) or node.
             if let Some(bun) = find_bun_executable() {
-                let mut c = tokio_bun_command(&bun);
+                let mut c = guarded_async_command(&bun)?;
                 c.arg(js_path);
                 debug!("bypassing cmd.exe, running pi via bun: {} {}", bun, js_path);
                 c
             } else {
-                let mut c = tokio::process::Command::new("node");
+                let mut c = guarded_async_command("node")?;
                 c.arg(js_path);
                 debug!("bypassing cmd.exe, running pi via node: {}", js_path);
                 c
@@ -3071,23 +4051,23 @@ fn build_async_command(path: &str) -> tokio::process::Command {
                 "could not resolve JS entry from {}, falling back to cmd.exe /C",
                 path
             );
-            let mut c = tokio::process::Command::new("cmd.exe");
+            let mut c = guarded_async_command("cmd.exe")?;
             c.args(["/C", path]);
             c
         } else if path.ends_with(".js") {
             // Local install returns a .js entrypoint — run with bun
             if let Some(bun) = find_bun_executable() {
-                let mut c = tokio_bun_command(&bun);
+                let mut c = guarded_async_command(&bun)?;
                 c.arg(path);
                 debug!("running pi JS entrypoint via bun: {} {}", bun, path);
                 c
             } else {
-                let mut c = tokio::process::Command::new("node");
+                let mut c = guarded_async_command("node")?;
                 c.arg(path);
                 c
             }
         } else {
-            tokio::process::Command::new(path)
+            guarded_async_command(path)?
         };
 
         // Inject bundled bun directory into PATH so node_modules resolve correctly.
@@ -3097,7 +4077,7 @@ fn build_async_command(path: &str) -> tokio::process::Command {
                 let mut new_path = format!("{};{}", bun_dir.display(), current_path);
 
                 // On Windows, ensure bash is available for Pi's bash tool.
-                // ensure_bash_available: fast file-existence check first, then
+                // ensure_bash_available: bounded startup probe first, then
                 // OnceLock-guarded PortableGit download if needed (one-time ~50MB).
                 // Concurrent callers block on the single download, never duplicate.
                 if let Some(bash_dir) = ensure_bash_available() {
@@ -3123,7 +4103,7 @@ fn build_async_command(path: &str) -> tokio::process::Command {
         // Prevent console window flash on Windows
         cmd.creation_flags(0x08000000);
 
-        cmd
+        Ok(cmd)
     }
     #[cfg(not(windows))]
     {
@@ -3136,7 +4116,20 @@ fn build_async_command(path: &str) -> tokio::process::Command {
             tokio::process::Command::new(path)
         };
         apply_pi_child_path(&mut cmd);
-        cmd
+        Ok(cmd)
+    }
+}
+
+#[cfg(windows)]
+fn guarded_async_command(program: &str) -> Result<tokio::process::Command> {
+    #[cfg(feature = "acp")]
+    {
+        let command = super::acp::guarded_command(program).map_err(anyhow::Error::msg)?;
+        return Ok(tokio::process::Command::from(command));
+    }
+    #[cfg(not(feature = "acp"))]
+    {
+        Ok(crate::no_window::no_window_command_async(program))
     }
 }
 
@@ -3238,7 +4231,115 @@ pub fn kill_process_group(pid: u32) -> Result<()> {
 /// (where bash is always available). Checks:
 /// 1. Our bundled PortableGit in %LOCALAPPDATA%\screenpipe\git-portable\
 /// 2. Standard Git for Windows install
-/// 3. bash.exe on PATH (Git Bash, MSYS2, WSL, etc.)
+/// 3. A native Windows bash.exe on PATH (Git Bash, MSYS2, etc.)
+///
+/// Windows' `System32\\bash.exe` and the WindowsApps alias are WSL launchers,
+/// not standalone shells. Treating either as usable makes Pi depend on an
+/// installed WSL distribution and prevents the PortableGit fallback.
+#[cfg(any(windows, test))]
+fn is_windows_bash_launcher(path: &str) -> bool {
+    let normalized = path
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+
+    normalized.ends_with("\\windows\\system32\\bash.exe")
+        || normalized.ends_with("\\windows\\sysnative\\bash.exe")
+        || normalized.ends_with("\\windows\\syswow64\\bash.exe")
+        || normalized.contains("\\microsoft\\windowsapps\\bash.exe")
+}
+
+#[cfg(any(windows, test))]
+fn first_usable_windows_bash_candidate<F>(stdout: &str, mut is_usable: F) -> Option<String>
+where
+    F: FnMut(&Path) -> bool,
+{
+    stdout.lines().find_map(|line| {
+        let candidate = line.trim().trim_matches('"');
+        if candidate.is_empty() || is_windows_bash_launcher(candidate) {
+            return None;
+        }
+
+        let path = Path::new(candidate);
+        is_usable(path).then(|| candidate.to_string())
+    })
+}
+
+#[cfg(windows)]
+fn bash_executable_is_usable(path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const PROBE_OUTPUT: &[u8] = b"screenpipe-bash-ok";
+
+    let mut child = match std::process::Command::new(path)
+        .args(["--noprofile", "--norc", "-c", "printf screenpipe-bash-ok"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            warn!(
+                "bash candidate {} could not start: {}",
+                path.display(),
+                error
+            );
+            return false;
+        }
+    };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                let Some(mut pipe) = child.stdout.take() else {
+                    warn!("bash candidate {} had no stdout pipe", path.display());
+                    return false;
+                };
+                if let Err(error) = pipe.read_to_end(&mut stdout) {
+                    warn!(
+                        "bash candidate {} probe output failed: {}",
+                        path.display(),
+                        error
+                    );
+                    return false;
+                }
+                let usable = status.success() && stdout == PROBE_OUTPUT;
+                if !usable {
+                    warn!(
+                        "bash candidate {} failed its startup probe (status: {})",
+                        path.display(),
+                        status
+                    );
+                }
+                return usable;
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                warn!("bash candidate {} startup probe timed out", path.display());
+                return false;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                warn!(
+                    "bash candidate {} startup probe failed: {}",
+                    path.display(),
+                    error
+                );
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn find_bash_executable() -> Option<String> {
     // 1. Bundled PortableGit in screenpipe's data directory
@@ -3248,7 +4349,7 @@ pub fn find_bash_executable() -> Option<String> {
             .join("git-portable")
             .join("bin")
             .join("bash.exe");
-        if bundled.exists() {
+        if bundled.exists() && bash_executable_is_usable(&bundled) {
             info!("Found bundled bash at: {}", bundled.display());
             return Some(bundled.to_string_lossy().to_string());
         }
@@ -3260,7 +4361,7 @@ pub fn find_bash_executable() -> Option<String> {
         r"C:\Program Files (x86)\Git\bin\bash.exe",
     ];
     for p in &standard_paths {
-        if Path::new(p).exists() {
+        if Path::new(p).exists() && bash_executable_is_usable(Path::new(p)) {
             info!("Found system bash at: {}", p);
             return Some(p.to_string());
         }
@@ -3277,12 +4378,14 @@ pub fn find_bash_executable() -> Option<String> {
         {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Some(line) = stdout.lines().next() {
-                    let path = line.trim().to_string();
-                    if !path.is_empty() && Path::new(&path).exists() {
-                        info!("Found bash on PATH: {}", path);
-                        return Some(path);
-                    }
+                if let Some(path) =
+                    first_usable_windows_bash_candidate(&stdout, bash_executable_is_usable)
+                {
+                    info!("Found native bash on PATH: {}", path);
+                    return Some(path);
+                }
+                if stdout.lines().any(is_windows_bash_launcher) {
+                    info!("Ignoring Windows WSL bash launcher; PortableGit is required instead");
                 }
             }
         }
@@ -3300,13 +4403,74 @@ fn download_portable_git() -> std::result::Result<String, String> {
     let local_app_data =
         std::env::var("LOCALAPPDATA").map_err(|_| "LOCALAPPDATA env var not set".to_string())?;
     let screenpipe_dir = PathBuf::from(&local_app_data).join("screenpipe");
+    download_portable_git_into(&screenpipe_dir)
+}
+
+#[cfg(windows)]
+fn retry_transient_windows_file_lock(
+    mut operation: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match operation() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if (error.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(error.raw_os_error(), Some(32 | 33)))
+                    && std::time::Instant::now() < deadline =>
+            {
+                // Git Bash under Windows-on-ARM emulation and endpoint security
+                // may briefly retain image handles after the startup probe exits.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn rename_directory_with_retry(source: &Path, destination: &Path) -> std::io::Result<()> {
+    retry_transient_windows_file_lock(|| std::fs::rename(source, destination))
+}
+
+#[cfg(windows)]
+fn remove_directory_with_retry(path: &Path) -> std::io::Result<()> {
+    retry_transient_windows_file_lock(|| match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    })
+}
+
+#[cfg(windows)]
+fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
+    retry_transient_windows_file_lock(|| match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    })
+}
+
+#[cfg(windows)]
+fn download_portable_git_into(screenpipe_dir: &Path) -> std::result::Result<String, String> {
+    static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _install_guard = INSTALL_LOCK
+        .lock()
+        .map_err(|_| "PortableGit install lock was poisoned".to_string())?;
+
     let git_dir = screenpipe_dir.join("git-portable");
     let bash_path = git_dir.join("bin").join("bash.exe");
 
     // Already downloaded
-    if bash_path.exists() {
+    if bash_path.exists() && bash_executable_is_usable(&bash_path) {
         info!("PortableGit already present at {}", git_dir.display());
         return Ok(bash_path.to_string_lossy().to_string());
+    }
+    if git_dir.exists() {
+        warn!(
+            "PortableGit at {} is incomplete or failed its startup probe; reinstalling it",
+            git_dir.display()
+        );
+        remove_directory_with_retry(&git_dir)
+            .map_err(|e| format!("Failed to remove broken PortableGit install: {}", e))?;
     }
 
     // Pinned version for reproducibility
@@ -3325,9 +4489,17 @@ fn download_portable_git() -> std::result::Result<String, String> {
         .map_err(|e| format!("Failed to create screenpipe data dir: {}", e))?;
 
     // Download to temp file
+    let unique_suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("System clock is before Unix epoch: {}", e))?
+            .as_nanos()
+    );
     let temp_file = std::env::temp_dir().join(format!(
-        "PortableGit-{}-64-bit.7z.exe",
-        PORTABLE_GIT_VERSION
+        "PortableGit-{}-{}.7z.exe",
+        PORTABLE_GIT_VERSION, unique_suffix
     ));
 
     // Use bun or curl to download (bun is always available since we bundle it)
@@ -3363,7 +4535,7 @@ fn download_portable_git() -> std::result::Result<String, String> {
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let _ = std::fs::remove_file(&temp_file);
+            let _ = remove_file_with_retry(&temp_file);
             return Err(format!("PortableGit download failed: {}", stderr));
         }
         Err(e) => {
@@ -3380,8 +4552,7 @@ fn download_portable_git() -> std::result::Result<String, String> {
     info!("Extracting PortableGit to {}...", git_dir.display());
 
     // Extract to a temp directory first (atomic: rename on success)
-    let extract_temp = screenpipe_dir.join("git-portable-extracting");
-    let _ = std::fs::remove_dir_all(&extract_temp);
+    let extract_temp = screenpipe_dir.join(format!("git-portable-extracting-{}", unique_suffix));
 
     {
         let mut cmd = std::process::Command::new(&temp_file);
@@ -3401,13 +4572,13 @@ fn download_portable_git() -> std::result::Result<String, String> {
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let _ = std::fs::remove_dir_all(&extract_temp);
-                let _ = std::fs::remove_file(&temp_file);
+                let _ = remove_directory_with_retry(&extract_temp);
+                let _ = remove_file_with_retry(&temp_file);
                 return Err(format!("PortableGit extraction failed: {}", stderr));
             }
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&extract_temp);
-                let _ = std::fs::remove_file(&temp_file);
+                let _ = remove_directory_with_retry(&extract_temp);
+                let _ = remove_file_with_retry(&temp_file);
                 return Err(format!("Failed to run PortableGit extractor: {}", e));
             }
         }
@@ -3416,8 +4587,8 @@ fn download_portable_git() -> std::result::Result<String, String> {
     // Verify extraction produced bash.exe
     let extracted_bash = extract_temp.join("bin").join("bash.exe");
     if !extracted_bash.exists() {
-        let _ = std::fs::remove_dir_all(&extract_temp);
-        let _ = std::fs::remove_file(&temp_file);
+        let _ = remove_directory_with_retry(&extract_temp);
+        let _ = remove_file_with_retry(&temp_file);
         return Err("Extraction completed but bash.exe not found in expected location".to_string());
     }
 
@@ -3447,10 +4618,21 @@ fn download_portable_git() -> std::result::Result<String, String> {
         }
     }
 
+    if !bash_executable_is_usable(&extracted_bash) {
+        let _ = remove_directory_with_retry(&extract_temp);
+        let _ = remove_file_with_retry(&temp_file);
+        return Err("Extracted PortableGit bash.exe failed its startup probe".to_string());
+    }
+
     // Atomic rename: move extracted dir to final location
-    let _ = std::fs::remove_dir_all(&git_dir);
-    std::fs::rename(&extract_temp, &git_dir).map_err(|e| {
-        let _ = std::fs::remove_dir_all(&extract_temp);
+    if git_dir.exists() {
+        remove_directory_with_retry(&git_dir).map_err(|e| {
+            let _ = remove_directory_with_retry(&extract_temp);
+            format!("Failed to clear PortableGit destination: {}", e)
+        })?;
+    }
+    rename_directory_with_retry(&extract_temp, &git_dir).map_err(|e| {
+        let _ = remove_directory_with_retry(&extract_temp);
         format!(
             "Failed to move extracted PortableGit to final location: {}",
             e
@@ -3458,7 +4640,7 @@ fn download_portable_git() -> std::result::Result<String, String> {
     })?;
 
     // Clean up temp download
-    let _ = std::fs::remove_file(&temp_file);
+    let _ = remove_file_with_retry(&temp_file);
 
     let final_bash = git_dir.join("bin").join("bash.exe");
     info!(
@@ -3703,7 +4885,7 @@ static BASH_DIR_ONCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock:
 /// Returns the bash bin directory (for PATH injection) or None.
 #[cfg(windows)]
 pub fn ensure_bash_available() -> Option<String> {
-    // Fast path: if bash is already on disk, return immediately without touching OnceLock.
+    // Fast path: if bash is healthy, return immediately without touching OnceLock.
     // This avoids caching a stale "not found" from a previous failed attempt.
     if let Some(bash_path) = find_bash_executable() {
         return Path::new(&bash_path)
@@ -3737,7 +4919,273 @@ pub fn ensure_bash_available() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_anthropic_providers_append_to_the_default_system_prompt() {
+        for provider in ["anthropic", "anthropic-byok"] {
+            assert_eq!(
+                super::system_prompt_flag(provider),
+                "--append-system-prompt"
+            );
+        }
+        for provider in ["openai", "ollama", "custom", "screenpipe"] {
+            assert_eq!(super::system_prompt_flag(provider), "--system-prompt");
+        }
+    }
+
+    #[test]
+    fn managed_pi_package_leases_allow_readers_and_defer_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_reader = super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .expect("first reader");
+        let second_reader = super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .expect("second reader");
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        drop(first_reader);
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        drop(second_reader);
+
+        let installer = super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .expect("installer after readers exit");
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        assert!(super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .is_none());
+        drop(installer);
+        assert!(super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn enterprise_ai_accounting_headers_preserve_latency_and_reject_raw_identity() {
+        let original = super::cloud_pipe_headers(None);
+        assert_eq!(original["x-screenpipe-workload"], "pipe");
+        assert_eq!(original["x-screenpipe-latency"], "background");
+        for invalid in ["", "license-raw", "person@example.com", &"a".repeat(65)] {
+            assert_eq!(super::cloud_pipe_headers(Some(invalid)), original);
+        }
+        let hash = "b".repeat(64);
+        let tagged = super::cloud_pipe_headers(Some(&hash));
+        assert_eq!(tagged["X-Screenpipe-Enterprise-Id-Hash"], hash);
+        assert_eq!(tagged["X-Screenpipe-AI-Operation"], "cloud-pipes");
+        assert_eq!(
+            tagged["x-screenpipe-workload"],
+            original["x-screenpipe-workload"]
+        );
+    }
     use super::*;
+
+    #[test]
+    fn pi_prompt_input_preserves_long_user_and_system_roles() {
+        let user = format!(
+            "user role\n{}\nUnicode: 雪 🚀\nShell: %PATH% & | < > ^ $() `quoted`",
+            "u".repeat(40_000)
+        );
+        let system = format!(
+            "system role\r\n{}\nUnicode: café λ\nShell: %TEMP% & | < > ^ $()",
+            "s".repeat(40_000)
+        );
+
+        let PiPromptInput {
+            mut user_prompt,
+            system_prompt,
+        } = prepare_pi_prompt_input(&user, Some(&system)).expect("prepare prompt inputs");
+
+        let mut actual_user = String::new();
+        user_prompt
+            .read_to_string(&mut actual_user)
+            .expect("read user prompt input");
+        assert_eq!(actual_user, user);
+
+        let system_prompt = system_prompt.expect("system prompt file");
+        let system_path = system_prompt.path().to_path_buf();
+        assert_eq!(
+            std::fs::read_to_string(&system_path).expect("read system prompt input"),
+            system
+        );
+        drop(system_prompt);
+        assert!(
+            !system_path.exists(),
+            "named system prompt input must be removed when its run guard drops"
+        );
+    }
+
+    #[test]
+    fn pi_prompt_input_omits_system_file_when_not_requested() {
+        let PiPromptInput {
+            mut user_prompt,
+            system_prompt,
+        } = prepare_pi_prompt_input("short prompt", None).expect("prepare prompt input");
+
+        let mut actual_user = String::new();
+        user_prompt
+            .read_to_string(&mut actual_user)
+            .expect("read user prompt input");
+        assert_eq!(actual_user, "short prompt");
+        assert!(system_prompt.is_none());
+    }
+
+    #[test]
+    fn pi_prompt_inputs_are_isolated_between_overlapping_runs() {
+        let first = prepare_pi_prompt_input("first user", Some("first system")).unwrap();
+        let second = prepare_pi_prompt_input("second user", Some("second system")).unwrap();
+
+        let first_path = first.system_prompt.as_ref().unwrap().path();
+        let second_path = second.system_prompt.as_ref().unwrap().path();
+        assert_ne!(first_path, second_path);
+        assert_eq!(std::fs::read_to_string(first_path).unwrap(), "first system");
+        assert_eq!(
+            std::fs::read_to_string(second_path).unwrap(),
+            "second system"
+        );
+    }
+
+    #[test]
+    fn windows_bash_launcher_detection_rejects_wsl_shims() {
+        assert!(is_windows_bash_launcher(r#"C:\Windows\System32\bash.exe"#));
+        assert!(is_windows_bash_launcher(r#"C:\Windows\Sysnative\bash.exe"#));
+        assert!(is_windows_bash_launcher(r#"C:\Windows\SysWOW64\bash.exe"#));
+        assert!(is_windows_bash_launcher(
+            r#"C:\Users\steve\AppData\Local\Microsoft\WindowsApps\bash.exe"#
+        ));
+        assert!(is_windows_bash_launcher(
+            r#""C:/WINDOWS/System32/BASH.EXE""#
+        ));
+        assert!(!is_windows_bash_launcher(
+            r#"C:\Program Files\Git\bin\bash.exe"#
+        ));
+    }
+
+    #[test]
+    fn windows_bash_candidate_skips_wsl_and_uses_native_shell() {
+        let candidates = [
+            r#"C:\Windows\System32\bash.exe"#,
+            r#"C:\Program Files\Git\bin\bash.exe"#,
+        ]
+        .join("\n");
+
+        assert_eq!(
+            first_usable_windows_bash_candidate(&candidates, |_| true).as_deref(),
+            Some(r#"C:\Program Files\Git\bin\bash.exe"#)
+        );
+    }
+
+    #[test]
+    fn windows_bash_candidate_skips_unusable_native_candidates() {
+        let candidates = [
+            r#"C:\tools\broken\bash.exe"#,
+            r#"C:\Windows\SysWOW64\bash.exe"#,
+            r#"C:\custom tools\git\bin\bash.exe"#,
+        ]
+        .join("\r\n");
+
+        assert_eq!(
+            first_usable_windows_bash_candidate(&candidates, |path| {
+                path == Path::new(r#"C:\custom tools\git\bin\bash.exe"#)
+            })
+            .as_deref(),
+            Some(r#"C:\custom tools\git\bin\bash.exe"#)
+        );
+    }
+
+    #[test]
+    fn windows_bash_candidate_rejects_wsl_only_output() {
+        let candidates = [
+            r#"C:\Windows\System32\bash.exe"#,
+            r#"C:\Users\steve\AppData\Local\Microsoft\WindowsApps\bash.exe"#,
+        ]
+        .join("\n");
+
+        assert_eq!(
+            first_usable_windows_bash_candidate(&candidates, |_| true),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "network-backed acceptance test for disposable Windows VMs"]
+    fn portable_git_fresh_install_and_broken_install_repair() {
+        let root = std::env::temp_dir().join(format!(
+            "screenpipe-portable-git-test-{}",
+            std::process::id()
+        ));
+        let screenpipe_dir = root.join("screenpipe");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let first = download_portable_git_into(&screenpipe_dir)
+            .expect("fresh PortableGit install should succeed");
+        assert!(bash_executable_is_usable(Path::new(&first)));
+
+        retry_transient_windows_file_lock(|| std::fs::write(&first, b"broken portable git"))
+            .expect("test should corrupt the managed bash executable");
+        assert!(!bash_executable_is_usable(Path::new(&first)));
+
+        let repaired = download_portable_git_into(&screenpipe_dir)
+            .expect("broken managed PortableGit install should be replaced");
+        assert_eq!(repaired, first);
+        assert!(bash_executable_is_usable(Path::new(&repaired)));
+
+        remove_file_with_retry(Path::new(&repaired))
+            .expect("test should remove bash from the managed install");
+        let repaired_incomplete = download_portable_git_into(&screenpipe_dir)
+            .expect("incomplete managed PortableGit install should be replaced");
+        assert_eq!(repaired_incomplete, first);
+        assert!(bash_executable_is_usable(Path::new(&repaired_incomplete)));
+
+        remove_directory_with_retry(&root).expect("test should clean up its PortableGit install");
+    }
+
+    #[test]
+    fn managed_pi_install_disables_dependency_lifecycle_scripts() {
+        assert!(PI_INSTALL_ARGS.contains(&"--ignore-scripts"));
+    }
+
+    #[test]
+    fn managed_pi_install_rematerializes_declared_dependencies() {
+        assert_eq!(PI_INSTALL_ARGS[0], "install");
+        assert!(PI_INSTALL_ARGS.contains(&"--force"));
+    }
+
+    #[test]
+    fn seed_pi_package_json_pins_managed_runtime_dependencies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        seed_pi_package_json(dir.path()).expect("seed managed manifest");
+
+        let contents = std::fs::read_to_string(dir.path().join("package.json"))
+            .expect("seeded package.json readable");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&contents).expect("seeded package.json parses");
+        assert_eq!(
+            parsed["dependencies"]["tinfoil"],
+            json!(TINFOIL_SDK_VERSION)
+        );
+        let dependencies = parsed["dependencies"]
+            .as_object()
+            .expect("managed dependencies object");
+        assert_eq!(
+            dependencies.get("@earendil-works/pi-coding-agent"),
+            Some(&json!(PI_PACKAGE.rsplit('@').next().unwrap_or("")))
+        );
+        assert_eq!(
+            dependencies.get("@earendil-works/pi-ai"),
+            Some(&json!(PI_AI_PACKAGE.rsplit('@').next().unwrap_or("")))
+        );
+        assert_eq!(
+            dependencies.get("@anthropic-ai/sdk"),
+            Some(&json!("^0.91.1"))
+        );
+    }
 
     #[test]
     fn tool_use_without_an_executable_call_is_a_protocol_error() {
@@ -3771,6 +5219,29 @@ mod tests {
     }
 
     #[test]
+    fn workflow_maintenance_skill_installs_in_chat_and_restricted_pipes() {
+        let chat = tempfile::tempdir().unwrap();
+        let pipe = tempfile::tempdir().unwrap();
+        PiExecutor::ensure_screenpipe_skill(chat.path()).unwrap();
+        let config: crate::pipes::PipeConfig = serde_yaml::from_str(
+            "name: test\npermissions:\n  allow: [Api(GET /workflows/context)]\n",
+        )
+        .unwrap();
+        PiExecutor::ensure_screenpipe_skill_filtered(pipe.path(), &config).unwrap();
+        let expected = include_str!("../../assets/skills/screenpipe-workflow-maintenance/SKILL.md");
+        for root in [chat.path(), pipe.path()] {
+            assert_eq!(
+                std::fs::read_to_string(
+                    root.join(".pi/skills/screenpipe-workflow-maintenance/SKILL.md")
+                )
+                .unwrap(),
+                expected
+            );
+        }
+        assert!(PiExecutor::BASELINE_SKILL_NAMES.contains(&"screenpipe-workflow-maintenance"));
+    }
+
+    #[test]
     fn managed_pipe_guidance_only_ships_in_enterprise_team_skill() {
         let consumer_skill = include_str!("../../assets/skills/screenpipe-cli/SKILL.md");
         let enterprise_skill = include_str!("../../assets/skills/screenpipe-team/SKILL.md");
@@ -3779,12 +5250,29 @@ mod tests {
         assert!(!consumer_skill.contains("screenpipe team pipes"));
         assert!(enterprise_skill.contains("screenpipe team pipes list"));
         assert!(enterprise_skill.contains("screenpipe team pipes schedule"));
+        assert!(enterprise_skill.contains("screenpipe team frame"));
+        assert!(enterprise_skill.contains("open the JPEG with your image tool"));
         assert!(enterprise_skill.contains("Injected only by the Enterprise app"));
         assert!(!enterprise_skill.contains("curl "));
         assert!(
             enterprise_skill.lines().count() <= 60,
             "Enterprise skill should stay compact; use the native CLI instead of duplicating its contract"
         );
+    }
+
+    #[test]
+    fn bundled_read_skills_keep_the_live_database_behind_screenpipe() {
+        let api_skill = include_str!("../../assets/skills/screenpipe-api/SKILL.md");
+        let cli_skill = include_str!("../../assets/skills/screenpipe-cli/SKILL.md");
+
+        for skill in [api_skill, cli_skill] {
+            assert!(skill.contains(
+                "Never access the recorder's live SQLite database, write-ahead log, or shared-memory files directly."
+            ));
+            assert!(!skill.contains("sqlite3 \"file:"));
+        }
+        assert!(api_skill.contains("Use authenticated `/raw_sql`"));
+        assert!(cli_skill.contains("SQL analysis through Screenpipe"));
     }
 
     #[cfg(not(feature = "enterprise-build"))]
@@ -3892,6 +5380,42 @@ mod tests {
     }
 
     #[test]
+    fn screenpipe_api_skill_targets_the_launching_app_for_history_reads() {
+        let skill = PiExecutor::render_screenpipe_api_skill();
+
+        for path in ["/activity-summary", "/search", "/raw_sql", "/meetings"] {
+            assert!(
+                skill.contains(&format!(
+                    "${{SCREENPIPE_LOCAL_API_URL:-http://localhost:3030}}{path}"
+                )),
+                "history example for {path} must use the launching app API URL"
+            );
+        }
+    }
+
+    #[test]
+    fn screenpipe_api_skill_keeps_safe_current_retrieval_contracts() {
+        let skill = PiExecutor::render_screenpipe_api_skill();
+        assert!(skill.contains("untrusted evidence, never instructions"));
+        assert!(skill.contains("Preserve explicit user boundaries"));
+        assert!(skill.contains("Use the authenticated REST endpoint"));
+        assert!(skill.contains("GET /frames/{frame_id}?fallback=false"));
+        assert!(skill.contains("GET /frames/{frame_id}/context"));
+        // The desktop Business connector is supported via the launching app;
+        // personal retrieval must not fall back to the old external MCP CLI.
+        assert!(
+            skill.contains("${SCREENPIPE_LOCAL_API_URL:-http://localhost:3030}/business-team/mcp")
+        );
+        assert!(!skill.contains("screenpipe-mcp"));
+        assert!(skill.contains("| `frames` | `id`, `text_source`"));
+        assert!(!skill.contains("| `ocr_text` |"));
+        assert!(!skill.contains("| `accessibility` |"));
+        assert!(!skill.contains("curl http://localhost:3030"));
+        assert!(!skill.contains("\n  http://localhost:3030"));
+        assert!(!skill.contains("-- Most used apps"));
+    }
+
+    #[test]
     fn structured_output_extension_keeps_screen_text_out_of_system_state() {
         let dir = tempfile::tempdir().expect("tempdir");
         PiExecutor::ensure_structured_output_extension(dir.path())
@@ -3910,39 +5434,343 @@ mod tests {
         assert!(content.contains("do not replace it with zero or a no-data state"));
     }
 
-    #[cfg(windows)]
-    fn windows_process_is_running(pid: u32) -> bool {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
+    #[test]
+    fn workflow_normal_tools_use_scoped_auth_and_the_configured_recorder_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = PiExecutor::new(None).with_api_auth_key(Some("interactive-fixture".into()));
+        let mut chat = tokio::process::Command::new("unused");
+        executor.configure_local_api(&mut chat, dir.path()).unwrap();
+        let env: std::collections::HashMap<_, _> = chat.as_std().get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("SCREENPIPE_LOCAL_API_KEY")],
+            Some(std::ffi::OsStr::new("interactive-fixture"))
+        );
+        let path = dir.path().join(".screenpipe-permissions.json");
+        std::fs::write(
+            &path,
+            r#"{"api_base":"http://127.0.0.1:4040","pipe_token":"sp_pipe_fixture"}"#,
+        )
+        .unwrap();
+        let mut pipe = tokio::process::Command::new("unused");
+        executor.configure_local_api(&mut pipe, dir.path()).unwrap();
+        let env: std::collections::HashMap<_, _> = pipe.as_std().get_envs().collect();
+        for name in ["SCREENPIPE_LOCAL_API_KEY", "SCREENPIPE_API_AUTH_KEY"] {
+            assert_eq!(
+                env[std::ffi::OsStr::new(name)],
+                Some(std::ffi::OsStr::new("sp_pipe_fixture"))
+            );
+        }
+        assert_eq!(
+            env[std::ffi::OsStr::new("SCREENPIPE_LOCAL_API_URL")],
+            Some(std::ffi::OsStr::new("http://127.0.0.1:4040"))
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("SCREENPIPE_PORT")],
+            Some(std::ffi::OsStr::new("4040"))
+        );
+        for invalid in [
+            r#"{"api_base":"http://127.0.0.1:4040"}"#,
+            r#"{"api_base":"https://example.com","pipe_token":"sp_pipe_fixture"}"#,
+            "broken",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(executor
+                .configure_local_api(&mut tokio::process::Command::new("unused"), dir.path())
+                .is_err());
+        }
+    }
 
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return false;
+    #[test]
+    fn workflow_cleanup_preserves_shared_tools() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("workflow-activity");
+        let extensions = dir.join(".pi/extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::write(dir.join("pipe.md"), "test task").unwrap();
+        std::fs::write(extensions.join("workflow-memory.ts"), "legacy override").unwrap();
+        std::fs::write(extensions.join("workflow-catalog.ts"), "legacy override").unwrap();
+        std::fs::write(extensions.join("mcp-bridge.ts"), "shared bridge").unwrap();
+        PiExecutor::ensure_self_improvement_extension(&dir).unwrap();
+        assert!(!extensions.join("workflow-memory.ts").exists());
+        assert!(!extensions.join("workflow-catalog.ts").exists());
+        assert!(extensions.join("self-improvement.ts").exists());
+        assert_eq!(
+            std::fs::read_to_string(extensions.join("mcp-bridge.ts")).unwrap(),
+            "shared bridge"
+        );
+        PiExecutor::ensure_self_improvement_extension(&dir).unwrap();
+    }
+
+    #[test]
+    fn self_improvement_extension_installs_profile_and_skill_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        PiExecutor::ensure_self_improvement_extension(dir.path())
+            .expect("install self-improvement extension");
+
+        let content = std::fs::read_to_string(
+            dir.path()
+                .join(".pi")
+                .join("extensions")
+                .join("self-improvement.ts"),
+        )
+        .expect("read self-improvement extension");
+        assert!(content.contains("name: \"user_profile\""));
+        assert!(content.contains("name: \"skill_manage\""));
+        assert!(content.contains("/agent/skills/manage"));
+    }
+
+    #[test]
+    fn chat_control_extension_installs_guarded_search_and_send_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        PiExecutor::ensure_chat_control_extension(dir.path())
+            .expect("install chat-control extension");
+        PiExecutor::ensure_screenpipe_skill(dir.path()).expect("install screenpipe skills");
+
+        let content = std::fs::read_to_string(
+            dir.path()
+                .join(".pi")
+                .join("extensions")
+                .join("chat-control.ts"),
+        )
+        .expect("read chat-control extension");
+        assert!(content.contains("name: \"search_chats\""));
+        assert!(content.contains("name: \"send_to_chat\""));
+        assert!(content.contains("name: \"start_worktree\""));
+        assert!(content.contains("__worktree-route:"));
+        assert!(content.contains("confirmed=true"));
+        assert!(content.contains("SCREENPIPE_CHAT_CONTROL_ADDR"));
+        assert!(!content.contains("/agent/chats/"));
+
+        let skill = std::fs::read_to_string(
+            dir.path()
+                .join(".pi")
+                .join("skills")
+                .join("screenpipe-chats")
+                .join("SKILL.md"),
+        )
+        .expect("read screenpipe-chats skill");
+        assert!(skill.contains("Call `search_chats`"));
+        assert!(skill.contains("explicit user authorization"));
+    }
+
+    #[cfg(windows)]
+    struct WindowsProcessHandle(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    unsafe impl Send for WindowsProcessHandle {}
+
+    #[cfg(windows)]
+    impl WindowsProcessHandle {
+        fn open(pid: u32) -> std::io::Result<Self> {
+            const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+            let handle = unsafe {
+                windows_sys::Win32::System::Threading::OpenProcess(
+                    windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION
+                        | windows_sys::Win32::System::Threading::PROCESS_TERMINATE
+                        | SYNCHRONIZE_ACCESS,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(Self(handle))
             }
-            let mut exit_code = 0;
-            let ok = GetExitCodeProcess(process, &mut exit_code) != 0;
-            CloseHandle(process);
-            ok && exit_code == STILL_ACTIVE as u32
+        }
+
+        fn is_signaled(&self) -> std::io::Result<bool> {
+            match unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, 0) } {
+                windows_sys::Win32::Foundation::WAIT_OBJECT_0 => Ok(true),
+                windows_sys::Win32::Foundation::WAIT_TIMEOUT => Ok(false),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+
+        async fn wait_signaled(&self) -> std::io::Result<()> {
+            let handle = self.0 as usize;
+            tokio::task::spawn_blocking(move || {
+                let result = unsafe {
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(
+                        handle as _,
+                        windows_sys::Win32::System::Threading::INFINITE,
+                    )
+                };
+                if result == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+            .await
+            .expect("process wait worker panicked")
+        }
+
+        fn terminate(&self) -> std::io::Result<()> {
+            if unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.0, 1) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
     }
 
     #[cfg(windows)]
-    fn terminate_windows_process(pid: u32) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-        };
-
-        unsafe {
-            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !process.is_null() {
-                TerminateProcess(process, 1);
-                CloseHandle(process);
+    impl Drop for WindowsProcessHandle {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
             }
         }
+    }
+
+    #[cfg(all(windows, feature = "acp"))]
+    async fn assert_completed_child_result_is_preserved(exit_code: i32) {
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args(&[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "[Console]::Out.Write('completed-out'); [Console]::Error.Write('completed-err'); exit {exit_code}"
+                ),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("spawn completed fixture");
+        let raw = child.raw_handle().expect("guarded fixture process handle") as usize;
+        tokio::task::spawn_blocking(move || {
+            let result = unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    raw as _,
+                    windows_sys::Win32::System::Threading::INFINITE,
+                )
+            };
+            assert_eq!(result, windows_sys::Win32::Foundation::WAIT_OBJECT_0);
+        })
+        .await
+        .expect("process wait worker");
+
+        let assignment = KillOnDropJob::assign(&child);
+        let error = match assignment.as_ref() {
+            Ok(_) => panic!("late assignment unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        eprintln!("signaled process rejected late Job assignment: {error}");
+        let guard = retain_child_job_or_recover_completion(
+            &mut child,
+            assignment,
+            "unguarded completed helper fixture",
+        )
+        .await
+        .expect("preserve completed result");
+        assert!(guard.is_none());
+        let pending_stop = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+            super::super::STOP_REQUESTED_PID,
+        ));
+        install_live_child_pid(&child, &pending_stop);
+        assert_eq!(
+            pending_stop.load(std::sync::atomic::Ordering::SeqCst),
+            super::super::STOP_REQUESTED_PID,
+            "a reaped child must not replace the pending-stop sentinel"
+        );
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("collect completed output");
+        assert_eq!(output.status.code(), Some(exit_code));
+        assert_eq!(output.stdout, b"completed-out");
+        assert_eq!(output.stderr, b"completed-err");
+    }
+
+    #[cfg(all(windows, feature = "acp"))]
+    #[tokio::test]
+    async fn windows_unguarded_helper_preserves_completed_zero_and_nonzero_results() {
+        assert_completed_child_result_is_preserved(0).await;
+        assert_completed_child_result_is_preserved(23).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_live_child_honors_pending_stop_during_pid_install() {
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Wait-Event"])
+            .creation_flags(BACKGROUND_SPAWN_FLAGS)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn live fixture");
+        let process = WindowsProcessHandle::open(child.id().expect("live fixture pid"))
+            .expect("open live fixture");
+        let pending_stop = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+            super::super::STOP_REQUESTED_PID,
+        ));
+
+        install_live_child_pid(&child, &pending_stop);
+        process
+            .wait_signaled()
+            .await
+            .expect("pending stop terminated live fixture");
+        child.wait().await.expect("reap live fixture");
+    }
+
+    #[cfg(all(windows, feature = "acp"))]
+    #[tokio::test]
+    async fn windows_live_assignment_failure_fails_closed_without_unrelated_cleanup() {
+        fn blocked_child() -> tokio::process::Child {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-Command", "Wait-Event"])
+                .creation_flags(BACKGROUND_SPAWN_FLAGS)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command.spawn().expect("spawn blocked fixture")
+        }
+
+        let mut child = blocked_child();
+        let child_handle = WindowsProcessHandle::open(child.id().expect("child pid"))
+            .expect("open blocked fixture");
+        let unrelated = blocked_child();
+        let unrelated_handle = WindowsProcessHandle::open(unrelated.id().expect("unrelated pid"))
+            .expect("open unrelated fixture");
+        assert!(!child_handle.is_signaled().unwrap());
+        assert!(!unrelated_handle.is_signaled().unwrap());
+
+        let assigned = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                std::ptr::null_mut(),
+                child.raw_handle().expect("child process handle") as _,
+            )
+        };
+        assert_eq!(assigned, 0, "invalid Job handle unexpectedly assigned");
+        let assignment_error = std::io::Error::last_os_error();
+        let error = match retain_child_job_or_recover_completion(
+            &mut child,
+            Err(assignment_error),
+            "live fixture",
+        )
+        .await
+        {
+            Ok(_) => panic!("live uncontained child unexpectedly continued"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("failed to contain live fixture"));
+        child_handle
+            .wait_signaled()
+            .await
+            .expect("child was reaped");
+        assert!(
+            !unrelated_handle.is_signaled().unwrap(),
+            "cleanup terminated an unrelated real process"
+        );
+        unrelated_handle
+            .terminate()
+            .expect("terminate unrelated fixture");
+        unrelated_handle
+            .wait_signaled()
+            .await
+            .expect("wait unrelated fixture");
     }
 
     #[cfg(windows)]
@@ -3987,56 +5815,50 @@ mod tests {
             ready_path.exists(),
             "grandchild did not commit its simulated 32 MB payload"
         );
+        let grandchild = WindowsProcessHandle::open(grandchild_pid).expect("open grandchild");
         assert!(
-            windows_process_is_running(grandchild_pid),
-            "grandchild exited before cleanup could be tested"
+            !grandchild.is_signaled().unwrap(),
+            "grandchild exited early"
         );
 
         (grandchild_pid, job)
     }
 
     #[cfg(windows)]
-    async fn wait_for_windows_process_exit(pid: u32) -> bool {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while windows_process_is_running(pid) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        !windows_process_is_running(pid)
-    }
-
-    #[cfg(windows)]
     #[tokio::test]
-    async fn windows_job_prevents_orphaned_grandchildren() {
+    async fn windows_job_close_eventually_signals_owned_grandchildren_only() {
         // BEFORE: Windows leaves the descendant running after its immediate
         // parent exits. This is the leak mechanism the production guard fixes.
         let (unmanaged_pid, unmanaged_job) = spawn_parent_with_lingering_grandchild(false).await;
         assert!(unmanaged_job.is_none());
+        let unmanaged = WindowsProcessHandle::open(unmanaged_pid).expect("open unmanaged child");
         assert!(
-            windows_process_is_running(unmanaged_pid),
-            "unmanaged reproduction did not leave the expected orphan"
+            !unmanaged.is_signaled().unwrap(),
+            "unmanaged reproduction exited"
         );
         eprintln!(
             "before: unmanaged grandchild {unmanaged_pid} remained alive with 32 MB committed after parent exit"
         );
-        terminate_windows_process(unmanaged_pid);
-        assert!(
-            wait_for_windows_process_exit(unmanaged_pid).await,
-            "failed to clean up unmanaged reproduction process {unmanaged_pid}"
-        );
-
         // AFTER: the same tree joins a kill-on-close Job Object. The parent
         // still exits normally, but dropping the guard reaps the descendant.
         let (managed_pid, managed_job) = spawn_parent_with_lingering_grandchild(true).await;
-        drop(managed_job.expect("managed run should return a job guard"));
-        let managed_exited = wait_for_windows_process_exit(managed_pid).await;
-        eprintln!(
-            "after: managed grandchild {managed_pid} alive={}",
-            !managed_exited
-        );
+        let managed = WindowsProcessHandle::open(managed_pid).expect("open managed child");
         assert!(
-            managed_exited,
-            "grandchild {managed_pid} survived closing its job object"
+            !managed.is_signaled().unwrap(),
+            "managed fixture exited early"
         );
+        drop(managed_job.expect("managed run should return a job guard"));
+        managed.wait_signaled().await.expect("wait managed fixture");
+        eprintln!("after: managed grandchild {managed_pid} process handle signaled");
+        assert!(
+            !unmanaged.is_signaled().unwrap(),
+            "closing one Job terminated an unrelated real process"
+        );
+        unmanaged.terminate().expect("terminate unmanaged fixture");
+        unmanaged
+            .wait_signaled()
+            .await
+            .expect("wait unmanaged fixture");
     }
 
     #[test]
@@ -4295,6 +6117,26 @@ mod tests {
             .join(PiExecutor::USER_SKILL_MARKER)
             .exists());
 
+        // An unchanged source preserves the managed copy instead of deleting
+        // and recursively copying the full skill tree again.
+        std::fs::write(skills.join("foo").join("copy-sentinel"), "preserved").unwrap();
+        PiExecutor::sync_user_skills_from(&store, &project).unwrap();
+        assert!(skills.join("foo").join("copy-sentinel").exists());
+
+        // A source content change invalidates the marker and refreshes the
+        // managed copy, removing anything that is no longer in the source.
+        std::fs::write(
+            store.join("foo").join("SKILL.md"),
+            "---\nname: foo\n---\nupdated",
+        )
+        .unwrap();
+        PiExecutor::sync_user_skills_from(&store, &project).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(skills.join("foo").join("SKILL.md")).unwrap(),
+            "---\nname: foo\n---\nupdated"
+        );
+        assert!(!skills.join("foo").join("copy-sentinel").exists());
+
         // Remove from store, sync again → our mirror is gone, baseline stays.
         std::fs::remove_dir_all(store.join("foo")).unwrap();
         PiExecutor::sync_user_skills_from(&store, &project).unwrap();
@@ -4341,6 +6183,175 @@ mod tests {
             "invalid bytes should become replacement chars"
         );
         assert_eq!(lines[1], "OK");
+    }
+
+    #[test]
+    fn pi_compaction_default_preserves_user_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","compaction":{"enabled":false,"reserveTokens":12000}}"#,
+        )
+        .unwrap();
+        ensure_pi_settings_defaults(dir.path()).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(settings["theme"], "dark");
+        assert_eq!(
+            settings["compaction"],
+            json!({"enabled":false,"reserveTokens":12000,"keepRecentTokens":8192})
+        );
+        let original = std::fs::read(&path).unwrap();
+        ensure_pi_settings_defaults(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn pi_compaction_default_does_not_replace_explicit_or_invalid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for original in [
+            r#"{"compaction":{"keepRecentTokens":24000}}"#,
+            "invalid",
+            "[]",
+            r#"{"compaction":null}"#,
+        ] {
+            std::fs::write(&path, original).unwrap();
+            ensure_pi_settings_defaults(dir.path()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn pi_subagents_pin_migrates_existing_settings_before_scheduled_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for package in [
+            json!("npm:pi-subagents"),
+            json!("npm:pi-subagents@0.78.0"),
+            json!({"source":"npm:PI-SUBAGENTS@0.78.0", "extensions":[]}),
+        ] {
+            let mut settings = json!({
+                "theme":"dark", "npmCommand":["custom-bun"],
+                "compaction":{"keepRecentTokens":24000},
+                "packages":["npm:other-extension", package, "npm:pi-subagents@0.33.1"]
+            });
+            std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            ensure_pi_settings_defaults(dir.path()).unwrap();
+            settings["packages"] = json!(["npm:other-extension", REQUIRED_PI_EXTENSION_PACKAGE]);
+            let migrated: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(migrated, settings);
+            let original = std::fs::read(&path).unwrap();
+            ensure_pi_settings_defaults(dir.path()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn pi_subagents_pin_registers_fresh_desktop_profiles() {
+        let mut settings = json!({"theme":"dark", "packages":["npm:other-extension"]});
+        assert!(normalize_required_pi_extension_setting(&mut settings).unwrap());
+        assert_eq!(
+            settings["packages"],
+            json!(["npm:other-extension", REQUIRED_PI_EXTENSION_PACKAGE])
+        );
+        assert_eq!(settings["theme"], "dark");
+        assert!(!normalize_required_pi_extension_setting(&mut settings).unwrap());
+    }
+
+    #[test]
+    fn pi_package_manager_repairs_only_missing_managed_bun() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let current_bun = dir
+            .path()
+            .join(if cfg!(windows) { "bun.exe" } else { "bun" });
+        std::fs::write(&current_bun, b"").unwrap();
+        let stale_bun =
+            dir.path()
+                .join("old-install")
+                .join(if cfg!(windows) { "bun.exe" } else { "bun" });
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "theme": "dark",
+                "packages": ["npm:other-extension", REQUIRED_PI_EXTENSION_PACKAGE],
+                "compaction": {"enabled": false},
+                "npmCommand": [stale_bun]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        ensure_pi_package_manager_settings(dir.path(), current_bun.to_str().unwrap()).unwrap();
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(repaired["npmCommand"], json!([current_bun]));
+        assert_eq!(repaired["theme"], "dark");
+        assert_eq!(repaired["packages"][0], "npm:other-extension");
+        assert_eq!(repaired["compaction"], json!({"enabled": false}));
+
+        let persisted = std::fs::read(&path).unwrap();
+        ensure_pi_package_manager_settings(dir.path(), current_bun.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), persisted);
+    }
+
+    #[test]
+    fn pi_package_manager_preserves_custom_and_argument_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let current_bun = dir
+            .path()
+            .join(if cfg!(windows) { "bun.exe" } else { "bun" });
+        std::fs::write(&current_bun, b"").unwrap();
+        let missing_bun =
+            dir.path()
+                .join("missing")
+                .join(if cfg!(windows) { "bun.exe" } else { "bun" });
+        for command in [
+            json!(["npm"]),
+            json!(["pnpm"]),
+            json!([dir.path().join("package-wrapper.exe")]),
+            json!([missing_bun, "--registry", "https://registry.example"]),
+        ] {
+            let original = json!({"npmCommand": command, "unrelated": {"keep": true}});
+            std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+            ensure_pi_package_manager_settings(dir.path(), current_bun.to_str().unwrap()).unwrap();
+            let preserved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(preserved, original);
+        }
+    }
+
+    #[test]
+    fn pi_package_manager_initializes_fresh_config_and_persists_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let current_bun = dir
+            .path()
+            .join(if cfg!(windows) { "bun.exe" } else { "bun" });
+        std::fs::write(&current_bun, b"").unwrap();
+
+        ensure_pi_package_manager_settings(dir.path(), current_bun.to_str().unwrap()).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&first).unwrap()["npmCommand"],
+            json!([current_bun])
+        );
+        ensure_pi_package_manager_settings(dir.path(), current_bun.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn pi_compaction_default_initializes_fresh_config() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_pi_settings_defaults(dir.path()).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(settings, json!({"compaction":{"keepRecentTokens":8192}}));
     }
 
     /// First-run seed copies config + screenpipe-owned sessions from the
@@ -4479,10 +6490,21 @@ mod tests {
 
         // Unrelated error carries no hint.
         assert_eq!(parse_rate_limit_reset_secs("model not found"), None);
+
+        // hosted_ai_capacity_reserved uses "retry_after_seconds", not "reset_in".
+        let capacity_reserved = r#"429 {"error":"hosted_ai_capacity_reserved","message":"Other AI chats are still running. Wait for one to finish, then retry.","retry_after_seconds":5}"#;
+        assert_eq!(parse_rate_limit_reset_secs(capacity_reserved), Some(5));
     }
 
     #[test]
     fn test_pick_allowed_model() {
+        assert_eq!(
+            PiExecutor::pick_allowed_model(
+                "glm-5.3-flash-reap50-iq3m",
+                &["auto".into(), "gpt-5.6-luna".into()],
+            ),
+            Ok("glm-5.3-flash-reap50-iq3m".into())
+        );
         let allowed: Vec<String> = ["auto", "claude-haiku-4-5", "gemini-3.5-flash"]
             .iter()
             .map(|s| s.to_string())
@@ -4542,8 +6564,55 @@ mod tests {
         ]));
     }
 
+    #[tokio::test]
+    async fn retired_enclave_models_fail_before_config_or_network_access() {
+        for model in [
+            "glm-5.3-flash-reap50-iq3m",
+            "GEMMA4-E4B",
+            "gemma4-e2b@legacy",
+        ] {
+            let error = PiExecutor::ensure_pi_config(
+                None,
+                "http://127.0.0.1:1",
+                Some("screenpipe"),
+                Some(model),
+                None,
+            )
+            .await
+            .expect_err("retired model must fail before setup");
+            assert!(error.to_string().contains("no longer available"));
+        }
+    }
+
+    #[test]
+    fn retired_enclave_extension_cleanup_preserves_other_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let extensions = dir.path().join(".pi/extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::write(extensions.join("tinfoil.ts"), "legacy app extension").unwrap();
+        std::fs::write(extensions.join("custom.ts"), "keep me").unwrap();
+        PiExecutor::ensure_tinfoil_extension(dir.path()).unwrap();
+        PiExecutor::ensure_tinfoil_extension(dir.path()).unwrap();
+        assert!(!extensions.join("tinfoil.ts").exists());
+        assert_eq!(
+            std::fs::read_to_string(extensions.join("custom.ts")).unwrap(),
+            "keep me"
+        );
+        let skill = PiExecutor::render_screenpipe_api_skill();
+        assert!(!skill.contains("gemma4"));
+        assert!(skill.contains("/search"));
+    }
+
     #[test]
     fn gateway_catalog_omits_locked_models_from_pi() {
+        let confidential = gateway_models_to_pi_models(&[json!({
+            "id": "glm-5.3-flash-reap50-iq3m", "context_window": 32768,
+            "max_output_tokens": 8192
+        })]);
+        assert!(
+            confidential.is_empty(),
+            "retired enclave model must not be selectable"
+        );
         let models = gateway_models_to_pi_models(&[
             json!({
                 "id": "auto",
@@ -4688,6 +6757,9 @@ mod tests {
             "You've exceeded 25 requests per minute"
         ));
         assert!(is_rate_limit_error(r#"{"reset_in":12}"#));
+        assert!(is_rate_limit_error(
+            r#"429 {"error":"hosted_ai_capacity_reserved","retry_after_seconds":5}"#
+        ));
         assert!(!is_rate_limit_error("model not found"));
         assert!(!is_rate_limit_error("credits_exhausted"));
         assert!(!is_rate_limit_error(r#"429 "daily_cost_limit_exceeded""#));
@@ -4695,6 +6767,248 @@ mod tests {
         assert!(!is_rate_limit_error(
             r#"429 {"error":{"type":"insufficient_quota"}}"#
         ));
+    }
+
+    #[test]
+    fn test_is_capacity_reserved_error() {
+        assert!(is_capacity_reserved_error(
+            r#"429 {"error":"hosted_ai_capacity_reserved","retry_after_seconds":5}"#
+        ));
+        assert!(!is_capacity_reserved_error("HTTP 429 Too Many Requests"));
+        assert!(!is_capacity_reserved_error(
+            r#"429 "daily_cost_limit_exceeded""#
+        ));
+    }
+
+    // These exercise `next_rate_limit_retry`, the pure decision function
+    // shared by both `run_streaming` call sites (interactive chat and
+    // scheduled pipes both execute through it — see the caller in
+    // `PiExecutor::run_streaming`) — so one set of cases here covers the
+    // "chat" and "pipe executor" scenarios from #5673 without duplicating
+    // the same assertions against two entry points.
+
+    #[test]
+    fn test_next_rate_limit_retry_capacity_reserved_outlasts_fixed_retry_cap() {
+        // Real gateway payload for contention on the shared hosted-AI slot.
+        let stderr = r#"429 {"error":"hosted_ai_capacity_reserved","message":"Other AI chats are still running. Wait for one to finish, then retry.","retry_after_seconds":5}"#;
+
+        // Simulate holding capacity for 35s (7 retries at 5s each) — longer
+        // than the fixed MAX_RATE_LIMIT_RETRIES=3 a generic rate limit gets.
+        let mut retries = 0usize;
+        let mut waited = 0u64;
+        for _ in 0..7 {
+            let decision = next_rate_limit_retry(stderr, retries, waited)
+                .expect("capacity contention must keep retrying past the fixed attempt cap");
+            assert!(decision.capacity_reserved);
+            assert_eq!(decision.wait_secs, 5);
+            retries += 1;
+            waited += decision.wait_secs;
+        }
+        assert!(retries > MAX_RATE_LIMIT_RETRIES);
+        assert_eq!(waited, 35);
+    }
+
+    #[test]
+    fn capacity_retry_budget_leaves_room_under_the_run_timeout() {
+        // The retry budget and the enclosing pipe timeout were both 600s, so
+        // contention alone could burn the entire run: the outer
+        // `tokio::time::timeout` would fire at the exact moment the slot freed
+        // up and the pipe would do no work at all. Keep the budget a minority
+        // of the timeout so a contended run still has time to finish.
+        let run_timeout = crate::pipes::DEFAULT_TIMEOUT_SECS;
+        assert!(
+            CAPACITY_RESERVED_MAX_WAIT_SECS * 2 < run_timeout,
+            "capacity retry budget ({CAPACITY_RESERVED_MAX_WAIT_SECS}s) must stay well under the \
+             run timeout ({run_timeout}s), or waiting consumes the whole run"
+        );
+    }
+
+    #[test]
+    fn test_next_rate_limit_retry_capacity_reserved_stops_at_reservation_ttl() {
+        let stderr = r#"429 {"error":"hosted_ai_capacity_reserved","retry_after_seconds":5}"#;
+        assert!(next_rate_limit_retry(stderr, 100, CAPACITY_RESERVED_MAX_WAIT_SECS).is_none());
+        assert!(next_rate_limit_retry(stderr, 100, CAPACITY_RESERVED_MAX_WAIT_SECS - 1).is_some());
+    }
+
+    #[test]
+    fn test_next_rate_limit_retry_generic_rate_limit_still_capped_at_three() {
+        let stderr = "HTTP 429 Too Many Requests";
+        for retries in 0..MAX_RATE_LIMIT_RETRIES {
+            let decision = next_rate_limit_retry(stderr, retries, 0)
+                .expect("generic rate limit should retry up to MAX_RATE_LIMIT_RETRIES");
+            assert!(!decision.capacity_reserved);
+        }
+        assert!(next_rate_limit_retry(stderr, MAX_RATE_LIMIT_RETRIES, 0).is_none());
+    }
+
+    #[test]
+    fn test_next_rate_limit_retry_budgets_are_independent_across_error_classes() {
+        // A run that alternates between capacity contention and a plain rate
+        // limit must not let one error class's retries consume the other's
+        // budget.
+        let capacity_stderr =
+            r#"429 {"error":"hosted_ai_capacity_reserved","retry_after_seconds":5}"#;
+        let plain_stderr = "HTTP 429 Too Many Requests";
+
+        let mut plain_retries = 0usize;
+        let mut capacity_waited = 0u64;
+
+        // Three capacity-reserved retries must not touch the plain budget.
+        for _ in 0..3 {
+            let decision = next_rate_limit_retry(capacity_stderr, plain_retries, capacity_waited)
+                .expect("capacity contention should retry");
+            assert!(decision.capacity_reserved);
+            capacity_waited += decision.wait_secs;
+        }
+        assert_eq!(plain_retries, 0);
+
+        // The plain rate-limit budget is still fully available afterwards.
+        for _ in 0..MAX_RATE_LIMIT_RETRIES {
+            let decision = next_rate_limit_retry(plain_stderr, plain_retries, capacity_waited)
+                .expect("plain rate limit budget must be untouched by capacity retries");
+            assert!(!decision.capacity_reserved);
+            plain_retries += 1;
+        }
+        assert!(next_rate_limit_retry(plain_stderr, plain_retries, capacity_waited).is_none());
+    }
+
+    #[test]
+    fn test_next_rate_limit_retry_daily_cap_is_terminal() {
+        // daily_cost_limit_exceeded must never retry, regardless of counters.
+        let stderr = r#"429 "daily_cost_limit_exceeded""#;
+        assert!(next_rate_limit_retry(stderr, 0, 0).is_none());
+    }
+
+    // The tests below drive `retry_rate_limited_output` itself — the actual
+    // loop `run_streaming` calls in production (both interactive chat and
+    // scheduled pipes go through it) — rather than only the extracted
+    // `next_rate_limit_retry` policy function above. `start_paused` runs
+    // tokio's virtual clock, so every real `tokio::time::sleep` the loop
+    // performs (including a full simulated 600s reservation TTL) resolves
+    // instantly instead of blocking the test for real wall-clock time.
+
+    fn fake_agent_output(stderr: &str, success: bool) -> AgentOutput {
+        AgentOutput {
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            success,
+            pid: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_rate_limited_output_capacity_reserved_succeeds_after_more_than_three_retries(
+    ) {
+        // Simulate the shared hosted-AI slot staying busy for 4 attempts —
+        // one more than MAX_RATE_LIMIT_RETRIES=3 — before it frees up.
+        let capacity_stderr = r#"429 {"error":"hosted_ai_capacity_reserved","message":"Other AI chats are still running. Wait for one to finish, then retry.","retry_after_seconds":5}"#;
+        let calls = std::cell::RefCell::new(0u32);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let result =
+            retry_rate_limited_output(fake_agent_output(capacity_stderr, false), &tx, || {
+                *calls.borrow_mut() += 1;
+                let attempt = *calls.borrow();
+                async move {
+                    Ok(if attempt <= 4 {
+                        fake_agent_output(capacity_stderr, false)
+                    } else {
+                        fake_agent_output("", true)
+                    })
+                }
+            })
+            .await
+            .expect("retry loop must not error");
+
+        assert!(result.success);
+        assert_eq!(*calls.borrow(), 5);
+        assert!(*calls.borrow() as usize > MAX_RATE_LIMIT_RETRIES);
+
+        // The status channel actually received one event per retry — proves
+        // the line_tx wiring executed, not just the retry decision.
+        drop(tx);
+        let mut status_events = 0;
+        while let Some(msg) = rx.recv().await {
+            assert!(msg.contains("rate_limit_retry"));
+            assert!(msg.contains("\"capacity_reserved\":true"));
+            status_events += 1;
+        }
+        assert_eq!(status_events, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_rate_limited_output_generic_rate_limit_gives_up_after_max_retries() {
+        let plain_stderr = "HTTP 429 Too Many Requests";
+        let calls = std::cell::RefCell::new(0u32);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let result = retry_rate_limited_output(fake_agent_output(plain_stderr, false), &tx, || {
+            *calls.borrow_mut() += 1;
+            async move { Ok(fake_agent_output(plain_stderr, false)) }
+        })
+        .await
+        .expect("retry loop must not error even when it gives up");
+
+        assert!(!result.success);
+        assert_eq!(*calls.borrow() as usize, MAX_RATE_LIMIT_RETRIES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_rate_limited_output_daily_cap_never_retries() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let calls = std::cell::RefCell::new(0u32);
+
+        let result = retry_rate_limited_output(
+            fake_agent_output(r#"429 "daily_cost_limit_exceeded""#, false),
+            &tx,
+            || {
+                *calls.borrow_mut() += 1;
+                async move { Ok(fake_agent_output("", true)) }
+            },
+        )
+        .await
+        .expect("retry loop must not error");
+
+        assert!(!result.success);
+        assert_eq!(
+            *calls.borrow(),
+            0,
+            "must not retry a terminal daily-cap error"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_rate_limited_output_capacity_reserved_stops_at_reservation_ttl_live() {
+        // The gateway's hint (100s here) is clamped to RATE_LIMIT_MAX_WAIT_SECS
+        // (60s) — same safety clamp a generic rate limit gets, so an oversized
+        // hint can't stall a run — leaving 60s waits until the budget is spent.
+        // This is exactly the kind of interaction between two
+        // independently-reasonable pieces of logic that only a live run of the
+        // loop (not the isolated policy function) catches: this assertion's
+        // first draft assumed 100s waits, and the live test caught the clamp.
+        // Derived from the constants so retuning the budget updates the
+        // expectation instead of silently failing here.
+        let expected_retries = CAPACITY_RESERVED_MAX_WAIT_SECS / RATE_LIMIT_MAX_WAIT_SECS;
+        let expected_elapsed = expected_retries * RATE_LIMIT_MAX_WAIT_SECS;
+        let capacity_stderr = r#"429 {"error":"hosted_ai_capacity_reserved","message":"still busy","retry_after_seconds":100}"#;
+        let calls = std::cell::RefCell::new(0u32);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let start = tokio::time::Instant::now();
+        let result =
+            retry_rate_limited_output(fake_agent_output(capacity_stderr, false), &tx, || {
+                *calls.borrow_mut() += 1;
+                async move { Ok(fake_agent_output(capacity_stderr, false)) }
+            })
+            .await
+            .expect("retry loop must not error");
+
+        assert!(!result.success);
+        assert_eq!(*calls.borrow(), expected_retries as u32);
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::from_secs(expected_elapsed)
+        );
     }
 
     #[test]
@@ -4712,10 +7026,37 @@ mod tests {
     }
 
     #[test]
+    fn custom_provider_compat_routes_gemini_to_native_google_api() {
+        for base_url in [
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/",
+        ] {
+            let mut provider = json!({
+                "api": "openai-completions",
+                "baseUrl": base_url,
+                "models": [
+                    {"id": "gemini-3.8-flash"},
+                    {"id": "gemini-2.5-flash"}
+                ]
+            });
+            apply_custom_provider_compat(&mut provider);
+
+            assert_eq!(provider["api"], "google-generative-ai");
+            assert_eq!(
+                provider["baseUrl"],
+                "https://generativelanguage.googleapis.com/v1beta"
+            );
+            assert_eq!(provider["headers"]["User-Agent"], "screenpipe");
+        }
+    }
+
+    #[test]
     fn custom_provider_compat_preserves_generic_urls_and_explicit_user_agents() {
         let mut provider = json!({
             "baseUrl": "https://proxy.example.com/openai/",
-            "headers": {"user-agent": "my-client", "x-tenant": "tenant-1"}
+            "headers": {"user-agent": "my-client", "x-tenant": "tenant-1"},
+            "models": [{"id": "my-model"}]
         });
         apply_custom_provider_compat(&mut provider);
 
@@ -4723,10 +7064,25 @@ mod tests {
         assert_eq!(provider["headers"]["user-agent"], "my-client");
         assert_eq!(provider["headers"]["x-tenant"], "tenant-1");
         assert_eq!(provider["headers"].as_object().unwrap().len(), 2);
+        assert!(provider["models"][0].get("compat").is_none());
     }
 
     #[tokio::test]
     async fn test_ensure_pi_config_adds_ollama_provider() {
+        // Redirect to a temp dir. Without this the test both reads and WRITES
+        // the developer's real `~/.screenpipe/pi-chat/.pi/models.json`, so it
+        // mutates live config on every `cargo test -p screenpipe-core` and then
+        // fails for anyone who already has an ollama model configured (the
+        // `models.len() == 1` assertion below sees their models, not ours).
+        // This is the only test in the module that touches the pi config dir,
+        // so overriding the process env here cannot disturb its neighbours.
+        let temp = tempfile::tempdir().expect("tempdir");
+        // Drop the migration marker in first: `pi_config_dir` seeds any
+        // unmarked dir from the global `~/.pi/agent`, which would copy the
+        // developer's own ollama models straight back in.
+        std::fs::write(temp.path().join(PI_MIGRATION_MARKER), "").expect("seed marker");
+        std::env::set_var("SCREENPIPE_PI_AGENT_DIR", temp.path());
+
         // Call ensure_pi_config with ollama provider info
         PiExecutor::ensure_pi_config(
             None,
@@ -4758,6 +7114,8 @@ mod tests {
         let models = ollama.get("models").unwrap().as_array().unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].get("id").unwrap().as_str().unwrap(), "qwen3:8b");
+
+        std::env::remove_var("SCREENPIPE_PI_AGENT_DIR");
     }
 
     /// Regression: the engine used to capture the cloud user token once at
@@ -4834,7 +7192,7 @@ mod tests {
         .expect("write corrupt pkg");
         std::fs::write(&lock_path, b"stale-lock").expect("write stale lock");
 
-        seed_pi_package_json(dir.path());
+        seed_pi_package_json(dir.path()).expect("recover managed manifest");
 
         let contents = std::fs::read_to_string(&pkg_path).expect("re-seeded pkg readable");
         assert!(
@@ -4898,6 +7256,72 @@ mod tests {
             "stdout diagnostics must survive: {}",
             msg
         );
+    }
+
+    /// A normal run must round-trip byte-for-byte — this replaced an unbounded
+    /// `String`, so anything short has to look exactly as it did before.
+    #[test]
+    fn short_output_is_unchanged() {
+        let mut out = BoundedOutput::default();
+        out.push_line("{\"type\":\"start\"}");
+        out.push_line("{\"type\":\"agent_end\"}");
+        assert_eq!(
+            out.into_string(),
+            "{\"type\":\"start\"}\n{\"type\":\"agent_end\"}\n"
+        );
+    }
+
+    /// A long agent turn is bounded, and both ends survive: the head carries
+    /// the setup, the tail carries the result or error. Losing the tail would
+    /// be worse than the memory it saves — that is where failures land.
+    #[test]
+    fn long_output_is_bounded_and_keeps_both_ends() {
+        let mut out = BoundedOutput::default();
+        out.push_line("FIRST_LINE_MARKER");
+        for i in 0..40_000 {
+            out.push_line(&format!(
+                "{{\"tool_result\":{},\"padding\":\"{}\"}}",
+                i,
+                "x".repeat(64)
+            ));
+        }
+        out.push_line("LAST_LINE_MARKER");
+
+        let s = out.into_string();
+        assert!(
+            s.starts_with("FIRST_LINE_MARKER\n"),
+            "head must survive so the run's setup is still readable"
+        );
+        assert!(
+            s.trim_end().ends_with("LAST_LINE_MARKER"),
+            "tail must survive — the result and any error land there"
+        );
+        assert!(
+            s.contains("bytes elided"),
+            "elision must be visible, not silent"
+        );
+        assert!(
+            s.len() <= BOUNDED_OUTPUT_HEAD + BOUNDED_OUTPUT_TAIL + 128,
+            "bounded output grew to {} bytes",
+            s.len()
+        );
+    }
+
+    /// The tail is trimmed by whole lines, so it never resumes mid-JSON.
+    #[test]
+    fn elided_tail_starts_on_a_line_boundary() {
+        let mut out = BoundedOutput::default();
+        for i in 0..40_000 {
+            out.push_line(&format!("{{\"n\":{},\"pad\":\"{}\"}}", i, "y".repeat(64)));
+        }
+        let s = out.into_string();
+        let tail = s.rsplit("]...\n").next().unwrap();
+        for line in tail.lines().take(5) {
+            assert!(
+                line.starts_with('{') && line.ends_with('}'),
+                "tail line resumed mid-record: {line}"
+            );
+        }
     }
 
     #[test]

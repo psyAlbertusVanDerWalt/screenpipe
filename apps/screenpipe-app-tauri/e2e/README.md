@@ -9,14 +9,16 @@ From `apps/screenpipe-app-tauri`:
 **1. Build**
 
 ```bash
-bun tauri build --no-sign --debug --verbose --no-bundle -- --features e2e
+bun run build:tauri:e2e
 ```
 
-- `--no-sign` — skip code signing (dev)
-- `--debug` — debug build, faster than release
-- `--verbose` — show build output
-- `--no-bundle` — binary only, no installer
-- `-- --features e2e` — enable WebDriver plugin
+- The script sets `NEXT_PUBLIC_SCREENPIPE_E2E=true` to compile in the frontend
+  E2E hooks. CI sets this too (see `.github/workflows/e2e-test.yml`); without it
+  the app-entitlement account seed is compiled out, so any spec that needs a
+  signed-in surface (Brain, Chat) silently renders "sign in required" instead
+- It selects the fast `debug-dev` profile, builds only the binary, enables the
+  WebDriver plugin, and enters the same system-wide native build queue as normal
+  development.
 
 **2. Run tests**
 
@@ -47,6 +49,24 @@ real E2E app with its hosted-AI URL pinned to that loopback Worker. OpenAI is a
 network-closed fake: the harness intercepts the exact chat endpoint and fails
 the run if the Worker attempts any other outbound request. No production
 gateway, customer data, provider credential, or paid model is used.
+
+**Run the first-run AI summary spec**
+
+```bash
+bun run test:e2e:first-run-ai-summary:macos
+```
+
+Same local Worker lane, pointed at the post-setup learning window. It proves the
+real app reaches the model through the real Pi command and the real Worker, that
+the forwarded provider request carries useful work evidence (not just app
+names), and that the model's text — never the deterministic fallback — is what
+lands in the seeded chat. Its matrix covers low-tier parsed-only evidence,
+accessibility fallback when parsed context is unavailable, and transient engine
+failures.
+
+`/activity-summary` is stubbed in the webview because a CI machine has no
+meaningful desktop activity. The real engine's answers and empty reasons are
+covered against a live engine in `first-run-learning-window.spec.ts`.
 
 **Run the macOS HD recording pipeline spec**
 
@@ -108,7 +128,7 @@ The E2E launcher also moves the app-local focus/notification server to
 - **Bun** ≥ 1.3.10 — `winget install oven-sh.bun` or from [bun.sh](https://bun.sh)
 - **Rust** stable (x86_64-pc-windows-msvc) — `rustup target add x86_64-pc-windows-msvc`
 - **MSVC build tools** — Visual Studio 2022 Build Tools with C++ workload
-- **ONNX Runtime** — the pre_build script downloads this automatically during `bun tauri build`
+- **ONNX Runtime** — the pre_build script downloads this automatically during `bun run build:tauri:e2e`
 - No Scream audio driver needed for local runs (only required in CI for audio capture tests)
 
 ### Step-by-step (PowerShell)
@@ -119,7 +139,7 @@ cd apps/screenpipe-app-tauri
 bun install
 
 # 2. Build the debug binary with the WebDriver plugin enabled
-bun tauri build --no-sign --debug --no-bundle -- --features e2e
+bun run build:tauri:e2e
 
 # 3. Run all e2e specs
 bun run test:e2e
@@ -217,16 +237,16 @@ bun run coverage:all:check
 ```
 
 This refreshes/checks `e2e/COVERAGE.md`, `../../docs/coverage/CORE.md`, and the
-top-level `../../COVERAGE.md` summary. Core line/branch coverage is tracked
+`../../docs/COVERAGE.md` summary. Core line/branch coverage is tracked
 separately via `cargo llvm-cov`; see `../../docs/coverage/README.md`.
 
 ### Troubleshooting on Windows
 
 **Binary not found**
 ```
-Error: Screenpipe debug binary not found at …\src-tauri\target\debug\screenpipe-app.exe
+Error: Screenpipe debug binary not found at …\src-tauri\target\debug-dev\screenpipe-app.exe
 ```
-Run the build step first. Debug builds land in `src-tauri/target/debug/`.
+Run the build step first. E2E builds land in `src-tauri/target/debug-dev/`.
 
 **Port 4445 already in use**
 The test runner (`wdio.conf.ts` `onPrepare`) calls `netstat -ano | findstr :4445` and kills the owner via `taskkill`. If it persists, manually run:
@@ -278,7 +298,6 @@ Saves to `e2e/videos/`.
 | `audio-fallback.spec.ts` | macOS opt-in spec for the Screenpipe Cloud → local Whisper fallback alert and `/notify` history |
 | `window-lifecycle.spec.ts` | Exercises `show_window` / `close_window` routing for Home, Search, and completed onboarding |
 | `permission-recovery.spec.ts` | macOS recovery window smoke for missing TCC permissions, route wiring, dedupe, and clean close |
-| `owned-browser.spec.ts` | Verifies the embedded agent browser queues navigation and hides safely |
 | `pipes.spec.ts` | Opens Pipes section; verifies pipe store mounts without crash; navigates back to Home |
 | `pipes-mcp-connections.spec.ts` | Seeds a custom MCP server, installs a local pipe, selects the MCP server from the pipe connection picker, and verifies `mcp:<id>` persists in the pipe config |
 | `parallel-chat.spec.ts` | Drives chat-load-conversation + fake `pi_event` envelopes from the webview to walk Louis's repro: chat A → chat B → back to A. Asserts A's messages are still in the DOM (catches the "switch wipes A" regression) and that backgrounded streaming does NOT reorder sidebar rows. |

@@ -79,6 +79,29 @@ pub async fn run_meeting_detection_loop(
     db: Arc<DatabaseManager>,
     in_meeting_flag: Arc<AtomicBool>,
     manual_meeting: Arc<tokio::sync::RwLock<Option<i64>>>,
+    shutdown_rx: broadcast::Receiver<()>,
+    scan_interval: Option<Duration>,
+    detector: Option<Arc<screenpipe_audio::meeting_detector::MeetingDetector>>,
+    close_orphaned_meetings_on_start: bool,
+    ignored_meeting_apps: Vec<String>,
+) {
+    run_meeting_detection_loop_with_optional_db(
+        Some(db),
+        in_meeting_flag,
+        manual_meeting,
+        shutdown_rx,
+        scan_interval,
+        detector,
+        close_orphaned_meetings_on_start,
+        ignored_meeting_apps,
+    )
+    .await;
+}
+
+pub async fn run_meeting_detection_loop_with_optional_db(
+    db: Option<Arc<DatabaseManager>>,
+    in_meeting_flag: Arc<AtomicBool>,
+    manual_meeting: Arc<tokio::sync::RwLock<Option<i64>>>,
     mut shutdown_rx: broadcast::Receiver<()>,
     scan_interval: Option<Duration>,
     detector: Option<Arc<screenpipe_audio::meeting_detector::MeetingDetector>>,
@@ -87,10 +110,13 @@ pub async fn run_meeting_detection_loop(
 ) {
     let profiles = load_detection_profiles();
     let scanner = Arc::new(MeetingUiScanner::new());
+    let discovery = BoundedScan::new("meeting app discovery");
+    let control_scan = BoundedScan::new("call control scan");
     let mut state = MeetingState::Idle;
     let base_interval = scan_interval.unwrap_or(ACTIVE_SCAN_INTERVAL);
     let mut current_interval = base_interval;
     let mut idle_scan_count: u64 = 0;
+    let mut next_ephemeral_meeting_id: i64 = -2;
     let ignored_meeting_app_terms = normalize_ignored_meeting_apps(&ignored_meeting_apps);
 
     // Check if any profile uses browser URL or title patterns (to gate DB query)
@@ -99,33 +125,35 @@ pub async fn run_meeting_detection_loop(
             || !p.app_identifiers.browser_title_patterns.is_empty()
     });
 
-    if close_orphaned_meetings_on_start {
-        // Close any orphaned meetings from a prior crash.
-        match db.close_orphaned_meetings().await {
-            Ok(0) => debug!("meeting v2: no orphaned meetings"),
-            Ok(n) => info!("meeting v2: closed {} orphaned meeting(s)", n),
-            Err(e) => warn!("meeting v2: failed to close orphaned meetings: {}", e),
+    if let Some(db) = db.as_deref() {
+        if close_orphaned_meetings_on_start {
+            // Close any orphaned meetings from a prior crash.
+            match db.close_orphaned_meetings().await {
+                Ok(0) => debug!("meeting v2: no orphaned meetings"),
+                Ok(n) => info!("meeting v2: closed {} orphaned meeting(s)", n),
+                Err(e) => warn!("meeting v2: failed to close orphaned meetings: {}", e),
+            }
+        } else {
+            debug!("meeting v2: preserving active meetings across capture restart");
         }
-    } else {
-        debug!("meeting v2: preserving active meetings across capture restart");
-    }
 
-    if let Ok(Some(meeting)) = db.get_most_recent_active_meeting().await {
-        let started_at = DateTime::parse_from_rfc3339(&meeting.meeting_start)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-        info!(
-            "meeting v2: reattached active meeting on watcher start (id={}, app={})",
-            meeting.id, meeting.meeting_app
-        );
-        state = MeetingState::Active {
-            meeting_id: meeting.id,
-            app: meeting.meeting_app,
-            started_at,
-            last_seen: Instant::now(),
-            is_browser: false,
-        };
-        sync_meeting_flag(true, &in_meeting_flag, &detector);
+        if let Ok(Some(meeting)) = db.get_most_recent_active_meeting().await {
+            let started_at = DateTime::parse_from_rfc3339(&meeting.meeting_start)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            info!(
+                "meeting v2: reattached active meeting on watcher start (id={}, app={})",
+                meeting.id, meeting.meeting_app
+            );
+            state = MeetingState::Active {
+                meeting_id: meeting.id,
+                app: meeting.meeting_app,
+                started_at,
+                last_seen: Instant::now(),
+                is_browser: false,
+            };
+            sync_meeting_flag(true, &in_meeting_flag, &detector);
+        }
     }
 
     // Calendar enrichment: subscribe to calendar events from the event bus.
@@ -152,10 +180,11 @@ pub async fn run_meeting_detection_loop(
     let mut flap_count: u32 = 0;
 
     info!(
-        "meeting v2: detection loop started (base_interval={:?}, profiles={}, ignored_apps={})",
+        "meeting v2: detection loop started (base_interval={:?}, profiles={}, ignored_apps={}, database_ready={})",
         base_interval,
         profiles.len(),
-        ignored_meeting_apps.len()
+        ignored_meeting_apps.len(),
+        db.is_some()
     );
 
     loop {
@@ -176,7 +205,9 @@ pub async fn run_meeting_detection_loop(
             }
             _ = shutdown_rx.recv() => {
                 info!("meeting v2: shutdown received, exiting detection loop");
-                end_active_meeting_on_shutdown(&db, &state).await;
+                if let Some(db) = db.as_deref() {
+                    end_active_meeting_on_shutdown(db, &state).await;
+                }
                 sync_meeting_flag(false, &in_meeting_flag, &detector);
                 return;
             }
@@ -202,9 +233,9 @@ pub async fn run_meeting_detection_loop(
 
         // Handle auto-end requests for inactive live meetings.
         if let Some(event) = auto_end_sub.next().now_or_never().flatten() {
-            handle_auto_end_request(
+            handle_auto_end_request_with_optional_db(
                 event.data,
-                &db,
+                db.as_deref(),
                 &manual_meeting,
                 &mut state,
                 &mut current_interval,
@@ -212,6 +243,40 @@ pub async fn run_meeting_detection_loop(
                 &detector,
             )
             .await;
+        }
+
+        if crate::schedule_monitor::schedule_paused() {
+            if let MeetingState::Active { meeting_id, .. }
+            | MeetingState::Ending { meeting_id, .. } = state
+            {
+                if let (Some(db), true) = (db.as_deref(), meeting_id >= 0) {
+                    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+                    if let Ok(persisted_end) = db
+                        .end_meeting_with_typed_text(meeting_id, &now, true, None)
+                        .await
+                    {
+                        capture_meeting_outcome(db, meeting_id, "auto_timeout", flap_count).await;
+                        let event_data =
+                            crate::meeting_watcher::shared::events::meeting_ended_event_data(
+                                db,
+                                meeting_id,
+                                &persisted_end,
+                            )
+                            .await;
+                        let _ = screenpipe_events::send_event("meeting_ended", event_data);
+                        if let Ok(status) = resolve_meeting_status_from(db, &manual_meeting).await {
+                            emit_meeting_status_changed(&status);
+                        }
+                    }
+                }
+                flap_count = 0;
+            }
+            if !matches!(state, MeetingState::Idle) {
+                state = MeetingState::Idle;
+            }
+            sync_meeting_flag(false, &in_meeting_flag, &detector);
+            current_interval = IDLE_NO_APPS_SCAN_INTERVAL;
+            continue;
         }
 
         // Skip if manual meeting is active
@@ -238,8 +303,9 @@ pub async fn run_meeting_detection_loop(
         // Build active tracking from the current state first so a tracked browser
         // process keeps being scanned even after its tab title changes.
         let tracking = get_active_tracking(&state, &profiles);
-        let running_apps = discover_running_apps(
-            &db,
+        let running_apps = discover_running_apps_with_optional_db(
+            &discovery,
+            db.as_deref(),
             &profiles,
             has_browser_profiles,
             tracking,
@@ -252,8 +318,8 @@ pub async fn run_meeting_detection_loop(
             // and pick the idle cadence. See handle_no_apps_path for the
             // audio/calendar liveness gate that prevents ending a call on a
             // transient scan miss.
-            current_interval = handle_no_apps_path(
-                &db,
+            current_interval = handle_no_apps_path_with_optional_db(
+                db.as_deref(),
                 &manual_meeting,
                 &detector,
                 &in_meeting_flag,
@@ -268,13 +334,15 @@ pub async fn run_meeting_detection_loop(
         }
 
         // 2. Scan each running app for call controls (blocking AX calls).
-        let scan_results = scan_running_apps(&scanner, &profiles, &running_apps).await;
+        let scan_results =
+            scan_running_apps(&control_scan, &scanner, &profiles, &running_apps).await;
 
         // 2b. Audio/calendar liveness keeps an Ending meeting alive when controls
         // are hidden but the call is still going. `has_output_audio` feeds
         // detection telemetry; `keep_alive` feeds the state machine.
         let (has_output_audio, keep_alive) =
-            ending_keepalive(&db, &detector, &state, &calendar_events).await;
+            ending_keepalive_with_optional_db(db.as_deref(), &detector, &state, &calendar_events)
+                .await;
 
         // 3. Advance state machine. Capture the prev variant before the move so we
         // can count Active<->Ending oscillation (end-detection health telemetry).
@@ -289,9 +357,9 @@ pub async fn run_meeting_detection_loop(
         // Adaptive interval based on state, gated on recent audio when Idle.
         // With no detector, `audio_recent` is true => unchanged fast idle rate.
         idle_scan_count = 0; // reset idle counter when apps are present
-        let audio_recent = detector.as_ref().map_or(true, |d| {
-            d.audio_active_within(AUDIO_GATE_WINDOW.as_millis() as u64)
-        });
+        let audio_recent = detector
+            .as_ref()
+            .is_none_or(|d| d.audio_active_within(AUDIO_GATE_WINDOW.as_millis() as u64));
         current_interval = apps_present_scan_interval(
             matches!(state, MeetingState::Idle),
             audio_recent,
@@ -300,9 +368,10 @@ pub async fn run_meeting_detection_loop(
 
         // 4. Apply the start/end-meeting side effects for the action, if any.
         if let Some(action) = action {
-            apply_state_action(
+            apply_state_action_with_optional_db(
                 action,
-                &db,
+                db.as_deref(),
+                &mut next_ephemeral_meeting_id,
                 &manual_meeting,
                 &mut state,
                 &mut flap_count,

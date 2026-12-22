@@ -4,6 +4,7 @@
 "use client";
 
 import React, { Suspense, useState, useEffect, useRef, useCallback } from "react";
+import { useGT } from "gt-react";
 import {
   Brain,
   Video,
@@ -21,17 +22,33 @@ import {
   ChevronLeft,
   SlidersHorizontal,
   KeyRound,
+  ListChecks,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { AppSidebar, useSidebarContext } from "@/components/app-sidebar";
 import { useQueryState } from "nuqs";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AccountSection, searchIndex as accountSearchIndex } from "@/components/settings/account-section";
+import {
+  ALL_SETTINGS_SECTIONS,
+  DEFAULT_SETTINGS_SECTION,
+  rememberSettingsSection,
+  type SettingsSection,
+} from "@/lib/settings-sections";
+import {
+  AccountSection,
+  ManagedAccountSessionSection,
+  accountSessionSearchIndex,
+  searchIndex as accountSearchIndex,
+} from "@/components/settings/account-section";
 import ShortcutSection, { searchIndex as shortcutsSearchIndex } from "@/components/settings/shortcut-section";
 import { AIPresets, searchIndex as aiSearchIndex } from "@/components/settings/ai-presets";
 import { AISettings, searchIndex as aiSettingsSearchIndex } from "@/components/settings/ai-settings";
-import { RecordingSettings, searchIndex as recordingSearchIndex } from "@/components/settings/recording-settings";
+import {
+  RecordingSettings,
+  audioSearchIndex,
+  screenSearchIndex,
+} from "@/components/settings/recording-settings";
 import GeneralSettings, { searchIndex as generalSearchIndex } from "@/components/settings/general-settings";
 import { TeamSection, searchIndex as teamSearchIndex } from "@/components/settings/team-section";
 import { DisplaySection, searchIndex as displaySearchIndex } from "@/components/settings/display-section";
@@ -41,16 +58,18 @@ import { StorageSection, searchIndex as storageSearchIndex } from "@/components/
 import { NotificationsSettings, searchIndex as notificationsSearchIndex } from "@/components/settings/notifications-settings";
 import { UsageSection, searchIndex as usageSearchIndex } from "@/components/settings/usage-section";
 import { SpeakersSection, searchIndex as speakersSearchIndex } from "@/components/settings/speakers-section";
+import { ActivitiesSettings, searchIndex as activitiesSearchIndex } from "@/components/settings/activities-settings";
 import { searchIndex as powerSearchIndex } from "@/components/settings/battery-saver-section";
 import { ReferralCard } from "@/components/settings/referral-card";
 import { SettingsSearchInput, SettingsSearchPopover, searchSettingsNav, scrollToSettingsField, type IndexedSettingsField, type SettingsField } from "@/components/settings/settings-search";
+import { ExperimentalShortcutGuide } from "@/components/shortcut-guide";
 
 // Settings search index for the inline ReferralSection defined further down in
 // this file. Lives here because the section itself lives here; same co-location
 // principle as the standalone sections.
 const referralSearchIndex: SettingsField[] = [
-  { label: "Invite link", keywords: ["invite", "refer", "promo"] },
-  { label: "Free month", keywords: ["discount", "earn"] },
+  { label: msg("Invite link", {}), keywords: ["invite", "refer", "promo"] },
+  { label: msg("Free month", {}), keywords: ["discount", "earn"] },
 ];
 
 /**
@@ -69,7 +88,9 @@ const ALL_SETTINGS_FIELDS: IndexedSettingsField[] = [
   ...generalSearchIndex.map((f) => ({ ...f, section: "general" })),
   ...aiSearchIndex.map((f) => ({ ...f, section: "ai" })),
   ...aiSettingsSearchIndex.map((f) => ({ ...f, section: "ai-settings" })),
-  ...recordingSearchIndex.map((f) => ({ ...f, section: "recording" })),
+  ...activitiesSearchIndex.map((f) => ({ ...f, section: "activities" })),
+  ...audioSearchIndex.map((f) => ({ ...f, section: "audio" })),
+  ...screenSearchIndex.map((f) => ({ ...f, section: "recording" })),
   ...powerSearchIndex.map((f) => ({ ...f, section: "recording" })),
   ...shortcutsSearchIndex.map((f) => ({ ...f, section: "shortcuts" })),
   ...notificationsSearchIndex.map((f) => ({ ...f, section: "notifications" })),
@@ -85,39 +106,33 @@ const ALL_SETTINGS_FIELDS: IndexedSettingsField[] = [
 import { useManagedPolicy } from "@/lib/hooks/use-managed-policy";
 import { usePlatform } from "@/lib/hooks/use-platform";
 import posthog from "posthog-js";
+import { msg, useMessages } from "gt-react";
+import { localizeDefinitions } from "@/lib/i18n/definitions";
 
-type SettingsSection =
-  | "account"
-  | "recording"
-  | "ai"
-  | "ai-settings"
-  | "general"
-  | "display"
-  | "shortcuts"
-  | "privacy"
-  | "permissions"
-  | "storage"
-  | "team"
-  | "notifications"
-  | "referral"
-  | "usage"
-  | "speakers";
 
-const ALL_SETTINGS_SECTIONS: SettingsSection[] = [
-  "display", "general", "ai", "ai-settings", "recording", "shortcuts", "notifications",
-  "usage", "privacy", "permissions", "storage", "speakers",
-  "team", "account", "referral",
-];
+/**
+ * Nav layout revision, stamped onto `settings_viewed`.
+ *
+ * Section ids are stable across layouts, which is what makes a before/after
+ * comparison of `settings_section_viewed` meaningful — but only if we can tell
+ * which layout produced a given view. Bump this whenever the grouping or
+ * ordering changes so the split is unambiguous in analysis.
+ */
+const NAV_LAYOUT_VERSION = "v2-demand-ordered";
 
 function ReferralSection() {
   return <ReferralCard />;
 }
 
 function SettingsContent() {
+
+  const uiMessages = useMessages();
+  const gt = useGT();
   const router = useRouter();
   const searchParams = useSearchParams();
   const fromSection = searchParams.get("from");
-  const { isSectionHidden, isManagedDeployment } = useManagedPolicy();
+  const { isSectionHidden } = useManagedPolicy();
+  const showManagedAccountSession = isSectionHidden("account");
   const { isTranslucent } = useSidebarContext();
   const { isMac, isLoading: isPlatformLoading } = usePlatform();
   // macOS TCC recovery only. Non-mac must not see the nav item, search hits,
@@ -129,14 +144,27 @@ function SettingsContent() {
   const isSettingsSectionHidden = useCallback(
     (sectionId: SettingsSection) => {
       if (sectionId === "permissions" && !showPermissions) return true;
-      return isSectionHidden(sectionId === "ai-settings" ? "ai" : sectionId);
+      // Account is the entry point for authentication even on managed devices.
+      if (sectionId === "account") return false;
+      const policySection = sectionId === "ai-settings"
+        ? "ai"
+        : sectionId === "audio"
+          ? "recording"
+          : sectionId;
+      return isSectionHidden(policySection);
     },
     [isSectionHidden, showPermissions],
   );
 
+  // Static default, not the remembered section: callers pass an explicit
+  // `?section=`, and reading localStorage during render would risk a hydration
+  // mismatch. Restoring the last section is the entry point's job.
   const [section, setSection] = useQueryState<SettingsSection>("section", {
-    defaultValue: "display",
-    parse: (v) => (ALL_SETTINGS_SECTIONS.includes(v as SettingsSection) ? (v as SettingsSection) : "display"),
+    defaultValue: DEFAULT_SETTINGS_SECTION,
+    parse: (v) =>
+      ALL_SETTINGS_SECTIONS.includes(v as SettingsSection)
+        ? (v as SettingsSection)
+        : DEFAULT_SETTINGS_SECTION,
     serialize: (v) => v,
   });
 
@@ -151,72 +179,77 @@ function SettingsContent() {
   useEffect(() => {
     if (isPlatformLoading) return;
     if (!isSettingsSectionHidden(section)) return;
-    const fallback = ALL_SETTINGS_SECTIONS.find((s) => !isSettingsSectionHidden(s)) ?? "display";
+    const fallback =
+      ALL_SETTINGS_SECTIONS.find((s) => !isSettingsSectionHidden(s)) ??
+      DEFAULT_SETTINGS_SECTION;
     setSection(fallback as SettingsSection);
   }, [section, isSettingsSectionHidden, isPlatformLoading, setSection]);
 
+  // Grouping and order follow measured demand — deliberate navigations, i.e.
+  // section views minus the forced landing that opens the panel. Two changes
+  // carry almost all of the benefit:
+  //
+  //   * Account was 15th of 16 while ranking 5th on demand, and it is the only
+  //     surface where a subscription starts. Its group now sits above App.
+  //   * "AI Presets" / "AI Settings" read as synonyms and drove ~3.8k round
+  //     trips a month between the two pages. They are now "Models & keys" and
+  //     "AI features", which say what is on each page. Same for Storage/Usage,
+  //     where "Usage" was widely read as disk usage rather than AI credits.
+  //
+  // Group headers cost attention, so six groups collapse to four while keeping
+  // every section reachable. Section ids are deliberately unchanged: deep
+  // links, enterprise policy filters and `settings-nav-*` E2E selectors all key
+  // off the id, not the label.
   const navGroups = [
     {
-      label: "Capture & AI",
+      label: gt("Capture & data"),
       items: [
-        { id: "recording" as const, label: "Recording", icon: <Video className="h-4 w-4" /> },
-        { id: "ai" as const, label: "AI Presets", icon: <Brain className="h-4 w-4" /> },
-        { id: "ai-settings" as const, label: "AI Settings", icon: <SlidersHorizontal className="h-4 w-4" /> },
+        { id: "recording" as const, label: gt("Screen"), icon: <Video className="h-4 w-4" /> },
+        { id: "audio" as const, label: gt("Audio & meetings"), icon: <Mic className="h-4 w-4" /> },
+        // Speaker identification is meeting work; it does not deserve a group
+        // of its own directly below the one it belongs to.
+        { id: "speakers" as const, label: gt("Speakers"), icon: <Users className="h-4 w-4" /> },
+        { id: "storage" as const, label: gt("Disk & retention"), icon: <HardDrive className="h-4 w-4" /> },
+        { id: "privacy" as const, label: gt("Privacy"), icon: <Shield className="h-4 w-4" /> },
+        ...(showPermissions
+          ? [{ id: "permissions" as const, label: gt("Permissions"), icon: <KeyRound className="h-4 w-4" /> }]
+          : []),
       ].filter((s) => !isSettingsSectionHidden(s.id)),
     },
     {
-      label: "Privacy & security",
+      label: gt("AI"),
       items: [
-        { id: "privacy" as const, label: "Privacy", icon: <Shield className="h-4 w-4" /> },
-        ...(showPermissions
-          ? [{ id: "permissions" as const, label: "Permissions", icon: <KeyRound className="h-4 w-4" /> }]
-          : []),
-      ].filter((s) => !isSectionHidden(s.id)),
+        { id: "activities" as const, label: gt("Activities"), icon: <ListChecks className="h-4 w-4" /> },
+        { id: "ai-settings" as const, label: gt("AI features"), icon: <SlidersHorizontal className="h-4 w-4" /> },
+        { id: "ai" as const, label: gt("Models & keys"), icon: <Brain className="h-4 w-4" /> },
+        { id: "usage" as const, label: gt("AI credits"), icon: <BarChart3 className="h-4 w-4" /> },
+      ].filter((s) => !isSettingsSectionHidden(s.id)),
     },
     {
-      label: "Data",
+      label: gt("Account"),
       items: [
-        { id: "storage" as const, label: "Storage", icon: <HardDrive className="h-4 w-4" /> },
-        { id: "usage" as const, label: "Usage", icon: <BarChart3 className="h-4 w-4" /> },
-      ].filter((s) => !isSectionHidden(s.id)),
+        { id: "account" as const, label: gt("Account"), icon: <User className="h-4 w-4" /> },
+        { id: "team" as const, label: gt("Team"), icon: <Users className="h-4 w-4" /> },
+        { id: "referral" as const, label: gt("Refer a friend"), icon: <Gift className="h-4 w-4" /> },
+      ].filter((s) => !isSettingsSectionHidden(s.id)),
     },
     {
-      label: "App",
+      label: gt("App"),
       items: [
         // Keep the legacy `general` section id so existing deep links and
         // automated tests continue to work. The user-facing label is the
         // familiar Apple-style category name.
-        { id: "general" as const, label: "General", icon: <SettingsIcon className="h-4 w-4" /> },
-        { id: "display" as const, label: "Appearance", icon: <Layout className="h-4 w-4" /> },
-        { id: "notifications" as const, label: "Notifications", icon: <Bell className="h-4 w-4" /> },
-        { id: "shortcuts" as const, label: "Shortcuts", icon: <Keyboard className="h-4 w-4" /> },
-      ].filter((s) => !isSectionHidden(s.id)),
-    },
-    {
-      label: "Audio",
-      items: [
-        { id: "speakers" as const, label: "Speakers", icon: <Mic className="h-4 w-4" /> },
-      ].filter((s) => !isSectionHidden(s.id)),
-    },
-    {
-      label: "Account",
-      items: [
-        // Hide "Team" on enterprise builds — those installs are already
-        // org-managed; the desktop has nothing to manage. Admins use the
-        // /enterprise dashboard on the web. On consumer builds we still
-        // surface Team as a marketing entry point to /team.
-        ...(isManagedDeployment
-          ? []
-          : [{ id: "team" as const, label: "Team", icon: <Users className="h-4 w-4" /> }]),
-        { id: "account" as const, label: "Account", icon: <User className="h-4 w-4" /> },
-        { id: "referral" as const, label: "Get free month", icon: <Gift className="h-4 w-4" /> },
+        { id: "general" as const, label: gt("General"), icon: <SettingsIcon className="h-4 w-4" /> },
+        { id: "display" as const, label: gt("Appearance"), icon: <Layout className="h-4 w-4" /> },
+        { id: "notifications" as const, label: gt("Notifications"), icon: <Bell className="h-4 w-4" /> },
+        { id: "shortcuts" as const, label: gt("Shortcuts"), icon: <Keyboard className="h-4 w-4" /> },
       ].filter((s) => !isSectionHidden(s.id)),
     },
   ];
 
   type NavItem = { id: string; label: string; icon: React.ReactNode };
   const allItems: NavItem[] = navGroups.flatMap((g) => g.items as NavItem[]);
-  const currentLabel = allItems.find((s) => s.id === section)?.label ?? "Settings";
+  const currentLabel = allItems.find((s) => s.id === section)?.label ?? gt("Settings");
 
   // Search state. Overlay pattern (Claude-style): full nav stays rendered;
   // results float in a popover under the input. activeIndex tracks the
@@ -229,13 +262,23 @@ function SettingsContent() {
   const flatItems = navGroups.flatMap((g) =>
     g.items.map((it) => ({ ...it, group: g.label })),
   );
-  const searchableFields = showPermissions
-    ? ALL_SETTINGS_FIELDS
-    : ALL_SETTINGS_FIELDS.filter((f) => f.section !== "permissions");
+  const searchableFields = localizeDefinitions(
+    ALL_SETTINGS_FIELDS.filter((field) => {
+      if (field.section === "permissions") return showPermissions;
+      if (field.section === "account" && showManagedAccountSession) {
+        return accountSessionSearchIndex.some(({ label }) => label === field.label);
+      }
+      return true;
+    }),
+    uiMessages,
+  );
   const results = searchSettingsNav(searchQuery, flatItems, searchableFields);
 
   useEffect(() => {
-    posthog.capture("settings_viewed", { initial_section: section });
+    posthog.capture("settings_viewed", {
+      initial_section: section,
+      nav_layout: NAV_LAYOUT_VERSION,
+    });
   // The initial page view should be sent once per settings mount.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -245,6 +288,8 @@ function SettingsContent() {
     if (section === "general") {
       posthog.capture("settings_general_opened");
     }
+    // Reopen here next time rather than dropping the user on a fixed page.
+    rememberSettingsSection(section);
   }, [section]);
 
   // Reset highlight to top whenever the query changes.
@@ -254,6 +299,11 @@ function SettingsContent() {
     posthog.capture("settings_search_result_selected", {
       section: result.item.id,
       matched_field: Boolean(result.matchedFieldLabel),
+      // 98% of searches resolve to a specific field rather than a section name,
+      // and we were discarding which one — the most direct signal we have about
+      // labels people cannot find. The label is a static string from our own
+      // searchIndex, never anything the user typed or stored.
+      matched_field_label: result.matchedFieldLabel ?? null,
     });
     setSection(result.item.id as SettingsSection);
     setSearchQuery("");
@@ -315,8 +365,10 @@ function SettingsContent() {
       case "display":       return <DisplaySection />;
       case "ai":            return <AIPresets />;
       case "ai-settings":   return <AISettings />;
-      case "account":       return <AccountSection />;
-      case "recording":     return <RecordingSettings />;
+      case "activities":    return <ActivitiesSettings />;
+      case "account":       return showManagedAccountSession ? <ManagedAccountSessionSection /> : <AccountSection />;
+      case "recording":     return <RecordingSettings section="screen" />;
+      case "audio":         return <RecordingSettings section="audio" />;
       case "shortcuts":     return <ShortcutSection />;
       case "privacy":       return <PrivacySection />;
       case "permissions":   return showPermissions ? <PermissionsSection /> : null;
@@ -333,9 +385,6 @@ function SettingsContent() {
   // (main)/layout.tsx so the sidebar width survives navigation to /home.
   return (
     <>
-      {/* Drag region */}
-      <div className="absolute top-0 left-0 right-0 h-8 z-10" data-tauri-drag-region />
-
       {/* Left sidebar */}
       <AppSidebar className="pl-4">
         {/* Back to app */}
@@ -353,7 +402,15 @@ function SettingsContent() {
               if (chatId) {
                 localStorage.setItem("pending-chat-conversation", chatId);
               }
-              router.push(section ? `/home?section=${section}` : "/home");
+              // Settings is pushed from the Home shell. Consume that entry so
+              // the next native back gesture continues through the user's UI
+              // history instead of bouncing straight back into Settings.
+              if (fromSection) {
+                router.back();
+              } else {
+                // Direct settings deep links have no known in-app predecessor.
+                router.replace(section ? `/home?section=${section}` : "/home");
+              }
             }}
             className={cn(
               "flex items-center space-x-1.5 text-sm transition-colors w-full",
@@ -410,7 +467,7 @@ function SettingsContent() {
                 <div key={group.label}>
                   <div className="px-2 pb-1">
                     <span className={cn(
-                      "text-[10px] font-medium uppercase tracking-wider",
+                      "text-[10px] font-medium normal-case tracking-wider",
                       isTranslucent ? "vibrant-sidebar-fg-muted" : "text-muted-foreground/60",
                     )}>
                       {group.label}
@@ -471,12 +528,15 @@ function SettingsContent() {
 
 export default function SettingsPage() {
   return (
-    <Suspense fallback={
-      <div className="flex-1 min-w-0 h-full bg-background flex items-center justify-center">
-        <div className="text-muted-foreground text-sm">Loading...</div>
-      </div>
-    }>
-      <SettingsContent />
-    </Suspense>
+    <>
+      <ExperimentalShortcutGuide />
+      <Suspense fallback={
+        <div className="flex-1 min-w-0 h-full bg-background flex items-center justify-center">
+          <div className="text-muted-foreground text-sm">Loading...</div>
+        </div>
+      }>
+        <SettingsContent />
+      </Suspense>
+    </>
   );
 }

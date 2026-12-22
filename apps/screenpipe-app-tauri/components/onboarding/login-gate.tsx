@@ -4,11 +4,20 @@
 "use client";
 
 import React, { useEffect, useRef, useState, useCallback } from "react";
+import { msg, useGT, useMessages } from "gt-react";
 import { useSettings } from "@/lib/hooks/use-settings";
 import { commands } from "@/lib/utils/tauri";
 import { motion, AnimatePresence } from "framer-motion";
 import posthog from "posthog-js";
-import { isDevBillingBypassEnabled } from "@/lib/app-entitlement";
+import { isDevLoginSkipEnabled } from "@/lib/app-entitlement";
+import { ArrowRight } from "lucide-react";
+import { LOCALITY_DETAIL } from "./trust-disclosure";
+
+
+const FAILURE_COPY: Record<string, string> = {
+  cancelled: msg("sign in was cancelled in your browser.", {}),
+  timeout: msg("that sign-in link expired.", {}),
+};
 
 interface OnboardingLoginProps {
   handleNextSlide: () => void;
@@ -21,6 +30,7 @@ function useBackgroundCanvas(
   w: number,
   h: number,
 ) {
+
   const anim = useRef(0);
   const frame = useRef(0);
 
@@ -112,6 +122,7 @@ function useButtonCanvas(
   h: number,
   hovered: boolean,
 ) {
+
   const anim = useRef(0);
   const frame = useRef(0);
   const intensity = useRef(0);
@@ -230,19 +241,21 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
   handleNextSlide,
   suppressAutoAdvance = false,
 }) => {
+
+  const gt = useGT();
+  const m = useMessages();
   const { settings, isSettingsLoaded } = useSettings();
   const hasAdvanced = useRef(false);
   const [showSkip, setShowSkip] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
+  // Non-null once the system browser has been handed the login (Windows/Linux).
+  const [awaitingBrowser, setAwaitingBrowser] = useState(false);
+  const [browserFailure, setBrowserFailure] = useState<string | null>(null);
   const bgRef = useRef<HTMLCanvasElement>(null);
   const btnRef = useRef<HTMLCanvasElement>(null);
-  const canSkipLogin = isDevBillingBypassEnabled();
+  const canSkipLogin = isDevLoginSkipEnabled();
 
   const isLoggedIn = !!settings.user?.token;
-  // null until settings hydrate — SettingsProvider starts from defaults (no
-  // user) and loads store.bin asynchronously, so a mount-time snapshot would
-  // read an existing session as a fresh login on every relaunch.
-  const wasLoggedIn = useRef<boolean | null>(null);
 
   useBackgroundCanvas(bgRef, 500, 480);
   useButtonCanvas(btnRef, 200, 52, isHovered);
@@ -254,13 +267,9 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
 
   useEffect(() => {
     if (!isSettingsLoaded) return;
-    const loginCompleted = wasLoggedIn.current === false && isLoggedIn;
-    wasLoggedIn.current = isLoggedIn;
-
     if (!suppressAutoAdvance && isLoggedIn && !hasAdvanced.current) {
-      if (loginCompleted) {
-        posthog.capture("onboarding_login_completed");
-      }
+      // The page owns completion telemetry because experiment assignment can
+      // unmount this slide on the same render that delivers the login token.
       // hasAdvanced flips when the timer fires, not when it is scheduled —
       // a cancelled timer (StrictMode remount, dep change within the window)
       // must stay reschedulable or auto-advance dies with the cleanup.
@@ -274,10 +283,30 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
 
   const handleLogin = useCallback(() => {
     posthog.capture("onboarding_login_clicked");
-    // Open login in an in-app WebView instead of Safari so we can intercept
-    // the screenpipe:// deep-link redirect (Safari blocks custom-scheme redirects)
-    commands.openLoginWindow(null);
-  }, []);
+    setBrowserFailure(null);
+    // The user's real default browser reuses the session they already have
+    // with Google/etc. instead of asking them to re-type credentials in a cold
+    // embedded browser. The token comes back on the versioned app-specific
+    // deep link; nothing is typed by hand.
+    const authMode = suppressAutoAdvance ? "sign-in" : "sign-up";
+    void commands
+      .openLoginWindow(null, authMode)
+      .then((result) => {
+        if (result.status === "ok") setAwaitingBrowser(true);
+        else setBrowserFailure("failed");
+      })
+      .catch(() => setBrowserFailure("failed"));
+  }, [suppressAutoAdvance]);
+
+  // Escape hatch when the default browser is unusable or the user never
+  // returns to it — falls back to the in-app WebView.
+  const handleUseAppWindow = useCallback(() => {
+    posthog.capture("onboarding_login_webview_fallback_clicked");
+    setAwaitingBrowser(false);
+    setBrowserFailure(null);
+    const authMode = suppressAutoAdvance ? "sign-in" : "sign-up";
+    void commands.openLoginWindow(true, authMode);
+  }, [suppressAutoAdvance]);
 
   const handleSkip = useCallback(() => {
     posthog.capture("onboarding_login_skipped_dev");
@@ -307,18 +336,18 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
           transition={{ duration: 0.5, delay: 0.3 }}
         >
           <span className="text-foreground/30 font-light">[</span>
-          screenpipe
+          Screenpipe
           <span className="text-foreground/30 font-light">]</span>
         </motion.h1>
 
         {/* Tagline */}
         <motion.p
-          className="font-mono text-[10px] tracking-[0.3em] uppercase text-muted-foreground/50 mb-10"
+          className="font-mono text-[10px] tracking-[0.3em] normal-case text-muted-foreground/50 mb-10"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.5, delay: 0.5 }}
         >
-          ai finally knows what you&apos;re doing
+          AI finally knows what you&apos;re doing
         </motion.p>
 
         {isLoggedIn ? (
@@ -328,17 +357,65 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
             animate={{ opacity: 1, scale: 1 }}
           >
             <span className="font-mono text-xs text-foreground/80">
-              ✓ signed in as {settings.user?.email || "user"}
+              ✓ signed in as {settings.user?.email || gt("user")}
             </span>
+          </motion.div>
+        ) : awaitingBrowser ? (
+          /* Sign-in handed off to the browser; the token returns on the deep link. */
+          <motion.div
+            data-testid="login-browser-waiting"
+            className="flex flex-col items-center gap-4"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.35 }}
+          >
+            <span className="font-mono text-sm tracking-[0.18em] normal-case text-foreground/80">
+              Waiting for your browser
+            </span>
+            <p className="font-mono text-[10px] text-muted-foreground/50 tracking-wide max-w-[280px] text-center leading-relaxed">
+              Finish signing in there, then come back. This window updates on
+              its own.
+            </p>
+            <div className="flex flex-col items-center gap-2 mt-2">
+              <button
+                onClick={handleLogin}
+                className="font-mono text-[10px] text-muted-foreground/70 hover:text-foreground underline underline-offset-4 transition-colors tracking-wide"
+              >
+                Open browser again
+              </button>
+              <button
+                data-testid="login-webview-fallback"
+                onClick={handleUseAppWindow}
+                className="font-mono text-[10px] text-muted-foreground/50 hover:text-foreground underline underline-offset-4 transition-colors tracking-wide"
+              >
+                Sign in inside screenpipe instead
+              </button>
+            </div>
           </motion.div>
         ) : (
           <>
+            {browserFailure ? (
+              <motion.p
+                data-testid="login-browser-failure"
+                className="font-mono text-[10px] text-muted-foreground/70 mb-4 tracking-wide text-center max-w-[280px]"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+              >
+                {FAILURE_COPY[browserFailure] ? m(FAILURE_COPY[browserFailure]) : gt("Sign in did not finish.")}{" "}
+                try again.
+              </motion.p>
+            ) : null}
             {/* Button with internal geometry canvas */}
             <motion.button
+              data-testid="login-cta"
               onClick={handleLogin}
               onMouseEnter={() => setIsHovered(true)}
               onMouseLeave={() => setIsHovered(false)}
-              className="relative overflow-hidden border border-foreground/70 bg-transparent hover:bg-foreground transition-colors duration-150 group"
+              className={`relative overflow-hidden transition-colors duration-150 group ${
+                suppressAutoAdvance
+                  ? "border border-foreground/70 bg-transparent hover:bg-foreground"
+                  : "border border-primary bg-primary text-primary-foreground hover:bg-background hover:text-primary"
+              }`}
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.4, delay: 0.7 }}
@@ -353,8 +430,30 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
               />
 
               {/* Text */}
-              <span className="relative z-10 font-mono text-sm tracking-[0.25em] uppercase font-medium text-foreground group-hover:text-background transition-colors duration-150">
-                sign in
+              <span
+                className={`relative z-10 flex items-center justify-center gap-2 font-mono text-sm tracking-[0.25em] normal-case font-medium transition-colors duration-150 ${
+                  suppressAutoAdvance
+                    ? "text-foreground group-hover:text-background"
+                    : "text-primary-foreground group-hover:text-primary"
+                }`}
+              >
+                {/* Enterprise users are handed an existing account by their
+                    admin, so "sign in" is literally correct there. Everyone
+                    else on this slide is a fresh install with no account yet,
+                    and "sign in" reads as an instruction for people who
+                    already have one. */}
+                {suppressAutoAdvance ? (
+                  gt("Sign in")
+                ) : (
+                  <>
+                    Get started
+                    <ArrowRight
+                      data-testid="login-cta-icon"
+                      className="h-4 w-4"
+                      strokeWidth={2}
+                    />
+                  </>
+                )}
               </span>
 
               {/* Corner marks */}
@@ -372,8 +471,29 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
               transition={{ duration: 0.5, delay: 1.0 }}
             >
               {suppressAutoAdvance
-                ? "sign in with your enterprise account"
-                : "sign in to start free"}
+                ? gt("Sign in with your enterprise account")
+                : gt("Sign in or create a free account")}
+            </motion.p>
+
+            {/* Locality promise. This slide is the only one every platform
+                sees: the permissions step auto-advances on non-mac, so
+                without this line Windows and Linux users are never told
+                where their recordings live. Scoped to STORAGE, not
+                transmission, because paid users are auto-switched to cloud
+                transcription (applyProCloudAudioDefaults in use-settings) so
+                any "nothing ever leaves" claim would be false for them.
+                The pause half rides on the same line rather than a second
+                stacked note: three muted lines under the CTA read as noise,
+                and the off switch matters most to the same users who only
+                ever see this slide. */}
+            <motion.p
+              data-testid="login-locality"
+              className="font-mono text-[10px] text-muted-foreground/40 mt-1.5 tracking-wide"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.5, delay: 1.15 }}
+            >
+              {m(LOCALITY_DETAIL)} · pause anytime
             </motion.p>
           </>
         )}
@@ -387,7 +507,7 @@ const OnboardingLogin: React.FC<OnboardingLoginProps> = ({
               onClick={handleSkip}
               className="font-mono text-xs text-muted-foreground/70 hover:text-foreground underline underline-offset-4 decoration-muted-foreground/40 hover:decoration-foreground transition-colors mt-8 tracking-wide"
             >
-              skip for dev — continue without an account
+              Skip for dev, continue without an account
             </motion.button>
           )}
         </AnimatePresence>

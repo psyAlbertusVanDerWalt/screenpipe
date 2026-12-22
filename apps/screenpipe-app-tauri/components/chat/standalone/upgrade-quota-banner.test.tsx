@@ -4,6 +4,7 @@
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AIPreset } from "@/lib/utils/tauri";
 import { UpgradeQuotaBanner } from "./upgrade-quota-banner";
 
 const mocks = vi.hoisted(() => ({
@@ -14,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   clearQuotaUpgrade: vi.fn(),
   openExternalUrl: vi.fn(),
   openBusinessUpgradeSurface: vi.fn(),
+  usageQueryEnabled: undefined as boolean | undefined,
 }));
 
 vi.mock("@/lib/hooks/use-settings", () => ({
@@ -29,10 +31,12 @@ vi.mock("@/lib/hooks/use-settings", () => ({
 }));
 
 vi.mock("@/lib/hooks/use-usage-status", () => ({
-  useUsageStatus: () => mocks.usageState,
+  useUsageStatusQuery: (enabled: boolean) => {
+    mocks.usageQueryEnabled = enabled;
+    return { usage: enabled ? mocks.usageState : null };
+  },
   formatResetTime: () => "5:00 PM",
   formatAllowanceReset: () => "Aug 17, 5:00 PM",
-  formatAllowanceWindow: () => "30-day",
   formatUsagePercent: (percent: number) => `${percent}%`,
 }));
 
@@ -59,6 +63,22 @@ vi.mock("@/lib/upgrade-flow", () => ({
   openBusinessUpgradeSurface: mocks.openBusinessUpgradeSurface,
 }));
 
+function expectNeutralPrimary(button: HTMLElement) {
+  expect(button).toHaveClass(
+    "border-foreground",
+    "bg-foreground",
+    "text-background",
+    "hover:bg-background",
+    "hover:text-foreground",
+  );
+}
+
+const hostedPreset = { provider: "screenpipe-cloud" } as AIPreset;
+
+function renderBanner(activePreset: AIPreset = hostedPreset) {
+  return render(<UpgradeQuotaBanner activePreset={activePreset} />);
+}
+
 describe("UpgradeQuotaBanner", () => {
   beforeEach(() => {
     mocks.usageState = {
@@ -73,6 +93,7 @@ describe("UpgradeQuotaBanner", () => {
     };
     mocks.gateState = false;
     mocks.seenEligibility = undefined;
+    mocks.usageQueryEnabled = undefined;
     mocks.blockedUpgrade = null;
     mocks.clearQuotaUpgrade.mockReset();
     mocks.openExternalUrl.mockReset();
@@ -82,9 +103,47 @@ describe("UpgradeQuotaBanner", () => {
   });
 
   it("does not render while hydrated eligibility gates are unresolved or false", () => {
-    render(<UpgradeQuotaBanner />);
+    renderBanner();
     expect(mocks.seenEligibility).toBe(true);
     expect(screen.queryByText(/out of premium AI/i)).toBeNull();
+  });
+
+  it.each([
+    ["Cursor ACP", { provider: "acp", acpAgent: { id: "cursor" } }],
+    [
+      "own-account Claude ACP",
+      {
+        provider: "acp",
+        acpAgent: { id: "claude-acp", useScreenpipeCloud: false },
+      },
+    ],
+    ["a custom provider", { provider: "custom" }],
+  ] as const)("stays hidden for %s", (_label, activePreset) => {
+    mocks.gateState = true;
+    mocks.blockedUpgrade = {
+      requiredPlan: "business_ultra",
+      upgradeUrl:
+        "https://screenpipe.com/account/billing?target_plan=pro_ultra&interval=month",
+      resetsAt: null,
+    };
+
+    renderBanner(activePreset as AIPreset);
+
+    expect(mocks.usageQueryEnabled).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: /upgrade/i })).toBeNull();
+  });
+
+  it("shows for an ACP agent explicitly routed through Screenpipe Cloud", () => {
+    mocks.gateState = true;
+
+    renderBanner({
+      provider: "acp",
+      acpAgent: { id: "claude-acp", useScreenpipeCloud: true },
+    } as AIPreset);
+
+    expect(mocks.usageQueryEnabled).toBe(true);
+    expect(screen.getByRole("button", { name: "View Business" })).toBeTruthy();
   });
 
   it.each(["business_max", "business_ultra"])(
@@ -97,7 +156,7 @@ describe("UpgradeQuotaBanner", () => {
         upgrade_eligible: true,
       };
       mocks.gateState = true;
-      render(<UpgradeQuotaBanner />);
+      renderBanner();
       expect(screen.queryByText(/out of premium AI/i)).toBeNull();
       expect(screen.queryByRole("button", { name: "View Business" })).toBeNull();
     },
@@ -105,9 +164,11 @@ describe("UpgradeQuotaBanner", () => {
 
   it("renders for exhausted Basic/Lifetime eligibility and opens the native Business offer", async () => {
     mocks.gateState = true;
-    render(<UpgradeQuotaBanner />);
+    renderBanner();
 
-    fireEvent.click(screen.getByRole("button", { name: "View Business" }));
+    const upgrade = screen.getByRole("button", { name: "View Business" });
+    expectNeutralPrimary(upgrade);
+    fireEvent.click(upgrade);
     await waitFor(() =>
       expect(mocks.openBusinessUpgradeSurface).toHaveBeenCalledWith(
         "ai-quota-banner",
@@ -115,20 +176,28 @@ describe("UpgradeQuotaBanner", () => {
     );
   });
 
-  it("reports Cloudflare allowance utilization without sensitive amounts when upsell UI is off", () => {
+  it("presents a combined seven-day allowance as a weekly limit", () => {
     mocks.usageState = {
       ...mocks.usageState,
+      tier: "business_max",
       remaining: 999_999,
       upsell_banner: false,
       hosted_ai: {
+        plan: "business_max",
         allowance_managed_by: "cloudflare",
         usage_as_of: "2026-08-04T16:30:00.000Z",
+        upgrade: {
+          requiredPlan: "business_ultra",
+          upgradeUrl:
+            "https://screenpipe.com/account/billing?target_plan=pro_ultra&interval=month",
+          resetsAt: null,
+        },
         allowances: [
           {
-            lane: "auto",
+            lane: "combined",
             used_percent: 100,
             remaining_percent: 0,
-            window_seconds: 2_592_000,
+            window_seconds: 604_800,
             technique: "fixed",
             resets_at: "2026-08-17T00:00:00.000Z",
           },
@@ -137,13 +206,99 @@ describe("UpgradeQuotaBanner", () => {
     };
     mocks.gateState = false;
 
-    render(<UpgradeQuotaBanner />);
+    renderBanner();
 
     expect(screen.getByTestId("hosted-ai-allowance-banner")).toBeTruthy();
-    expect(screen.getByText(/100% used/i)).toBeTruthy();
-    expect(screen.getByText(/30-day fixed period/i)).toBeTruthy();
+    expect(screen.getByText("Weekly AI limit reached")).toBeTruthy();
+    expect(screen.getByText(/100% used this week/i)).toBeTruthy();
     expect(screen.getByText(/resets Aug 17, 5:00 PM/i)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "View Business" })).toBeNull();
+    expect(screen.getByText(/Switch to Auto or upgrade/i)).toBeTruthy();
+    expect(screen.queryByText(/explicit model/i)).toBeNull();
+    expect(screen.queryByText(/fixed period/i)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Upgrade to Business Ultra" }),
+    ).toBeTruthy();
+  });
+
+  it("presents frontier exhaustion without claiming the total weekly limit is spent", () => {
+    mocks.usageState = {
+      ...mocks.usageState,
+      tier: "business_max",
+      remaining: 999_999,
+      cost_limit_reached: false,
+      hosted_ai: {
+        plan: "business_max",
+        allowance_managed_by: "cloudflare",
+        usage_as_of: "2026-08-04T16:30:00.000Z",
+        upgrade: {
+          requiredPlan: "business_ultra",
+          upgradeUrl:
+            "https://screenpipe.com/account/billing?target_plan=pro_ultra&interval=month",
+          resetsAt: null,
+        },
+        allowances: [
+          {
+            lane: "combined",
+            used_percent: 50,
+            remaining_percent: 50,
+            window_seconds: 604_800,
+            technique: "fixed",
+            resets_at: "2026-08-17T00:00:00.000Z",
+          },
+          {
+            lane: "frontier",
+            used_percent: 100,
+            remaining_percent: 0,
+            window_seconds: 604_800,
+            technique: "fixed",
+            resets_at: "2026-08-17T00:00:00.000Z",
+          },
+        ],
+      },
+    };
+
+    renderBanner();
+
+    expect(screen.getByText("Frontier model limit reached")).toBeTruthy();
+    expect(screen.queryByText("Weekly AI limit reached")).toBeNull();
+    expect(screen.getByText(/Switch to Auto or upgrade/i)).toBeTruthy();
+  });
+
+  it("opens plan options without inventing a next-plan upgrade", async () => {
+    mocks.usageState = {
+      ...mocks.usageState,
+      tier: "business_ultra",
+      remaining: 999_999,
+      upsell_banner: false,
+      hosted_ai: {
+        plan: "business_ultra",
+        allowance_managed_by: "cloudflare",
+        usage_as_of: "2026-08-04T16:30:00.000Z",
+        upgrade: null,
+        allowances: [
+          {
+            lane: "combined",
+            used_percent: 100,
+            remaining_percent: 0,
+            window_seconds: 604_800,
+            technique: "fixed",
+            resets_at: "2026-08-17T00:00:00.000Z",
+          },
+        ],
+      },
+    };
+
+    renderBanner();
+
+    expect(screen.getByText(/Switch to Auto or view plans\./i)).toBeTruthy();
+    expect(screen.queryByText(/Switch to Auto or upgrade/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /upgrade/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "View plans" }));
+    await waitFor(() =>
+      expect(mocks.openBusinessUpgradeSurface).toHaveBeenCalledWith(
+        "cloudflare-ai-allowance-banner",
+      ),
+    );
   });
 
   it.each([
@@ -152,11 +307,11 @@ describe("UpgradeQuotaBanner", () => {
       "logged_in",
       "free",
       "basic",
-      "Basic",
+      "Personal",
       "https://screenpi.pe/account/billing",
     ],
     [
-      "Basic",
+      "Personal",
       "logged_in",
       "basic",
       "business",
@@ -211,13 +366,15 @@ describe("UpgradeQuotaBanner", () => {
       };
       mocks.gateState = false;
 
-      const polled = render(<UpgradeQuotaBanner />);
+      const polled = renderBanner();
 
       expect(mocks.seenEligibility).toBe(true);
       expect(screen.getByTestId("hosted-ai-allowance-banner")).toBeTruthy();
-      fireEvent.click(
-        screen.getByRole("button", { name: `Upgrade to ${planLabel}` }),
-      );
+      const polledUpgrade = screen.getByRole("button", {
+        name: `Upgrade to ${planLabel}`,
+      });
+      expectNeutralPrimary(polledUpgrade);
+      fireEvent.click(polledUpgrade);
       await waitFor(() =>
         expect(mocks.openExternalUrl).toHaveBeenCalledWith(upgradeUrl),
       );
@@ -231,10 +388,12 @@ describe("UpgradeQuotaBanner", () => {
         resetsAt: null,
       };
 
-      render(<UpgradeQuotaBanner />);
-      fireEvent.click(
-        screen.getByRole("button", { name: `Upgrade to ${planLabel}` }),
-      );
+      renderBanner();
+      const immediateUpgrade = screen.getByRole("button", {
+        name: `Upgrade to ${planLabel}`,
+      });
+      expectNeutralPrimary(immediateUpgrade);
+      fireEvent.click(immediateUpgrade);
       await waitFor(() =>
         expect(mocks.openExternalUrl).toHaveBeenCalledWith(upgradeUrl),
       );
@@ -257,9 +416,9 @@ describe("UpgradeQuotaBanner", () => {
       resetsAt: "2026-08-02T00:00:00.000Z",
     };
 
-    render(<UpgradeQuotaBanner />);
+    renderBanner();
     expect(screen.getByTestId("cost-limit-upgrade-banner")).toBeTruthy();
-    expect(screen.getByText(/hosted AI usage limit reached/i)).toBeTruthy();
+    expect(screen.getByText(/AI usage limit reached/i)).toBeTruthy();
     expect(
       screen.getByText(/resets 5:00 PM/i),
     ).toBeTruthy();
@@ -275,7 +434,7 @@ describe("UpgradeQuotaBanner", () => {
     expect(mocks.openBusinessUpgradeSurface).not.toHaveBeenCalled();
   });
 
-  it("opens an upgrade modal from polled legacy cost exhaustion on chat entry", async () => {
+  it("offers the upgrade inline (no modal) from polled legacy cost exhaustion", async () => {
     mocks.usageState = {
       ...mocks.usageState,
       tier: "subscribed",
@@ -295,10 +454,11 @@ describe("UpgradeQuotaBanner", () => {
       },
     };
 
-    render(<UpgradeQuotaBanner />);
+    renderBanner();
 
     expect(screen.getByTestId("hosted-ai-cost-limit-banner")).toBeTruthy();
-    expect(screen.getByTestId("ai-usage-limit-modal")).toBeTruthy();
+    // The blocking dialog is gone — the banner carries the recovery action.
+    expect(screen.queryByTestId("ai-usage-limit-modal")).toBeNull();
     fireEvent.click(
       screen.getByRole("button", { name: "Upgrade to Business Max" }),
     );
@@ -316,8 +476,8 @@ describe("UpgradeQuotaBanner", () => {
       resetsAt: null,
     };
 
-    render(<UpgradeQuotaBanner />);
-    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Basic" }));
+    renderBanner();
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Personal" }));
 
     await waitFor(() =>
       expect(mocks.openExternalUrl).toHaveBeenCalledWith(
@@ -346,7 +506,7 @@ describe("UpgradeQuotaBanner", () => {
         resetsAt: null,
       };
 
-      render(<UpgradeQuotaBanner />);
+      renderBanner();
       fireEvent.click(
         screen.getByRole("button", { name: `Upgrade to ${planLabel}` }),
       );
@@ -357,17 +517,39 @@ describe("UpgradeQuotaBanner", () => {
     },
   );
 
+  it("stays generic for a required plan this build predates", async () => {
+    // The gateway can name a plan shipped after this build. Printing the raw
+    // id ("Upgrade to business_titan") invents a plan name, so both the CTA
+    // and the sentence fall back rather than guess.
+    mocks.blockedUpgrade = {
+      requiredPlan: "business_titan" as never,
+      upgradeUrl: "https://screenpipe.com/account/billing",
+      resetsAt: null,
+    };
+
+    renderBanner();
+
+    expect(screen.queryByText(/business_titan/i)).toBeNull();
+    expect(screen.getByText(/upgrade to a higher plan/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "See plans" }));
+
+    await waitFor(() =>
+      expect(mocks.openExternalUrl).toHaveBeenCalledWith(
+        "https://screenpipe.com/account/billing",
+      ),
+    );
+  });
+
   it("dismisses the blocked action without suppressing future server rejections", () => {
     mocks.blockedUpgrade = {
       requiredPlan: "business",
       upgradeUrl: "https://screenpi.pe/account/billing",
       resetsAt: null,
     };
-    render(<UpgradeQuotaBanner />);
+    renderBanner();
 
-    fireEvent.click(screen.getByRole("button", { name: "not now" }));
     fireEvent.click(
-      screen.getByRole("button", { name: "dismiss AI usage notice" }),
+      screen.getByRole("button", { name: "Dismiss AI usage notice" }),
     );
     expect(mocks.clearQuotaUpgrade).toHaveBeenCalledOnce();
   });

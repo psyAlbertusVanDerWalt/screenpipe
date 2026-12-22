@@ -8,6 +8,64 @@
 //! the state machine.
 
 use super::*;
+use tokio::sync::Semaphore;
+
+/// Longest wait for one accessibility scan. The scanner has a 5s limit of its
+/// own, but checks it between windows, so it cannot end a call that blocks.
+const AX_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One kind of accessibility scan, run so that it cannot stall the detection loop.
+///
+/// A call into a window that stopped responding can block for as long as the
+/// window hangs, and cannot be cancelled. The loop stops waiting after a limit
+/// and starts no further scan of this kind until the blocked one returns.
+/// Otherwise every tick would tie up another thread of the blocking pool that
+/// the whole engine shares.
+pub(crate) struct BoundedScan {
+    name: &'static str,
+    slot: Arc<Semaphore>,
+}
+
+impl BoundedScan {
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            slot: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// `None` when this tick has no result: blocked, still blocked, or panicked.
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        scan: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let Ok(permit) = self.slot.clone().try_acquire_owned() else {
+            debug!("meeting v2: earlier {} still blocked, skipping", self.name);
+            return None;
+        };
+        let scan = tokio::task::spawn_blocking(move || {
+            // Held until the scan really ends, so past the limit and on a panic.
+            let _permit = permit;
+            scan()
+        });
+        match tokio::time::timeout(limit, scan).await {
+            Ok(Ok(result)) => Some(result),
+            Ok(Err(e)) => {
+                error!("meeting v2: {} panicked: {}", self.name, e);
+                None
+            }
+            Err(_) => {
+                warn!(
+                    "meeting v2: {} blocked for over {:?}, probably on a window that stopped \
+                     responding; skipping it until that call returns",
+                    self.name, limit
+                );
+                None
+            }
+        }
+    }
+}
 
 /// Scan interval to use when meeting apps are present, gated on audio activity.
 ///
@@ -112,8 +170,9 @@ pub(crate) fn get_active_tracking(
 /// excluded via `ignoredMeetingApps`. The ignore filter runs before the AX
 /// scan so an excluded app costs nothing past enumeration, and applies uniformly
 /// to native, browser, and DB-hint matches.
-pub(crate) async fn discover_running_apps(
-    db: &DatabaseManager,
+pub(crate) async fn discover_running_apps_with_optional_db(
+    discovery: &BoundedScan,
+    db: Option<&DatabaseManager>,
     profiles: &[MeetingDetectionProfile],
     has_browser_profiles: bool,
     tracking: Option<ActiveTracking>,
@@ -122,28 +181,25 @@ pub(crate) async fn discover_running_apps(
     // 0. Check recent frames in DB for browser meeting URLs.
     // Only run this query if any profile has browser URL patterns configured,
     // to avoid unnecessary DB work when no browser-based meetings are possible.
-    let db_browser_hints = if has_browser_profiles {
-        match db_find_browser_meetings(db, profiles).await {
+    let db_browser_hints = match db.filter(|_| has_browser_profiles) {
+        Some(db) => match db_find_browser_meetings(db, profiles).await {
             Ok(hints) => hints,
             Err(e) => {
                 debug!("meeting v2: db browser hint query failed: {}", e);
                 Vec::new()
             }
-        }
-    } else {
-        Vec::new()
+        },
+        None => Vec::new(),
     };
 
     // 1. Find running meeting app processes (blocking AX calls for native apps)
     let profiles_clone = profiles.to_vec();
-    let mut running_apps = tokio::task::spawn_blocking(move || {
-        find_running_meeting_apps(&profiles_clone, tracking.as_ref())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        error!("meeting v2: spawn_blocking panicked: {}", e);
-        Vec::new()
-    });
+    let mut running_apps = discovery
+        .run(AX_SCAN_TIMEOUT, move || {
+            find_running_meeting_apps(&profiles_clone, tracking.as_ref())
+        })
+        .await
+        .unwrap_or_default();
 
     // Merge DB browser hints (avoids missing meetings when AX doesn't expose URLs)
     for hint in db_browser_hints {
@@ -191,6 +247,7 @@ pub(crate) async fn discover_running_apps(
 
 /// Scan each running app for call controls (blocking AX calls, on a spawned thread).
 pub(crate) async fn scan_running_apps(
+    control_scan: &BoundedScan,
     scanner: &Arc<MeetingUiScanner>,
     profiles: &[MeetingDetectionProfile],
     running_apps: &[RunningMeetingApp],
@@ -198,22 +255,20 @@ pub(crate) async fn scan_running_apps(
     let scanner_clone = scanner.clone();
     let profiles_for_scan = profiles.to_vec();
     let apps_for_scan = running_apps.to_vec();
-    let scan_results: Vec<ScanResult> = tokio::task::spawn_blocking(move || {
-        let mut results = Vec::new();
-        for app in &apps_for_scan {
-            let mut result =
-                scanner_clone.scan_process(app.pid, &profiles_for_scan[app.profile_index]);
-            result.profile_index = app.profile_index;
-            result.app_name = app.app_name.clone();
-            results.push(result);
-        }
-        results
-    })
-    .await
-    .unwrap_or_else(|e| {
-        error!("meeting v2: scan spawn_blocking panicked: {}", e);
-        Vec::new()
-    });
+    let scan_results: Vec<ScanResult> = control_scan
+        .run(AX_SCAN_TIMEOUT, move || {
+            let mut results = Vec::new();
+            for app in &apps_for_scan {
+                let mut result =
+                    scanner_clone.scan_process(app.pid, &profiles_for_scan[app.profile_index]);
+                result.profile_index = app.profile_index;
+                result.app_name = app.app_name.clone();
+                results.push(result);
+            }
+            results
+        })
+        .await
+        .unwrap_or_default();
 
     debug!(
         "meeting v2: scanned {} apps, {} in call",
@@ -232,18 +287,24 @@ pub(crate) async fn scan_running_apps(
 /// Ending meeting alive when controls are hidden but the call is still live.
 /// Output audio is only queried in Ending (the `&&` short-circuits the DB call
 /// otherwise) and is RMS-gated so a silent (output) chunk alone cannot count.
-pub(crate) async fn ending_keepalive(
-    db: &DatabaseManager,
+pub(crate) async fn ending_keepalive_with_optional_db(
+    db: Option<&DatabaseManager>,
     detector: &Option<Arc<screenpipe_audio::meeting_detector::MeetingDetector>>,
     state: &MeetingState,
     calendar_events: &[CalendarEventSignal],
 ) -> (bool, bool) {
     let in_ending = matches!(state, MeetingState::Ending { .. });
-    let recent_output_chunk = in_ending && db.has_recent_output_audio(30).await.unwrap_or(false);
+    let recent_output_chunk = in_ending
+        && match db {
+            Some(db) => db.has_recent_output_audio(30).await.unwrap_or(false),
+            None => detector
+                .as_ref()
+                .is_some_and(|d| d.output_chunk_within(30_000)),
+        };
     // No detector wired (tests / detector disabled) -> default true.
-    let recent_voice_activity = detector.as_ref().map_or(true, |d| {
-        d.audio_active_within(AUDIO_GATE_WINDOW.as_millis() as u64)
-    });
+    let recent_voice_activity = detector
+        .as_ref()
+        .is_none_or(|d| d.audio_active_within(AUDIO_GATE_WINDOW.as_millis() as u64));
     let has_output_audio =
         output_audio_keeps_meeting_alive(recent_output_chunk, recent_voice_activity);
     // Same shared keep-alive helper as the no-apps path so the gating can't drift.

@@ -93,15 +93,32 @@ impl PipeStore for SqlitePipeStore {
     async fn set_execution_running(&self, id: i64, pid: Option<u32>) -> Result<()> {
         use screenpipe_db::write_queue::PipeBindValue;
         let now = Utc::now().to_rfc3339();
+        // The PID watcher can arrive after cancellation or a fast completion.
+        // Terminal execution state must never be resurrected by that late write.
         self.db
             .pipe_execute_write_queued(
                 id,
                 r#"UPDATE pipe_executions
                SET status = 'running', pid = COALESCE(?, pid), started_at = COALESCE(started_at, ?)
-               WHERE id = ?"#,
+               WHERE id = ? AND status IN ('queued', 'running') AND finished_at IS NULL"#,
                 vec![
                     PipeBindValue::OptInt(pid.map(|p| p as i64)),
                     PipeBindValue::Text(now),
+                    PipeBindValue::Int(id),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_execution_conversation_id(&self, id: i64, conversation_id: &str) -> Result<()> {
+        use screenpipe_db::write_queue::PipeBindValue;
+        self.db
+            .pipe_execute_write_queued(
+                id,
+                "UPDATE pipe_executions SET conversation_id = ? WHERE id = ?",
+                vec![
+                    PipeBindValue::Text(conversation_id.to_string()),
                     PipeBindValue::Int(id),
                 ],
             )
@@ -167,7 +184,7 @@ impl PipeStore for SqlitePipeStore {
             sqlx::query_as::<_, PipeExecutionRow>(
                 r#"SELECT id, pipe_name, status, trigger_type, pid, model, provider,
                           started_at, finished_at, stdout, stderr, exit_code,
-                          error_type, error_message, duration_ms, session_path,
+                          error_type, error_message, duration_ms, session_path, conversation_id,
                           trigger_event, trigger_key
                    FROM pipe_executions
                    WHERE pipe_name = ? AND id < ?
@@ -183,7 +200,7 @@ impl PipeStore for SqlitePipeStore {
             sqlx::query_as::<_, PipeExecutionRow>(
                 r#"SELECT id, pipe_name, status, trigger_type, pid, model, provider,
                           started_at, finished_at, stdout, stderr, exit_code,
-                          error_type, error_message, duration_ms, session_path,
+                          error_type, error_message, duration_ms, session_path, conversation_id,
                           trigger_event, trigger_key
                    FROM pipe_executions
                    WHERE pipe_name = ?
@@ -210,7 +227,7 @@ impl PipeStore for SqlitePipeStore {
                 r#"SELECT id, pipe_name, status, trigger_type, pid, model, provider,
                           started_at, finished_at,
                           '' AS stdout, '' AS stderr,
-                          exit_code, error_type, error_message, duration_ms, session_path,
+                          exit_code, error_type, error_message, duration_ms, session_path, conversation_id,
                           trigger_event, trigger_key
                    FROM pipe_executions
                    WHERE pipe_name = ? AND id < ?
@@ -227,7 +244,7 @@ impl PipeStore for SqlitePipeStore {
                 r#"SELECT id, pipe_name, status, trigger_type, pid, model, provider,
                           started_at, finished_at,
                           '' AS stdout, '' AS stderr,
-                          exit_code, error_type, error_message, duration_ms, session_path,
+                          exit_code, error_type, error_message, duration_ms, session_path, conversation_id,
                           trigger_event, trigger_key
                    FROM pipe_executions
                    WHERE pipe_name = ?
@@ -393,7 +410,7 @@ impl PipeStore for SqlitePipeStore {
                 r#"SELECT id, pipe_name, status, trigger_type, pid, model, provider,
                           started_at, finished_at,
                           '' AS stdout, '' AS stderr,
-                          exit_code, error_type, error_message, duration_ms, session_path,
+                          exit_code, error_type, error_message, duration_ms, session_path, conversation_id,
                           trigger_event, trigger_key
                    FROM pipe_executions
                    WHERE pipe_name = ?
@@ -503,6 +520,7 @@ struct PipeExecutionRow {
     error_message: Option<String>,
     duration_ms: Option<i64>,
     session_path: Option<String>,
+    conversation_id: Option<String>,
     trigger_event: Option<String>,
     trigger_key: Option<String>,
 }
@@ -526,6 +544,7 @@ impl From<PipeExecutionRow> for PipeExecution {
             error_message: r.error_message,
             duration_ms: r.duration_ms,
             session_path: r.session_path,
+            conversation_id: r.conversation_id,
             trigger_event: r.trigger_event,
             trigger_key: r.trigger_key,
         }
@@ -660,23 +679,40 @@ mod tests {
         .unwrap();
     }
 
-    /// #5481: `meeting_ended` fires twice for one meeting when the user rejoins
-    /// within the 120s merge window. The second delivery must not win a claim.
+    /// #5481: duplicate delivery of one meeting-end generation is suppressed,
+    /// while a later end after the merged meeting row was resumed can run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_duplicate_meeting_ended_claims_once() {
         let (store, _tmp) = setup_test_store().await;
 
         assert!(store
-            .claim_event_run("meeting-summary", "meeting_ended", "42")
+            .claim_event_run(
+                "meeting-summary",
+                "meeting_ended",
+                "42@2026-08-05T16:08:56.000Z"
+            )
             .await
             .unwrap());
         assert!(
             !store
-                .claim_event_run("meeting-summary", "meeting_ended", "42")
+                .claim_event_run(
+                    "meeting-summary",
+                    "meeting_ended",
+                    "42@2026-08-05T16:08:56.000Z"
+                )
                 .await
                 .unwrap(),
-            "duplicate meeting_ended for meeting 42 should be suppressed"
+            "duplicate delivery of one meeting end should be suppressed"
         );
+
+        assert!(store
+            .claim_event_run(
+                "meeting-summary",
+                "meeting_ended",
+                "42@2026-08-05T16:51:37.000Z"
+            )
+            .await
+            .unwrap());
 
         // A different meeting is unrelated work.
         assert!(store
@@ -685,7 +721,11 @@ mod tests {
             .unwrap());
         // So is the same meeting seen by a different pipe.
         assert!(store
-            .claim_event_run("meeting-notes", "meeting_ended", "42")
+            .claim_event_run(
+                "meeting-notes",
+                "meeting_ended",
+                "42@2026-08-05T16:08:56.000Z"
+            )
             .await
             .unwrap());
     }
@@ -796,6 +836,28 @@ mod tests {
         assert_eq!(execs[0].trigger_type, "scheduled");
         assert_eq!(execs[0].model.as_deref(), Some("opus"));
         assert_eq!(execs[0].provider, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_persists_continued_conversation_id() {
+        let (store, _tmp) = setup_test_store().await;
+        let id = store
+            .create_execution("daily-brief", "scheduled", "opus", None)
+            .await
+            .unwrap();
+        store
+            .set_execution_conversation_id(id, "pipe:daily-brief:continuous")
+            .await
+            .unwrap();
+
+        let execs = store
+            .get_execution_metadata("daily-brief", 10, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            execs[0].conversation_id.as_deref(),
+            Some("pipe:daily-brief:continuous")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1204,6 +1266,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.consecutive_failures, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_pid_does_not_resurrect_a_finished_execution() {
+        let (store, _tmp) = setup_test_store().await;
+        for terminal in ["completed", "cancelled", "failed", "timed_out"] {
+            for started in [false, true] {
+                let id = store
+                    .create_execution("late-pid", "manual", "auto", None)
+                    .await
+                    .unwrap();
+                if started {
+                    store.set_execution_running(id, None).await.unwrap();
+                }
+                store
+                    .finish_execution(
+                        id,
+                        terminal,
+                        "saved output",
+                        "",
+                        Some(0),
+                        Some(terminal),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let before = store
+                    .get_executions("late-pid", 1, None)
+                    .await
+                    .unwrap()
+                    .remove(0);
+                // Reproduce the actual ordering: finish before the spawn watcher
+                // persists its PID. Repeat to cover a delayed duplicate callback.
+                for _ in 0..2 {
+                    store.set_execution_running(id, Some(42)).await.unwrap();
+                }
+                let after = store
+                    .get_executions("late-pid", 1, None)
+                    .await
+                    .unwrap()
+                    .remove(0);
+                assert_eq!(after.status, terminal);
+                assert_eq!(after.finished_at, before.finished_at);
+                assert_eq!(after.error_type, before.error_type);
+                assert_eq!(after.stdout, before.stdout);
+                assert_eq!(after.pid, before.pid);
+            }
+        }
     }
 
     // -- Batch query tests ---------------------------------------------------

@@ -8,7 +8,7 @@
 //!
 //! Two distinct concerns:
 //!   1. **Free-text PII** (logs + chat) → the crate's `Pipeline` (regex pre-pass
-//!      for structural PII + known-secret shapes, then the Tinfoil enclave model
+//!      for structural PII + known-secret shapes, then the GCP workload model
 //!      for contextual PII like names). This is the single source of truth for
 //!      text redaction.
 //!   2. **Config secrets by key name** (the settings JSON) → a deterministic
@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
 use screenpipe_redact::{
-    adapters::tinfoil::{TinfoilConfig, TinfoilRedactor},
+    adapters::nitro::{NitroConfig, NitroRedactor},
     Pipeline, Redactor, SpanLabel, TextRedactionPolicy,
 };
 use serde_json::Value;
@@ -36,7 +36,7 @@ use tokio::time::{timeout_at, Instant};
 use tracing::{info, warn};
 
 /// Per-chunk target size. ~1.8KB keeps each enclave request in the
-/// single-digit-seconds range (per the Tinfoil adapter's latency notes).
+/// single-digit-seconds range (per the cloud adapter's latency notes).
 const CHUNK_BYTES: usize = 1800;
 /// Contextual enclave redaction is best-effort enrichment after the complete
 /// local pass below. Keep it short enough that clicking "send" stays responsive.
@@ -47,7 +47,7 @@ const ENCLAVE_CONCURRENCY: usize = 4;
 
 /// Cloud model used only after the full deterministic pass has made every
 /// chunk safe to fall back to unchanged.
-static CLOUD: OnceCell<Arc<TinfoilRedactor>> = OnceCell::const_new();
+static CLOUD: OnceCell<Arc<NitroRedactor>> = OnceCell::const_new();
 /// Local deterministic pass used past the budget / when the enclave errors.
 static REGEX: OnceCell<Arc<Pipeline>> = OnceCell::const_new();
 
@@ -71,7 +71,7 @@ fn feedback_policy() -> TextRedactionPolicy {
     }
 }
 
-fn cloud_redactor() -> Arc<TinfoilRedactor> {
+fn cloud_redactor() -> Arc<NitroRedactor> {
     let labels = [
         "person",
         "email",
@@ -86,7 +86,7 @@ fn cloud_redactor() -> Arc<TinfoilRedactor> {
     .iter()
     .map(|s| s.to_string())
     .collect::<Vec<_>>();
-    Arc::new(TinfoilRedactor::new(TinfoilConfig {
+    Arc::new(NitroRedactor::new(NitroConfig {
         labels,
         ..Default::default()
     }))
@@ -98,7 +98,7 @@ fn regex_pipeline() -> Arc<Pipeline> {
 
 /// Does this settings field name hold a credential? Broad on purpose — better
 /// to over-redact a config value than leak a key.
-fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     [
         "apikey",
@@ -241,16 +241,34 @@ async fn enrich_chunks_with_deadline(
 /// Deterministic, on-device redaction for unattended diagnostic uploads.
 ///
 /// Unlike the manual feedback flow below, this boundary never sends raw text
-/// to the Tinfoil enclave. The complete bounded bundle is processed in one
+/// to the GCP workload. The complete bounded bundle is processed in one
 /// local pass so a secret cannot straddle independently-redacted chunks.
 pub(crate) async fn redact_diagnostics_locally(text: String) -> Result<String, String> {
-    let regex = REGEX.get_or_init(|| async { regex_pipeline() }).await;
-    let redacted = redact_one(regex, regex, &text).await;
+    let bytes = text.len();
+    let redacted = redact_support_log_text(&text).await;
     info!(
         "diagnostic redaction: local regex pass completed ({} input bytes)",
-        text.len()
+        bytes
     );
     Ok(redacted)
+}
+
+/// Share the on-device scrubber with live logs without emitting a log per field.
+pub(crate) async fn redact_support_log_text(text: &str) -> String {
+    // These headers can appear in transport diagnostics. Suppress their values
+    // even when the credential has no known secret format.
+    static TRANSPORT_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?im)^((?:x-license-key|proxy-authorization)\s*[:=]\s*)[^\r\n]*")
+            .expect("static transport-secret regex")
+    });
+    static URL_QUERIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(https?://[^\s?#]+)\?[^\s]+")
+            .expect("static diagnostic URL-query regex")
+    });
+    let text = TRANSPORT_SECRETS.replace_all(text, "$1[REDACTED]");
+    let text = URL_QUERIES.replace_all(&text, "$1?[REDACTED]");
+    let regex = REGEX.get_or_init(|| async { regex_pipeline() }).await;
+    redact_one(regex, regex, &text).await
 }
 
 /// Redact a feedback bundle for upload.
@@ -284,7 +302,7 @@ pub async fn redact_pii_for_feedback(
         enrich_chunks_with_deadline(cloud, chunks, ENCLAVE_BUDGET, ENCLAVE_CONCURRENCY).await;
 
     info!(
-        "feedback redaction: {cloud_chunks}/{total} chunks enriched via Tinfoil, rest kept from local regex ({}ms; {} workers)",
+        "feedback redaction: {cloud_chunks}/{total} chunks enriched via GCP, rest kept from local regex ({}ms; {} workers)",
         start.elapsed().as_millis(),
         ENCLAVE_CONCURRENCY,
     );
@@ -436,6 +454,9 @@ mod tests {
             "database postgres://operator:hunter2@db.internal/prod\n",
             "proxy https://service:password@example.com/private\n",
             "Authorization: Bearer abcdef1234567890\n",
+            "Proxy-Authorization: Basic proxy-scheme-credential-sentinel\n",
+            "Proxy-Authorization=Negotiate proxy-negotiate-sentinel\n",
+            "X-License-Key: license-sentinel\n",
             "api_key=deadbeef password=hunter2\n",
             "screenpipe://auth?api_key=eyJhbGciOiJIUzI1NiJ9.fake-signature&source=email"
         )
@@ -446,9 +467,24 @@ mod tests {
         assert!(!redacted.contains("operator:hunter2"));
         assert!(!redacted.contains("service:password"));
         assert!(!redacted.contains("abcdef1234567890"));
+        assert!(!redacted.contains("proxy-scheme-credential-sentinel"));
+        assert!(!redacted.contains("proxy-negotiate-sentinel"));
+        assert!(!redacted.contains("license-sentinel"));
         assert!(!redacted.contains("deadbeef"));
         assert!(!redacted.contains("hunter2"));
         assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9.fake-signature"));
         assert!(redacted.contains("request 42"));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "uses production GCP with synthetic feedback"]
+async fn nitro_production_feedback() {
+    let text = "Contact Alice Smith at alice.smith@example.com or 415-555-0123.";
+    let output = redact_pii_for_feedback(text.into(), "{}".into())
+        .await
+        .unwrap();
+    assert!(output.contains("[PERSON]") && output.contains("[EMAIL]"));
+    assert!(!output.contains("Alice Smith") && !output.contains("alice.smith@example.com"));
 }

@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => ({
     authenticationError: null as string | null,
     isManagedAuthenticated: true,
   },
+  retryRecordingAuthorization: null as (() => void) | null,
   selectAuthenticationMethod: vi.fn(),
   submitLicenseKey: vi.fn(async () => ({ ok: true })),
 }));
@@ -70,6 +71,7 @@ vi.mock("@/lib/hooks/use-managed-policy", () => ({
     authenticationState: mocks.enterprise.authenticationState,
     authenticationError: mocks.enterprise.authenticationError,
     isManagedAuthenticated: mocks.enterprise.isManagedAuthenticated,
+    retryRecordingAuthorization: mocks.retryRecordingAuthorization,
     selectAuthenticationMethod: mocks.selectAuthenticationMethod,
     submitLicenseKey: mocks.submitLicenseKey,
   }),
@@ -90,6 +92,10 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 
 import { AppEntitlementGate } from "./app-entitlement-gate";
+import {
+  E2E_FORCE_BILLING_GATE_KEY,
+  normalizeAppUser,
+} from "@/lib/app-entitlement";
 
 // Build timestamps relative to the real clock so freshness checks are stable
 // without fake timers.
@@ -120,6 +126,12 @@ function baseUser(overrides: Record<string, any> = {}) {
 
 const protectedApp = <div data-testid="protected-app">app</div>;
 
+// LOCAL FORK: the consumer billing gate is off by default (see
+// isDevBillingBypassEnabled). Upstream's gate cases run with it forced on; the
+// "with the fork's default" suite below asserts what this fork actually does.
+const forceBillingGate = () =>
+  window.localStorage.setItem(E2E_FORCE_BILLING_GATE_KEY, "1");
+
 describe("AppEntitlementGate", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -127,7 +139,9 @@ describe("AppEntitlementGate", () => {
     // Production-like env so the dev billing bypass stays off and the gate runs.
     vi.stubEnv("TAURI_ENV_DEBUG", "false");
     vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_LOGIN_SKIP", "false");
     mocks.state = { isSettingsLoaded: true, user: null };
+    mocks.retryRecordingAuthorization = null;
     mocks.enterpriseResolutionError = false;
     mocks.windowLabel = "home";
     mocks.enterprise = {
@@ -139,10 +153,120 @@ describe("AppEntitlementGate", () => {
     };
   });
 
+  it("stops capture for Basic overflow, keeps the modal on Escape, and resumes after verified Business", async () => {
+    forceBillingGate();
+    const basic = baseUser({ subscription_plan: "standard", app_entitled: true });
+    const paid = (plan: string) => ({ active: true, plan, source: "subscription", checked_at: minsAgo(0), current_period_end: daysAhead(30), features: { app: true, cloud: plan === "pro" } });
+    mocks.state.user = { ...basic, entitlement: paid("standard") };
+    const tree = <AppEntitlementGate>{protectedApp}</AppEntitlementGate>;
+    const view = render(tree);
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+
+    mocks.state.user = { ...mocks.state.user, recording_block_reason: "basic_domain_limit" };
+    view.rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    const dialog = await screen.findByRole("alertdialog", { name: "Upgrade to Business to keep recording" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(dialog).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).toHaveBeenCalledTimes(1);
+    expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Business" }));
+    expect(mocks.open).toHaveBeenCalledWith("https://screenpipe.com/account/billing?target_plan=pro");
+    mocks.loadUser.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh access" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t verify access");
+    expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
+
+    mocks.state.user = { ...basic, cloud_subscribed: true, subscription_plan: "pro", entitlement: paid("pro"), recording_block_reason: null };
+    view.rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.spawnScreenpipe).toHaveBeenCalledTimes(1), { timeout: 2000 });
+  });
+
+  it("stops capture for Free corporate domain overflow even when device_limit_exceeded is also present", async () => {
+    forceBillingGate();
+    const free = baseUser({ subscription_plan: "none", app_entitled: false, cloud_subscribed: false });
+    const freeEntitlement = { active: false, plan: "none", source: "none", checked_at: minsAgo(0), features: { app: false, cloud: false } };
+    mocks.state.user = { ...free, entitlement: freeEntitlement };
+    const view = render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+
+    mocks.state.user = {
+      ...mocks.state.user,
+      recording_block_reason: "basic_domain_limit",
+      device_limit_status: { allowed: false, reason: "device_limit_exceeded", limit: 1, active_count: 1 },
+    };
+    view.rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    const dialog = await screen.findByRole("alertdialog", { name: "Upgrade to Business to keep recording" });
+    expect(dialog).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).toHaveBeenCalledTimes(1);
+    expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
+  });
+
+  it("lets the explicit dev login-skip build reach the app without a user", () => {
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_LOGIN_SKIP", "true");
+
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+  });
+
+  it("lets the dev login-skip build through with partial tokenless user state", () => {
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_LOGIN_SKIP", "true");
+    mocks.state.user = { id: "dev-partial-user" };
+
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(screen.queryByText(/sign in required/i)).not.toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+  });
+
   afterEach(() => {
     cleanup();
+    window.localStorage.removeItem(E2E_FORCE_BILLING_GATE_KEY);
     window.history.replaceState({}, "", "/");
     vi.unstubAllEnvs();
+  });
+
+  it("shows the branded loader until local settings are ready", () => {
+    mocks.state.isSettingsLoaded = false;
+
+    const { rerender } = render(
+      <AppEntitlementGate authenticationStatus="not_required">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("Starting Screenpipe…");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Turn what people know into what computers can scale",
+    );
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+    expect(screen.queryByText(/checking local settings/i)).not.toBeInTheDocument();
+
+    mocks.state.isSettingsLoaded = true;
+    rerender(
+      <AppEntitlementGate authenticationStatus="not_required">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+  });
+
+  it("starts the application without an account when authentication is not required", () => {
+    render(
+      <AppEntitlementGate authenticationStatus="not_required">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
   });
 
   it("leaves enterprise authentication on the onboarding login step", () => {
@@ -161,14 +285,118 @@ describe("AppEntitlementGate", () => {
     expect(screen.queryByText(/enterprise access/i)).not.toBeInTheDocument();
   });
 
+  it("keeps an ordinary signed-in consumer in onboarding", () => {
+    window.history.replaceState({}, "", "/onboarding");
+    mocks.state.user = baseUser();
+
+    render(
+      <AppEntitlementGate authenticationStatus="logged_out">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/workspace access required/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("gates a restricted enterprise member as soon as onboarding sign-in resolves", () => {
+    forceBillingGate();
+    window.history.replaceState({}, "", "/onboarding");
+    mocks.windowLabel = "onboarding";
+
+    const { rerender } = render(
+      <AppEntitlementGate authenticationStatus="logged_out">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+
+    mocks.state.user = baseUser({
+      app_entitled: true,
+      cloud_subscribed: true,
+      subscription_plan: "pro",
+      enterprise_account: {
+        org_name: "Bungalow",
+        role: "member",
+        requires_enterprise_app: true,
+        restrict_consumer_build_access: true,
+      },
+      entitlement: {
+        active: true,
+        plan: "pro",
+        source: "subscription",
+        checked_at: minsAgo(1),
+        features: { app: true, cloud: true },
+      },
+    });
+    rerender(
+      <AppEntitlementGate authenticationStatus="logged_out">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.getByText(/workspace access required/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+  });
+
+  it("does not misclassify a cached restricted user before build detection resolves", () => {
+    window.history.replaceState({}, "", "/onboarding");
+    mocks.state.user = baseUser({
+      enterprise_account: {
+        org_name: "Bungalow",
+        role: "member",
+        requires_enterprise_app: true,
+        restrict_consumer_build_access: true,
+      },
+    });
+    mocks.enterprise.isManagedDeploymentResolved = false;
+
+    const { rerender } = render(
+      <AppEntitlementGate authenticationStatus="logged_out">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/workspace access required/i),
+    ).not.toBeInTheDocument();
+
+    mocks.enterprise = {
+      isManagedDeployment: true,
+      isManagedDeploymentResolved: true,
+      authenticationState: "choice",
+      authenticationError: null,
+      isManagedAuthenticated: false,
+    };
+    rerender(
+      <AppEntitlementGate authenticationStatus="logged_out">
+        {protectedApp}
+      </AppEntitlementGate>,
+    );
+
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/workspace access required/i),
+    ).not.toBeInTheDocument();
+  });
+
   it("waits for build detection before stopping a gated session", async () => {
+    forceBillingGate();
     mocks.enterprise.isManagedDeploymentResolved = false;
 
     const { rerender } = render(
       <AppEntitlementGate>{protectedApp}</AppEntitlementGate>,
     );
 
-    expect(screen.getByText(/checking access/i)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Starting Screenpipe…");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Turn what people know into what computers can scale",
+    );
+    expect(screen.queryByText(/checking access/i)).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
 
@@ -216,7 +444,11 @@ describe("AppEntitlementGate", () => {
       <AppEntitlementGate>{protectedApp}</AppEntitlementGate>,
     );
 
-    expect(screen.getByText(/checking enterprise access/i)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Starting Screenpipe…");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Turn what people know into what computers can scale",
+    );
+    expect(screen.queryByText(/checking enterprise access/i)).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
     expect(mocks.capture).not.toHaveBeenCalledWith(
@@ -254,7 +486,7 @@ describe("AppEntitlementGate", () => {
     },
   );
 
-  it("resumes recording when a real enterprise gate authenticates", async () => {
+  it("leaves Enterprise stop and resume to native auth", async () => {
     mocks.enterprise = {
       isManagedDeployment: true,
       isManagedDeploymentResolved: true,
@@ -266,13 +498,17 @@ describe("AppEntitlementGate", () => {
     const { rerender } = render(
       <AppEntitlementGate>{protectedApp}</AppEntitlementGate>,
     );
-    await waitFor(() => expect(mocks.stopScreenpipe).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
 
+    mocks.state.user = baseUser();
     mocks.enterprise.authenticationState = "authenticated";
     mocks.enterprise.isManagedAuthenticated = true;
     rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
 
-    await waitFor(() => expect(mocks.spawnScreenpipe).toHaveBeenCalledWith(null));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+    expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
     expect(mocks.capture).toHaveBeenCalledWith(
       "enterprise_auth_recording_restored",
       { authentication_state: "authenticated" },
@@ -281,6 +517,7 @@ describe("AppEntitlementGate", () => {
   });
 
   it("asks a signed-out user to sign in and never reveals the app", () => {
+    forceBillingGate();
     mocks.state.user = null;
     render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
 
@@ -311,7 +548,7 @@ describe("AppEntitlementGate", () => {
     },
   );
 
-  it("offers account and enterprise-key routes in the fallback gate", () => {
+  it("offers browser sign-in in the managed fallback gate", () => {
     mocks.enterprise = {
       isManagedDeployment: true,
       isManagedDeploymentResolved: true,
@@ -322,14 +559,32 @@ describe("AppEntitlementGate", () => {
 
     render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
 
-    fireEvent.click(screen.getByRole("button", { name: /use enterprise key/i }));
-    expect(mocks.selectAuthenticationMethod).toHaveBeenCalledWith("license_key");
+    expect(screen.queryByRole("button", { name: /use enterprise key/i })).not.toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole("button", { name: /sign in with enterprise account/i })
+      screen.getByRole("button", { name: /^sign in$/i })
     );
     expect(mocks.selectAuthenticationMethod).toHaveBeenCalledWith("account");
     expect(mocks.openLoginWindow).toHaveBeenCalled();
+  });
+
+  it("offers recording recovery without signing the employee out or opening the app", () => {
+    mocks.state.user = baseUser();
+    mocks.enterprise = {
+      isManagedDeployment: true,
+      isManagedDeploymentResolved: true,
+      authenticationState: "account",
+      authenticationError: "enterprise access was verified, but recording could not be enabled",
+      isManagedAuthenticated: false,
+    };
+    mocks.retryRecordingAuthorization = vi.fn();
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(screen.queryByText("Account not authorized")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry recording setup" }));
+    expect(mocks.retryRecordingAuthorization).toHaveBeenCalledOnce();
+    expect(mocks.openLoginWindow).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
   });
 
   it("keeps the selected account route gated until the account is accepted", async () => {
@@ -348,13 +603,13 @@ describe("AppEntitlementGate", () => {
     expect(screen.getByText(/account associated with the enterprise organization/i)).toBeInTheDocument();
     expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
 
-    await waitFor(() => expect(mocks.stopScreenpipe).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /^sign in$/i }));
     expect(mocks.openLoginWindow).toHaveBeenCalled();
   });
 
-  it("does not force enterprise sign-in after key authentication", () => {
-    vi.stubEnv("TAURI_ENV_DEBUG", "true");
+  it("locks the app after account logout even when the enterprise key is still valid", () => {
     mocks.enterprise = {
       isManagedDeployment: true,
       isManagedDeploymentResolved: true,
@@ -362,12 +617,23 @@ describe("AppEntitlementGate", () => {
       authenticationError: null,
       isManagedAuthenticated: true,
     };
-    mocks.state.user = null;
+    mocks.state.user = baseUser();
 
-    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
-
+    const { rerender } = render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
     expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+
+    mocks.state.user = null;
+    rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Sign in required" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use enterprise key" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(mocks.openLoginWindow).toHaveBeenCalledWith(null, null);
     expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+
+    mocks.state.user = baseUser();
+    rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
   });
 
   it("opens the app for a signed-in free account", () => {
@@ -379,6 +645,7 @@ describe("AppEntitlementGate", () => {
   });
 
   it("gates a conflicting legacy shell until its plan can be verified", async () => {
+    forceBillingGate();
     mocks.state.user = baseUser({
       cloud_subscribed: true,
       app_entitled: false,
@@ -412,7 +679,35 @@ describe("AppEntitlementGate", () => {
     expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
   });
 
+  it("opens automatically after verifying access with a device clock that is behind", async () => {
+    forceBillingGate();
+    const rawUser = baseUser({
+      app_entitled: true,
+      subscription_plan: "standard",
+      entitlement: {
+        active: true,
+        plan: "standard",
+        source: "subscription",
+        status: "trialing",
+        checked_at: new Date(Date.now() + 321_000).toISOString(),
+        current_period_end: daysAhead(7),
+        features: { app: true },
+      },
+    });
+    mocks.state.user = rawUser;
+    mocks.loadUser.mockImplementationOnce(async (token) => {
+      mocks.state.user = normalizeAppUser(rawUser, token, Date.now());
+    });
+    const gate = () => <AppEntitlementGate>{protectedApp}</AppEntitlementGate>;
+    const { rerender } = render(gate());
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.loadUser).toHaveBeenCalledWith("tok", true));
+    rerender(gate());
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+  });
+
   it("gates and stops when paid freshness expires without an API response", async () => {
+    forceBillingGate();
     vi.useFakeTimers();
     try {
       const now = new Date("2026-06-05T12:00:00.000Z");
@@ -448,6 +743,7 @@ describe("AppEntitlementGate", () => {
   });
 
   it("rechecks and gates paid evidence after a backwards clock jump", async () => {
+    forceBillingGate();
     vi.useFakeTimers();
     try {
       const now = new Date("2026-06-05T12:00:00.000Z");
@@ -530,6 +826,7 @@ describe("AppEntitlementGate", () => {
   });
 
   it("gates unknown tokenless evidence immediately across remounts", async () => {
+    forceBillingGate();
     // A stale paid-looking shell is Unknown, not proof of paid access. A webview
     // reload must not restart hydration grace and reveal the protected app.
     mocks.state.user = baseUser({
@@ -599,6 +896,7 @@ describe("AppEntitlementGate", () => {
   });
 
   it("still walls and stops on a real sign-out, even after a prior entitled session", async () => {
+    forceBillingGate();
     mocks.state.user = baseUser({
       id: "u1",
       app_entitled: true,
@@ -626,6 +924,7 @@ describe("AppEntitlementGate", () => {
   });
 
   it("reports the gate once across re-renders of the same gated state", () => {
+    forceBillingGate();
     mocks.state.user = null;
     const { rerender } = render(
       <AppEntitlementGate>{protectedApp}</AppEntitlementGate>,
@@ -644,7 +943,11 @@ describe("AppEntitlementGate", () => {
     Object.defineProperty(window, "localStorage", {
       configurable: true,
       value: {
-        getItem: vi.fn(() => JSON.stringify(baseUser({ subscription_plan: "pro" }))),
+        getItem: vi.fn((key: string) =>
+          key === E2E_FORCE_BILLING_GATE_KEY
+            ? "1"
+            : JSON.stringify(baseUser({ subscription_plan: "pro" })),
+        ),
         removeItem: vi.fn(),
       },
     });
@@ -700,6 +1003,14 @@ describe("AppEntitlementGate", () => {
     }
   });
 
+  it("lets a signed-out user explicitly choose another browser account", async () => {
+    forceBillingGate();
+    mocks.state.user = null;
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    fireEvent.click(await screen.findByRole("button", { name: "Use a different account" }));
+    expect(mocks.openLoginWindow).toHaveBeenCalledWith(true, null);
+  });
+
   it("uses enterprise authentication instead of consumer subscription gating", () => {
     mocks.enterprise = {
       isManagedDeployment: true,
@@ -736,7 +1047,8 @@ describe("AppEntitlementGate", () => {
     }
   });
 
-  it("routes enterprise accounts away from the consumer app", async () => {
+  it("retries workspace verification from the installed app", async () => {
+    forceBillingGate();
     mocks.state.user = baseUser({
       app_entitled: true,
       cloud_subscribed: true,
@@ -757,22 +1069,17 @@ describe("AppEntitlementGate", () => {
 
     render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
 
-    expect(screen.getByText(/enterprise app required/i)).toBeInTheDocument();
+    expect(screen.getByText(/workspace access required/i)).toBeInTheDocument();
     expect(screen.getByText(/belongs to Bungalow/i)).toBeInTheDocument();
     expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: /download enterprise app/i }),
-    );
-
-    const downloadUrl = String(mocks.open.mock.calls.at(-1)?.[0] ?? "");
-    expect(downloadUrl).toContain("/api/download");
-    expect(downloadUrl).toContain("token=verified");
-    expect(downloadUrl).toContain("channel=enterprise");
-    expect(downloadUrl).toContain("platform=windows");
+    fireEvent.click(screen.getByRole("button", { name: /refresh workspace access/i }));
+    await waitFor(() => expect(mocks.loadUser).toHaveBeenCalled());
+    expect(mocks.open).not.toHaveBeenCalled();
   });
 
   it("clears app auth and opens a fresh browser session when switching accounts", async () => {
+    forceBillingGate();
     mocks.state.user = baseUser({
       app_entitled: true,
       cloud_subscribed: true,
@@ -802,10 +1109,11 @@ describe("AppEntitlementGate", () => {
     );
     expect(mocks.setCloudToken).toHaveBeenCalledWith(null);
     expect(mocks.piUpdateConfig).toHaveBeenCalledWith(null, null);
-    expect(mocks.openLoginWindow).toHaveBeenCalledWith(true);
+    expect(mocks.openLoginWindow).toHaveBeenCalledWith(true, null);
   });
 
-  it("does not route enterprise members away when they also have a consumer app subscription", () => {
+  it("waits for workspace policy when the member also has a personal subscription", () => {
+    forceBillingGate();
     mocks.state.user = baseUser({
       app_entitled: true,
       cloud_subscribed: true,
@@ -827,15 +1135,42 @@ describe("AppEntitlementGate", () => {
     render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
 
     expect(
-      screen.queryByText(/enterprise app required/i),
-    ).not.toBeInTheDocument();
-    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
-    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+      screen.queryByText(/workspace access required/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+  });
+
+  it("routes restricted enterprise members away even with a consumer subscription", () => {
+    forceBillingGate();
+    mocks.state.user = baseUser({
+      app_entitled: true,
+      cloud_subscribed: true,
+      subscription_plan: "pro",
+      enterprise_account: {
+        org_name: "Bungalow",
+        role: "member",
+        requires_enterprise_app: true,
+        restrict_consumer_build_access: true,
+      },
+      entitlement: {
+        active: true,
+        plan: "pro",
+        source: "subscription",
+        checked_at: minsAgo(1),
+        features: { app: true, cloud: true },
+      },
+    });
+
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(screen.getByText(/workspace access required/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
   });
 
   it.each(["pro_max", "pro_ultra"] as const)(
-    "does not route an enterprise workspace admin with a %s consumer plan away",
+    "waits for workspace authorization even with a %s personal plan",
     (plan) => {
+      forceBillingGate();
       mocks.state.user = baseUser({
         app_entitled: true,
         cloud_subscribed: true,
@@ -857,10 +1192,9 @@ describe("AppEntitlementGate", () => {
       render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
 
       expect(
-        screen.queryByText(/enterprise app required/i),
-      ).not.toBeInTheDocument();
-      expect(screen.getByTestId("protected-app")).toBeInTheDocument();
-      expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+        screen.queryByText(/workspace access required/i),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
     },
   );
 
@@ -887,12 +1221,13 @@ describe("AppEntitlementGate", () => {
     render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
 
     expect(
-      screen.queryByText(/enterprise app required/i),
+      screen.queryByText(/workspace access required/i),
     ).not.toBeInTheDocument();
     expect(screen.getByTestId("protected-app")).toBeInTheDocument();
   });
 
   it("resumes recording when sign-in clears the consumer gate", async () => {
+    forceBillingGate();
     mocks.state.user = null;
     const { rerender } = render(
       <AppEntitlementGate>{protectedApp}</AppEntitlementGate>,
@@ -906,5 +1241,394 @@ describe("AppEntitlementGate", () => {
       expect(mocks.spawnScreenpipe).toHaveBeenCalledWith(null),
     );
     expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+  });
+
+  it("prompts free users whose corporate domain matches a paid org to request a seat and calls /api/team/seat-request", async () => {
+    forceBillingGate();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "pending",
+            already_requested: false,
+            org_name: "Acme Corp",
+            domain: "acme.io",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+
+    mocks.state.user = baseUser({
+      email: "shadow@acme.io",
+      org_seat_available: {
+        team_id: "team_acme",
+        license_id: null,
+        org_name: "Acme Corp",
+        domain: "acme.io",
+        request_status: "none",
+        requested_at: null,
+      },
+    });
+
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(
+      screen.getByText(/your team is already on screenpipe/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.stopScreenpipe).toHaveBeenCalled());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /request a seat from your admin/i }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/seat request sent/i)).toBeInTheDocument(),
+    );
+    expect(fetchSpy).toHaveBeenCalledWith(
+      expect.stringContaining("/api/team/seat-request"),
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+      }),
+    );
+    fetchSpy.mockRestore();
+  });
+
+  it("does not show the shadow-seat prompt for a verified paid user", () => {
+    mocks.state.user = baseUser({
+      email: "paid@acme.io",
+      cloud_subscribed: true,
+      app_entitled: true,
+      subscription_plan: "pro",
+      entitlement: {
+        active: true,
+        plan: "pro",
+        source: "subscription",
+        checked_at: minsAgo(1),
+        features: { app: true, cloud: true },
+      },
+      org_seat_available: {
+        team_id: "team_acme",
+        license_id: null,
+        org_name: "Acme Corp",
+        domain: "acme.io",
+        request_status: "none",
+        requested_at: null,
+      },
+    });
+
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(
+      screen.queryByText(/your team is already on screenpipe/i),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+  });
+
+  it("pauses capture when device_limit_status reports device_limit_exceeded and lets user reclaim this device", async () => {
+    forceBillingGate();
+    mocks.state.user = baseUser({
+      subscription_plan: "standard",
+      app_entitled: true,
+      entitlement: {
+        active: true,
+        plan: "standard",
+        source: "subscription",
+        checked_at: minsAgo(1),
+        features: { app: true, cloud: false },
+      },
+      device_limit_status: {
+        allowed: false,
+        reason: "device_limit_exceeded",
+        limit: 2,
+        active_count: 2,
+      },
+    });
+
+    const { rerender } = render(
+      <AppEntitlementGate>{protectedApp}</AppEntitlementGate>,
+    );
+
+    expect(screen.getByText(/device limit reached/i)).toBeInTheDocument();
+    expect(screen.getByText(/2 active devices/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.stopScreenpipe).toHaveBeenCalled());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /use this device instead/i }),
+    );
+    await waitFor(() =>
+      expect(mocks.loadUser).toHaveBeenCalledWith("tok", false, {
+        claimDevice: true,
+      }),
+    );
+
+    // Once server confirms this device is active, gate clears and resumes recording
+    mocks.state.user = {
+      ...mocks.state.user,
+      device_limit_status: {
+        allowed: true,
+        reason: null,
+        limit: 2,
+        active_count: 2,
+      },
+    };
+    rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    await waitFor(() =>
+      expect(mocks.spawnScreenpipe).toHaveBeenCalledWith(null),
+    );
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+  });
+
+  it("does not pause capture when device_limit_status is allowed or absent", () => {
+    mocks.state.user = baseUser({
+      device_limit_status: {
+        allowed: true,
+        reason: null,
+        limit: 1,
+        active_count: 1,
+      },
+    });
+
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(screen.queryByText(/device limit reached/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+  });
+
+  describe("with the fork's default (billing gate off)", () => {
+    const paidEvidence = (overrides: Record<string, any> = {}) => ({
+      active: true,
+      plan: "pro",
+      source: "subscription",
+      checked_at: minsAgo(1),
+      features: { app: true, cloud: true },
+      ...overrides,
+    });
+    const paidUser = (overrides: Record<string, any> = {}) =>
+      baseUser({
+        app_entitled: true,
+        cloud_subscribed: true,
+        subscription_plan: "pro",
+        entitlement: paidEvidence(),
+        ...overrides,
+      });
+    const workspace = (overrides: Record<string, any> = {}) => ({
+      org_name: "Bungalow",
+      role: "member",
+      requires_enterprise_app: true,
+      ...overrides,
+    });
+    const deviceLimit = {
+      allowed: false,
+      reason: "device_limit_exceeded",
+      limit: 1,
+      active_count: 1,
+    };
+
+    const expectOpenAndRecording = () => {
+      expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      expect(screen.queryByText(/sign in required/i)).not.toBeInTheDocument();
+      expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+      expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
+      expect(mocks.openLoginWindow).not.toHaveBeenCalled();
+      expect(mocks.updateSettings).not.toHaveBeenCalled();
+      expect(mocks.capture).not.toHaveBeenCalledWith(
+        "app_entitlement_gate_shown",
+        expect.anything(),
+      );
+    };
+
+    // Each entry is the sequence of account states a gated upstream case uses.
+    const scenarios: [string, () => any[]][] = [
+      ["signed out", () => [null]],
+      ["signed out, then signed in", () => [null, baseUser()]],
+      ["signed out after a paid session", () => [paidUser(), null]],
+      [
+        "Basic domain overflow",
+        () => {
+          const basic = paidUser({
+            subscription_plan: "standard",
+            entitlement: paidEvidence({ plan: "standard" }),
+          });
+          return [
+            basic,
+            { ...basic, recording_block_reason: "basic_domain_limit" },
+          ];
+        },
+      ],
+      [
+        "Free domain overflow with a device limit",
+        () => [
+          baseUser(),
+          baseUser({
+            recording_block_reason: "basic_domain_limit",
+            device_limit_status: deviceLimit,
+          }),
+        ],
+      ],
+      [
+        "device limit exceeded",
+        () => [paidUser({ device_limit_status: deviceLimit })],
+      ],
+      [
+        "unverified legacy plan",
+        () => [baseUser({ cloud_subscribed: true, entitlement: null })],
+      ],
+      [
+        "stale plan without a token",
+        () => [
+          paidUser({
+            token: undefined,
+            entitlement: paidEvidence({ checked_at: daysAgo(5) }),
+          }),
+        ],
+      ],
+      [
+        "plan checked by a clock that is ahead",
+        () => [
+          paidUser({
+            entitlement: paidEvidence({
+              checked_at: new Date(Date.now() + 321_000).toISOString(),
+            }),
+          }),
+        ],
+      ],
+      [
+        "workspace member",
+        () => [
+          paidUser({
+            enterprise_account: workspace(),
+            entitlement: paidEvidence({ source: "enterprise" }),
+          }),
+        ],
+      ],
+      [
+        "workspace member with a personal plan",
+        () => [paidUser({ enterprise_account: workspace() })],
+      ],
+      [
+        "restricted workspace member",
+        () => [
+          paidUser({
+            enterprise_account: workspace({
+              restrict_consumer_build_access: true,
+            }),
+          }),
+        ],
+      ],
+      ...(["pro_max", "pro_ultra"] as const).map(
+        (plan): [string, () => any[]] => [
+          `workspace admin with a personal ${plan} plan`,
+          () => [
+            paidUser({
+              subscription_plan: plan,
+              enterprise_account: workspace({ role: "admin" }),
+              entitlement: paidEvidence({ plan, source: "manual" }),
+            }),
+          ],
+        ],
+      ),
+      [
+        "corporate domain with an available seat",
+        () => [
+          baseUser({
+            org_seat_available: {
+              team_id: "team_acme",
+              license_id: null,
+              org_name: "Acme Corp",
+              domain: "acme.io",
+              request_status: "none",
+              requested_at: null,
+            },
+          }),
+        ],
+      ],
+    ];
+
+    it.each(scenarios)(
+      "opens the app and keeps recording: %s",
+      async (_name, states) => {
+        const gate = () => (
+          <AppEntitlementGate>{protectedApp}</AppEntitlementGate>
+        );
+        const [first, ...rest] = states();
+        mocks.state.user = first;
+        const { rerender, unmount } = render(gate());
+        expectOpenAndRecording();
+        for (const next of rest) {
+          mocks.state.user = next;
+          rerender(gate());
+          expectOpenAndRecording();
+        }
+        // Stop and resume run in effects; give them a turn, then remount.
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expectOpenAndRecording();
+        unmount();
+        render(gate());
+        expectOpenAndRecording();
+      },
+    );
+
+    it("keeps a restricted workspace member in onboarding", () => {
+      window.history.replaceState({}, "", "/onboarding");
+      mocks.windowLabel = "onboarding";
+      mocks.state.user = paidUser({
+        enterprise_account: workspace({ restrict_consumer_build_access: true }),
+      });
+      render(
+        <AppEntitlementGate authenticationStatus="logged_out">
+          {protectedApp}
+        </AppEntitlementGate>,
+      );
+      expectOpenAndRecording();
+    });
+
+    it("still waits for build detection, then opens without stopping", async () => {
+      mocks.enterprise.isManagedDeploymentResolved = false;
+      const { rerender } = render(
+        <AppEntitlementGate>{protectedApp}</AppEntitlementGate>,
+      );
+      expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+
+      mocks.enterprise.isManagedDeploymentResolved = true;
+      rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+      expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["the paid plan goes stale", 72 * 60 * 60_000 - 1_000, 0, 1_001],
+      ["the clock jumps backwards", 60_000, 10 * 60_000, 60_000],
+    ])("stays open when %s", async (_name, ageMs, rollbackMs, advanceMs) => {
+      vi.useFakeTimers();
+      try {
+        const now = new Date("2026-06-05T12:00:00.000Z");
+        vi.setSystemTime(now);
+        mocks.state.user = paidUser({
+          entitlement: paidEvidence({
+            checked_at: new Date(now.getTime() - ageMs).toISOString(),
+          }),
+        });
+        render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+        vi.setSystemTime(new Date(now.getTime() - rollbackMs));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(advanceMs);
+        });
+        expectOpenAndRecording();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

@@ -26,10 +26,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::error;
 
-use super::request_origin::ExplicitApiClient;
+use crate::history_access::HistoryAccessPolicy;
 use crate::server::AppState;
-use crate::{analytics, qualified_value::ApiOutcomeKind};
-use screenpipe_db::DatabaseManager;
+use screenpipe_db::{DatabaseManager, Order, SemanticContextQuery};
 
 /// Frames more than this many seconds apart are treated as idle (screen
 /// untouched), so the gap between them does not count as active time. Shared
@@ -42,10 +41,12 @@ const MAX_TOP_TRANSCRIPTIONS: u32 = 20;
 
 #[derive(Debug, Deserialize, OaSchema)]
 pub struct ActivitySummaryQuery {
-    /// Start of time range (required, ISO 8601 or relative like "30m ago").
+    /// Start of time range (required). Accepts ISO 8601, relative values like
+    /// "30m ago", or machine-local calendar boundaries: "today", "yesterday",
+    /// and bare YYYY-MM-DD dates.
     #[serde(deserialize_with = "super::time::deserialize_flexible_datetime")]
     pub start_time: DateTime<Utc>,
-    /// End of time range (required).
+    /// End of time range (required), in the same formats as `start_time`.
     #[serde(deserialize_with = "super::time::deserialize_flexible_datetime")]
     pub end_time: DateTime<Utc>,
     /// Optional app name filter (case-sensitive equality).
@@ -89,6 +90,15 @@ pub struct ActivitySummaryQuery {
     #[serde(default = "default_true")]
     pub include_guidance: bool,
 
+    /// Include the number of parsed semantic contexts in the requested range.
+    /// Default: false. This is a cheap, content-free signal for callers that
+    /// need to know whether parsed evidence exists without loading excerpts.
+    #[serde(default)]
+    pub include_parsed_count: bool,
+    /// Include up to ten recent starred intervals. Omitted for app/data-restricted reads.
+    #[serde(default = "default_true")]
+    pub include_starred: bool,
+
     /// Cap on combined screen+audio snippets returned. Default 8, max 12.
     #[serde(default = "default_max_snippets")]
     pub max_snippets: u32,
@@ -122,6 +132,19 @@ pub struct AppUsage {
     pub minutes: f64,
     pub first_seen: String,
     pub last_seen: String,
+}
+
+#[derive(Serialize, OaSchema)]
+pub struct AppAttributionStatus {
+    /// Frames whose app name was written by the screen capture path.
+    pub native_frames: i64,
+    /// Frames whose missing app name was recovered from a directly linked or
+    /// immediately preceding UI event inside the active-time window.
+    pub recovered_frames: i64,
+    /// Frames that still have no trustworthy app context after recovery.
+    pub unresolved_frames: i64,
+    /// Fraction of in-scope frames with native or recovered app context.
+    pub coverage: f64,
 }
 
 #[derive(Serialize, OaSchema)]
@@ -201,7 +224,8 @@ pub struct ActivityMemory {
 
 #[derive(Serialize, OaSchema)]
 pub struct ActivitySnippet {
-    /// "screen" | "audio"
+    /// "parsed" | "screen" | "audio". `screen` is the bounded accessibility
+    /// fallback retained for compatibility with existing callers.
     pub source: String,
     pub text: String,
     pub app_name: Option<String>,
@@ -218,6 +242,12 @@ pub struct ActivityGuidance {
 
 #[derive(Serialize, OaSchema)]
 pub struct ActivitySummaryResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<super::search::SearchPrivacy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) starred_sessions: Option<Vec<super::starred::StarredSession>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) starred_sessions_has_more: Option<bool>,
     // --- existing fields (stable schema for Receipts panel + AI summary) ---
     /// Per-app usage. Omitted when `include_apps=false`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,12 +267,20 @@ pub struct ActivitySummaryResponse {
     #[serde(default)]
     pub edited_files: Vec<EditedFile>,
     pub audio_summary: AudioSummary,
+    /// All frames in scope, including frames whose app attribution could not
+    /// be resolved. Compare with `app_attribution` before relying on app-level
+    /// totals.
     pub total_frames: i64,
+    pub app_attribution: AppAttributionStatus,
     /// Authoritative total active screen time (minutes) over the WHOLE range —
     /// every app, not just the top 20, with idle gaps (frames > IDLE_CAP_SECS
     /// apart) excluded. Use this as the grand total / denominator; summing
     /// `windows[].minutes` undercounts because `windows` is capped at 30.
     pub total_active_minutes: f64,
+    /// Parsed semantic contexts in range. Omitted unless
+    /// `include_parsed_count=true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed_context_count: Option<usize>,
     pub time_range: TimeRange,
 
     // --- agent context fields ---
@@ -279,10 +317,10 @@ pub struct ActivitySummaryResponse {
 /// `include_windows=false`, and especially `include_key_texts=false` (the
 /// heaviest field) — each omits its field from the response when disabled.
 #[oasgen]
-pub async fn get_activity_summary(
+pub(crate) async fn get_activity_summary(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<ActivitySummaryQuery>,
-    api_client: ExplicitApiClient,
+    Query(mut query): Query<ActivitySummaryQuery>,
+    super::search::OptionalPipePerms(perms): super::search::OptionalPipePerms,
 ) -> Result<JsonResponse<ActivitySummaryResponse>, (StatusCode, JsonResponse<Value>)> {
     if query.start_time >= query.end_time {
         return Err((
@@ -293,6 +331,9 @@ pub async fn get_activity_summary(
             })),
         ));
     }
+    if apply_activity_summary_history_access(&state.history_access, &mut query, Utc::now()) {
+        return Ok(JsonResponse(empty_activity_summary_response(&query)));
+    }
 
     let start = query.start_time.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let end = query.end_time.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -302,7 +343,7 @@ pub async fn get_activity_summary(
     // Run optional sidecars in parallel — each is best-effort; failures
     // degrade to None rather than blowing up the whole response.
     let memory_query = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    let (recording_opt, memories_opt, snippets_opt) = tokio::join!(
+    let (recording_opt, memories_opt, snippets_opt, parsed_count_opt) = tokio::join!(
         async {
             if query.include_recording {
                 load_recording_status(&state.db, &start, &end, query.app_name.as_deref())
@@ -338,21 +379,72 @@ pub async fn get_activity_summary(
             } else {
                 None
             }
+        },
+        async {
+            if query.include_parsed_count {
+                let parsed_query = semantic_context_query(&query, 1);
+                state
+                    .db
+                    .count_semantic_context(&parsed_query)
+                    .await
+                    .map_err(|e| error!("activity summary: parsed count failed: {}", e))
+                    .ok()
+            } else {
+                None
+            }
         }
     );
 
+    let starred = if query.include_starred
+        && query.app_name.is_none()
+        && !perms.as_ref().is_some_and(|p| p.has_data_restrictions())
+    {
+        match state
+            .db
+            .list_starred_sessions(
+                &super::starred::stamp(query.start_time),
+                &super::starred::stamp(query.end_time),
+                11,
+                0,
+            )
+            .await
+        {
+            Ok(mut rows) => {
+                let cutoff = state
+                    .history_access
+                    .cutoff(Utc::now())
+                    .map(super::starred::stamp);
+                rows.retain(|s| cutoff.as_ref().is_none_or(|c| &s.start >= c));
+                let has_more = rows.len() > 10;
+                let rows = rows.into_iter().take(10).map(Into::into).collect();
+                Some((rows, has_more))
+            }
+            Err(e) => {
+                error!("activity summary: starred intervals failed: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (starred_sessions, starred_sessions_has_more) = match starred {
+        Some((rows, more)) => (Some(rows), Some(more)),
+        None => (None, None),
+    };
+
     let snippets_for_status = snippets_opt.as_deref().unwrap_or(&[]);
     let memories_for_status = memories_opt.as_deref().unwrap_or(&[]);
-    let data_status =
-        compute_data_status(&summary_core, recording_opt.as_ref(), snippets_for_status);
+    let sources_ready = state.db.activity_sources_ready(query.start_time, query.end_time).await
+        .map_err(|error| {
+            error!(%error, "activity summary privacy readiness failed");
+            (StatusCode::SERVICE_UNAVAILABLE, JsonResponse(json!({"error":"Privacy processing is pending", "code":"privacy_pending", "retryable":true})))
+        })?;
+    let data_status = if sources_ready {
+        compute_data_status(&summary_core, recording_opt.as_ref(), snippets_for_status)
+    } else {
+        "privacy_processing".into()
+    };
     let query_status = compute_query_status(memory_query, memories_for_status, snippets_for_status);
-
-    if api_client.is_direct_api() && data_status == "ok" {
-        analytics::capture_event_nonblocking(
-            "qualified_value_event",
-            crate::qualified_value::api_outcome_properties(ApiOutcomeKind::ActivitySummary),
-        );
-    }
 
     let guidance = if query.include_guidance {
         Some(build_guidance(
@@ -366,13 +458,18 @@ pub async fn get_activity_summary(
     };
 
     Ok(JsonResponse(ActivitySummaryResponse {
+        privacy: super::search::search_privacy(state.db.protected_reads_enabled()),
+        starred_sessions,
+        starred_sessions_has_more,
         apps: query.include_apps.then_some(summary_core.apps),
         windows: query.include_windows.then_some(summary_core.windows),
         key_texts: query.include_key_texts.then_some(summary_core.key_texts),
         edited_files: summary_core.edited_files,
         audio_summary: summary_core.audio_summary,
         total_frames: summary_core.total_frames,
+        app_attribution: summary_core.app_attribution,
         total_active_minutes: summary_core.total_active_minutes,
+        parsed_context_count: parsed_count_opt,
         time_range: TimeRange { start, end },
         data_status,
         query_status,
@@ -381,6 +478,64 @@ pub async fn get_activity_summary(
         snippets: snippets_opt,
         guidance,
     }))
+}
+
+fn apply_activity_summary_history_access(
+    policy: &HistoryAccessPolicy,
+    query: &mut ActivitySummaryQuery,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(cutoff) = policy.cutoff(now) else {
+        return false;
+    };
+    if query.end_time < cutoff {
+        return true;
+    }
+    query.start_time = query.start_time.max(cutoff);
+    false
+}
+
+fn empty_activity_summary_response(query: &ActivitySummaryQuery) -> ActivitySummaryResponse {
+    let start = query.start_time.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let end = query.end_time.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let query_status = if query.q.as_deref().is_some_and(|q| !q.trim().is_empty()) {
+        "no_query_matches"
+    } else {
+        "not_requested"
+    };
+    ActivitySummaryResponse {
+        privacy: None,
+        starred_sessions: None,
+        starred_sessions_has_more: None,
+        apps: query.include_apps.then(Vec::new),
+        windows: query.include_windows.then(Vec::new),
+        key_texts: query.include_key_texts.then(Vec::new),
+        edited_files: Vec::new(),
+        audio_summary: AudioSummary {
+            segment_count: 0,
+            speakers: Vec::new(),
+            top_transcriptions: Vec::new(),
+        },
+        total_frames: 0,
+        app_attribution: AppAttributionStatus {
+            native_frames: 0,
+            recovered_frames: 0,
+            unresolved_frames: 0,
+            coverage: 0.0,
+        },
+        total_active_minutes: 0.0,
+        parsed_context_count: query.include_parsed_count.then_some(0),
+        time_range: TimeRange { start, end },
+        data_status: "no_capture_in_range".to_string(),
+        query_status: query_status.to_string(),
+        recording: None,
+        memories: query.include_memories.then(Vec::new),
+        snippets: query.include_snippets.then(Vec::new),
+        guidance: query.include_guidance.then(|| ActivityGuidance {
+            searched_endpoints: vec!["/activity-summary".to_string()],
+            next_best_query: None,
+        }),
+    }
 }
 
 // ---------- core summary ----------
@@ -392,8 +547,143 @@ struct SummaryCore {
     edited_files: Vec<EditedFile>,
     audio_summary: AudioSummary,
     total_frames: i64,
+    app_attribution: AppAttributionStatus,
     total_active_minutes: f64,
 }
+
+/// Build a per-frame context relation that keeps capture metadata authoritative
+/// and only falls back when the frame has no app name. UI events are preferable
+/// to inventing context: they are captured independently and carry app/window
+/// metadata even when macOS screen capture loses its AX attribution.
+///
+/// A direct `frame_id` link wins. Older databases and dropped linker messages
+/// may not have that link, so the second fallback uses the latest named UI event
+/// strictly inside the same idle window used by the activity-duration math.
+fn resolved_frames_cte(start: &str, end: &str) -> String {
+    // Point lookups keep the logical ui_events view selective on hybrid
+    // storage. A LEFT JOIN can materialize that entire view, decoding archived
+    // window titles and URLs even for events outside the requested range.
+    // IDs, timestamps, frame links and app names remain resident; select IDs
+    // from main so the archive view cannot interfere with index ordering.
+    format!(
+        "WITH frame_fallback AS MATERIALIZED ( \
+           SELECT f.id, f.timestamp, f.app_name, f.window_name, f.browser_url, \
+             f.focused, f.document_path, \
+             CASE WHEN f.app_name IS NULL OR f.app_name = '' THEN COALESCE( \
+               (SELECT u.id FROM main.ui_events u \
+                WHERE u.frame_id = f.id \
+                  AND u.app_name IS NOT NULL AND u.app_name != '' \
+                ORDER BY u.timestamp DESC, u.id DESC LIMIT 1), \
+               (SELECT u.id FROM main.ui_events u \
+                WHERE u.timestamp <= f.timestamp \
+                  AND u.timestamp > datetime(f.timestamp, '-{IDLE_CAP_SECS} seconds') \
+                  AND u.app_name IS NOT NULL AND u.app_name != '' \
+                ORDER BY u.timestamp DESC, u.id DESC LIMIT 1) \
+             ) ELSE NULL END AS fallback_event_id \
+           FROM frames f \
+           WHERE f.timestamp BETWEEN '{}' AND '{}' \
+         ), resolved_frames AS MATERIALIZED ( \
+           SELECT f.id, f.timestamp, \
+             COALESCE(NULLIF(f.app_name, ''), \
+               (SELECT NULLIF(u.app_name, '') FROM ui_events u WHERE u.id = f.fallback_event_id)) AS app_name, \
+             CASE WHEN f.app_name IS NULL OR f.app_name = '' \
+               THEN (SELECT NULLIF(u.window_title, '') FROM ui_events u WHERE u.id = f.fallback_event_id) \
+               ELSE NULLIF(f.window_name, '') END AS window_name, \
+             CASE WHEN f.app_name IS NULL OR f.app_name = '' \
+               THEN (SELECT NULLIF(u.browser_url, '') FROM ui_events u WHERE u.id = f.fallback_event_id) \
+               ELSE NULLIF(f.browser_url, '') END AS browser_url, \
+             f.focused, f.document_path, \
+             CASE \
+               WHEN f.app_name IS NOT NULL AND f.app_name != '' THEN 'frame' \
+               WHEN f.fallback_event_id IS NOT NULL THEN 'ui_event' \
+               ELSE NULL \
+             END AS attribution_source \
+           FROM frame_fallback f \
+         )",
+        sql_escape(start),
+        sql_escape(end)
+    )
+}
+
+const MAX_KEY_TEXT_FRAMES_PER_CONTEXT: usize = 3;
+const MAX_KEY_TEXT_SAMPLED_FRAMES: usize = 300;
+
+fn key_texts_query(resolved_frames_cte: &str, app_filter_f: &str) -> String {
+    // One representative text per app+window context. Prefer user input
+    // (AXTextArea/AXTextField) over static text, cap at 300 chars to skip
+    // marketing copy walls.
+    // Sample a bounded number of recent frames per (day, app, window) before
+    // joining `elements` so multi-day ranges do not probe millions of
+    // accessibility elements just to return 20 rows.
+    // CROSS JOIN keeps the bounded frame set outermost even without planner
+    // statistics; an ordinary JOIN can scan all historical accessibility text.
+    format!(
+        "{resolved_frames_cte}, context_frames AS ( \
+           SELECT f.id, f.timestamp, f.app_name, f.window_name, \
+             DATE(f.timestamp) AS bucket, \
+             ROW_NUMBER() OVER ( \
+               PARTITION BY DATE(f.timestamp), f.app_name, f.window_name \
+               ORDER BY f.timestamp DESC, f.id DESC \
+             ) AS frame_rn \
+           FROM resolved_frames f \
+           WHERE 1 = 1{app_filter_f} \
+         ), recent_contexts AS ( \
+           SELECT bucket, app_name, window_name, \
+             ROW_NUMBER() OVER ( \
+               PARTITION BY bucket \
+               ORDER BY timestamp DESC, id DESC \
+             ) AS ctx_rn \
+           FROM context_frames \
+           WHERE frame_rn = 1 \
+         ), sampled_frames AS MATERIALIZED ( \
+           SELECT cf.id, cf.timestamp, cf.app_name, cf.window_name, cf.bucket \
+           FROM context_frames cf \
+           JOIN recent_contexts rc \
+             ON rc.bucket = cf.bucket \
+            AND rc.app_name IS cf.app_name \
+            AND rc.window_name IS cf.window_name \
+           WHERE cf.frame_rn <= {MAX_KEY_TEXT_FRAMES_PER_CONTEXT} \
+           ORDER BY rc.ctx_rn ASC, cf.frame_rn ASC, cf.timestamp DESC \
+           LIMIT {MAX_KEY_TEXT_SAMPLED_FRAMES} \
+         ), ranked_contexts AS ( \
+           SELECT e.text, f.app_name, \
+             COALESCE(f.window_name, '') as window_name, \
+             f.timestamp, \
+             f.bucket, \
+             ROW_NUMBER() OVER ( \
+               PARTITION BY f.bucket, f.app_name, f.window_name \
+               ORDER BY \
+                 CASE WHEN e.role IN ('AXTextArea', 'AXTextField') THEN 0 ELSE 1 END, \
+                 LENGTH(e.text) DESC, \
+                 f.timestamp DESC \
+             ) as rn \
+           FROM sampled_frames f \
+           CROSS JOIN elements e ON e.frame_id = f.id \
+           WHERE e.text IS NOT NULL \
+           AND e.source = 'accessibility' \
+           AND LENGTH(e.text) BETWEEN 30 AND 300 \
+           AND e.text NOT LIKE 'http%' \
+           AND e.text NOT LIKE 'cdn.%' \
+         ), balanced AS ( \
+           SELECT text, app_name, window_name, timestamp, bucket, \
+             ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY timestamp DESC) AS bucket_rank \
+           FROM ranked_contexts \
+           WHERE rn = 1 \
+         ) \
+         SELECT text, app_name, window_name, timestamp \
+         FROM balanced \
+         ORDER BY bucket_rank ASC, timestamp ASC \
+         LIMIT 20"
+    )
+}
+
+#[cfg(test)]
+#[path = "activity_summary_key_text_tests.rs"]
+mod key_text_tests;
+
+#[cfg(test)]
+#[path = "activity_summary_hybrid_tests.rs"]
+mod hybrid_tests;
 
 async fn collect_summary_core(
     db: &DatabaseManager,
@@ -413,17 +703,23 @@ async fn collect_summary_core(
         .map(|a| format!(" AND f.app_name = '{}'", sql_escape(a)))
         .unwrap_or_default();
 
-    let apps_query = format!(
-        "WITH raw AS ( \
+    let resolved_frames_cte = resolved_frames_cte(start, end);
+
+    // Resolve frame attribution once, then derive app usage, window usage,
+    // the whole-range active-time total, and attribution coverage from one
+    // shared relation. Keeping these in one statement avoids rebuilding the same
+    // materialized fallback relation in four concurrent queries.
+    let frame_summary_query = format!(
+        "{resolved_frames_cte}, app_raw AS ( \
            SELECT app_name, \
              COUNT(*) AS frame_count, \
              MIN(timestamp) AS first_seen, \
              MAX(timestamp) AS last_seen \
-           FROM frames \
-           WHERE timestamp BETWEEN '{start}' AND '{end}'{app_filter} \
+           FROM resolved_frames \
+           WHERE 1 = 1{app_filter} \
            AND app_name IS NOT NULL AND app_name != '' \
            GROUP BY app_name \
-         ), selected AS ( \
+         ), app_selected AS ( \
            SELECT id, app_name, timestamp AS ts \
            FROM ( \
              SELECT id, app_name, timestamp, focused, \
@@ -431,12 +727,12 @@ async fn collect_summary_core(
                  PARTITION BY timestamp \
                  ORDER BY focused DESC, id DESC \
                ) AS rn \
-             FROM frames \
-             WHERE timestamp BETWEEN '{start}' AND '{end}'{app_filter} \
+             FROM resolved_frames \
+             WHERE 1 = 1{app_filter} \
              AND app_name IS NOT NULL AND app_name != '' \
            ) ranked \
            WHERE rn = 1 \
-         ), allocated AS ( \
+         ), app_allocated AS ( \
            SELECT app_name, \
              CASE \
                WHEN gap_sec > 0 AND gap_sec < {IDLE_CAP_SECS} THEN gap_sec \
@@ -445,33 +741,34 @@ async fn collect_summary_core(
            FROM ( \
              SELECT app_name, ts, \
                (JULIANDAY(LEAD(ts) OVER (ORDER BY ts, id)) - JULIANDAY(ts)) * 86400 AS gap_sec \
-             FROM selected \
+             FROM app_selected \
            ) gaps \
-         ) \
-         SELECT raw.app_name, \
-           raw.frame_count, \
-           COALESCE(ROUND(SUM(allocated.active_sec) / 60.0, 1), 0.0) AS minutes, \
-           raw.first_seen, \
-           raw.last_seen \
-         FROM raw \
-         LEFT JOIN allocated ON allocated.app_name = raw.app_name \
-         GROUP BY raw.app_name \
-         ORDER BY minutes DESC, raw.frame_count DESC, raw.app_name ASC \
-         LIMIT 20"
-    );
-
-    let windows_query = format!(
-        "WITH raw AS ( \
+         ), app_totals AS ( \
+           SELECT app_raw.app_name, \
+             app_raw.frame_count, \
+             COALESCE(ROUND(SUM(app_allocated.active_sec) / 60.0, 1), 0.0) AS minutes, \
+             app_raw.first_seen, \
+             app_raw.last_seen \
+           FROM app_raw \
+           LEFT JOIN app_allocated ON app_allocated.app_name = app_raw.app_name \
+           GROUP BY app_raw.app_name \
+         ), app_ranked AS ( \
+           SELECT app_name, frame_count, minutes, first_seen, last_seen, \
+             ROW_NUMBER() OVER ( \
+               ORDER BY minutes DESC, frame_count DESC, app_name ASC \
+             ) AS row_order \
+           FROM app_totals \
+         ), window_raw AS ( \
            SELECT app_name, \
              COALESCE(window_name, '') AS window_name, \
              COALESCE(MAX(browser_url), '') AS browser_url, \
              COUNT(*) AS frame_count \
-           FROM frames \
-           WHERE timestamp BETWEEN '{start}' AND '{end}'{app_filter} \
+           FROM resolved_frames \
+           WHERE 1 = 1{app_filter} \
            AND app_name IS NOT NULL AND app_name != '' \
            AND window_name IS NOT NULL AND window_name != '' \
            GROUP BY app_name, window_name \
-         ), selected AS ( \
+         ), window_selected AS ( \
            SELECT id, app_name, COALESCE(window_name, '') AS window_name, timestamp AS ts \
            FROM ( \
              SELECT id, app_name, window_name, timestamp, focused, \
@@ -479,13 +776,13 @@ async fn collect_summary_core(
                  PARTITION BY timestamp \
                  ORDER BY focused DESC, id DESC \
                ) AS rn \
-             FROM frames \
-             WHERE timestamp BETWEEN '{start}' AND '{end}'{app_filter} \
+             FROM resolved_frames \
+             WHERE 1 = 1{app_filter} \
              AND app_name IS NOT NULL AND app_name != '' \
              AND window_name IS NOT NULL AND window_name != '' \
            ) ranked \
            WHERE rn = 1 \
-         ), allocated AS ( \
+         ), window_allocated AS ( \
            SELECT app_name, window_name, \
              CASE \
                WHEN gap_sec > 0 AND gap_sec < {IDLE_CAP_SECS} THEN gap_sec \
@@ -494,58 +791,66 @@ async fn collect_summary_core(
            FROM ( \
              SELECT app_name, window_name, ts, \
                (JULIANDAY(LEAD(ts) OVER (ORDER BY ts, id)) - JULIANDAY(ts)) * 86400 AS gap_sec \
-             FROM selected \
+             FROM window_selected \
            ) gaps \
+         ), window_totals AS ( \
+           SELECT window_raw.app_name, \
+             window_raw.window_name, \
+             window_raw.browser_url, \
+             window_raw.frame_count, \
+             COALESCE(ROUND(SUM(window_allocated.active_sec) / 60.0, 1), 0.0) AS minutes \
+           FROM window_raw \
+           LEFT JOIN window_allocated \
+             ON window_allocated.app_name = window_raw.app_name \
+            AND window_allocated.window_name = window_raw.window_name \
+           GROUP BY window_raw.app_name, window_raw.window_name \
+         ), window_ranked AS ( \
+           SELECT app_name, window_name, browser_url, frame_count, minutes, \
+             ROW_NUMBER() OVER ( \
+               ORDER BY minutes DESC, frame_count DESC, app_name ASC, window_name ASC \
+             ) AS row_order \
+           FROM window_totals \
+         ), active_gaps AS ( \
+           SELECT ( \
+             JULIANDAY(LEAD(timestamp) OVER (ORDER BY timestamp, id)) \
+             - JULIANDAY(timestamp) \
+           ) * 86400.0 AS gap_sec \
+           FROM resolved_frames WHERE 1 = 1{app_filter} \
+         ), active_total AS ( \
+           SELECT COALESCE(ROUND(SUM( \
+             CASE WHEN gap_sec > 0 AND gap_sec < {IDLE_CAP_SECS} \
+               THEN gap_sec ELSE 0 END \
+           ) / 60.0, 1), 0.0) AS total_active_minutes \
+           FROM active_gaps \
+         ), attribution_totals AS ( \
+           SELECT COUNT(*) AS total_frames, \
+             COALESCE(SUM(attribution_source = 'frame'), 0) AS native_frames, \
+             COALESCE(SUM(attribution_source = 'ui_event'), 0) AS recovered_frames, \
+             COALESCE(SUM(attribution_source IS NULL), 0) AS unresolved_frames \
+           FROM resolved_frames \
+           WHERE 1 = 1{app_filter} \
          ) \
-         SELECT raw.app_name, \
-           raw.window_name, \
-           raw.browser_url, \
-           raw.frame_count, \
-           COALESCE(ROUND(SUM(allocated.active_sec) / 60.0, 1), 0.0) AS minutes \
-         FROM raw \
-         LEFT JOIN allocated \
-           ON allocated.app_name = raw.app_name \
-          AND allocated.window_name = raw.window_name \
-         GROUP BY raw.app_name, raw.window_name \
-         ORDER BY minutes DESC, raw.frame_count DESC, raw.app_name ASC, raw.window_name ASC \
-         LIMIT 30"
+         SELECT 1 AS section_order, 'app' AS row_kind, row_order, \
+           app_name, '' AS window_name, '' AS browser_url, frame_count, minutes, \
+           first_seen, last_seen, NULL AS total_frames, \
+           NULL AS native_frames, NULL AS recovered_frames, NULL AS unresolved_frames \
+         FROM app_ranked WHERE row_order <= 20 \
+         UNION ALL \
+         SELECT 2, 'window', row_order, app_name, window_name, browser_url, \
+           frame_count, minutes, '', '', NULL, NULL, NULL, NULL \
+         FROM window_ranked WHERE row_order <= 30 \
+         UNION ALL \
+         SELECT 3, 'active', 1, '', '', '', NULL, total_active_minutes, '', '', \
+           NULL, NULL, NULL, NULL \
+         FROM active_total \
+         UNION ALL \
+         SELECT 4, 'attribution', 1, '', '', '', NULL, NULL, '', '', \
+           total_frames, native_frames, recovered_frames, unresolved_frames \
+         FROM attribution_totals \
+         ORDER BY section_order, row_order"
     );
 
-    // One representative text per app+window context. Prefer user input
-    // (AXTextArea/AXTextField) over static text, cap at 300 chars to skip
-    // marketing copy walls.
-    let texts_query = format!(
-        "WITH ranked_contexts AS ( \
-           SELECT e.text, f.app_name, \
-             COALESCE(f.window_name, '') as window_name, \
-             f.timestamp, \
-             DATE(f.timestamp) AS bucket, \
-             ROW_NUMBER() OVER ( \
-               PARTITION BY DATE(f.timestamp), f.app_name, f.window_name \
-               ORDER BY \
-                 CASE WHEN e.role IN ('AXTextArea', 'AXTextField') THEN 0 ELSE 1 END, \
-                 LENGTH(e.text) DESC, \
-                 f.timestamp DESC \
-             ) as rn \
-           FROM elements e \
-           JOIN frames f ON f.id = e.frame_id \
-           WHERE f.timestamp BETWEEN '{start}' AND '{end}'{app_filter_f} \
-           AND e.text IS NOT NULL \
-           AND e.source = 'accessibility' \
-           AND LENGTH(e.text) BETWEEN 30 AND 300 \
-           AND e.text NOT LIKE 'http%' \
-           AND e.text NOT LIKE 'cdn.%' \
-         ), balanced AS ( \
-           SELECT text, app_name, window_name, timestamp, bucket, \
-             ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY timestamp DESC) AS bucket_rank \
-           FROM ranked_contexts \
-           WHERE rn = 1 \
-         ) \
-         SELECT text, app_name, window_name, timestamp \
-         FROM balanced \
-         ORDER BY bucket_rank ASC, timestamp ASC \
-         LIMIT 20"
-    );
+    let texts_query = key_texts_query(&resolved_frames_cte, &app_filter_f);
 
     let audio_speakers_query = format!(
         "SELECT COALESCE(s.name, 'Unknown') as speaker_name, COUNT(*) as segment_count \
@@ -572,75 +877,84 @@ async fn collect_summary_core(
          LIMIT 50"
     );
 
-    // Whole-range active time: the gap from each frame to the next (across all
-    // apps), idle gaps excluded. We return raw epoch-seconds and fold them in
-    // Rust via `active_minutes` so the grand total is deterministic, unit
-    // tested, and never truncated the way top-N `windows` is.
-    let active_ts_query = format!(
-        "SELECT (JULIANDAY(timestamp) - 2440587.5) * 86400.0 AS epoch \
-         FROM frames \
-         WHERE timestamp BETWEEN '{start}' AND '{end}'{app_filter} \
-         AND app_name IS NOT NULL AND app_name != '' \
-         ORDER BY timestamp"
-    );
+    let should_query_texts = query.include_key_texts || query.include_snippets;
+    let texts_future = async {
+        if should_query_texts {
+            db.query_activity_summary_sql(&texts_query).await
+        } else {
+            Ok(Value::Array(Vec::new()))
+        }
+    };
 
     let (
-        apps_result,
-        windows_result,
+        frame_summary_result,
         texts_result,
         audio_speakers_result,
         audio_transcripts_result,
         edited_files_result,
-        active_ts_result,
     ) = tokio::join!(
-        db.query_raw_sql(&apps_query),
-        db.query_raw_sql(&windows_query),
-        db.query_raw_sql(&texts_query),
-        db.query_raw_sql(&audio_speakers_query),
-        db.query_raw_sql(&audio_transcripts_query),
-        db.query_raw_sql(&edited_files_query),
-        db.query_raw_sql(&active_ts_query),
+        db.query_activity_summary_sql(&frame_summary_query),
+        texts_future,
+        db.query_activity_summary_sql(&audio_speakers_query),
+        db.query_activity_summary_sql(&audio_transcripts_query),
+        db.query_activity_summary_sql(&edited_files_query),
     );
 
     let mut apps = Vec::new();
-    let mut total_frames: i64 = 0;
-    if let Ok(rows) = apps_result {
-        if let Some(arr) = rows.as_array() {
-            for row in arr {
-                let frame_count = row.get("frame_count").and_then(|v| v.as_i64()).unwrap_or(0);
-                total_frames += frame_count;
-                apps.push(AppUsage {
-                    name: str_field(row, "app_name"),
-                    frame_count,
-                    minutes: num_field(row, "minutes"),
-                    first_seen: str_field(row, "first_seen"),
-                    last_seen: str_field(row, "last_seen"),
-                });
-            }
-        }
-    } else if let Err(e) = &apps_result {
-        error!("activity summary: apps query failed: {}", e);
-    }
-
     let mut windows = Vec::new();
-    if let Ok(rows) = windows_result {
+    let mut total_active_minutes = 0.0;
+    let mut total_frames = 0;
+    let mut native_frames = 0;
+    let mut recovered_frames = 0;
+    let mut unresolved_frames = 0;
+    if let Ok(rows) = frame_summary_result {
         if let Some(arr) = rows.as_array() {
             for row in arr {
-                let window_name = str_field(row, "window_name");
-                if window_name.is_empty() || window_name.len() < 3 {
-                    continue;
+                match str_field(row, "row_kind").as_str() {
+                    "app" => {
+                        let frame_count = row.get("frame_count").and_then(value_i64).unwrap_or(0);
+                        apps.push(AppUsage {
+                            name: str_field(row, "app_name"),
+                            frame_count,
+                            minutes: num_field(row, "minutes"),
+                            first_seen: str_field(row, "first_seen"),
+                            last_seen: str_field(row, "last_seen"),
+                        });
+                    }
+                    "window" => {
+                        let window_name = str_field(row, "window_name");
+                        if window_name.len() >= 3 {
+                            windows.push(WindowActivity {
+                                app_name: str_field(row, "app_name"),
+                                window_name,
+                                browser_url: str_field(row, "browser_url"),
+                                minutes: num_field(row, "minutes"),
+                                frame_count: row
+                                    .get("frame_count")
+                                    .and_then(value_i64)
+                                    .unwrap_or(0),
+                            });
+                        }
+                    }
+                    "active" => {
+                        total_active_minutes = num_field(row, "minutes");
+                    }
+                    "attribution" => {
+                        total_frames = row.get("total_frames").and_then(value_i64).unwrap_or(0);
+                        native_frames = row.get("native_frames").and_then(value_i64).unwrap_or(0);
+                        recovered_frames =
+                            row.get("recovered_frames").and_then(value_i64).unwrap_or(0);
+                        unresolved_frames = row
+                            .get("unresolved_frames")
+                            .and_then(value_i64)
+                            .unwrap_or(0);
+                    }
+                    _ => {}
                 }
-                windows.push(WindowActivity {
-                    app_name: str_field(row, "app_name"),
-                    window_name,
-                    browser_url: str_field(row, "browser_url"),
-                    minutes: num_field(row, "minutes"),
-                    frame_count: row.get("frame_count").and_then(|v| v.as_i64()).unwrap_or(0),
-                });
             }
         }
-    } else if let Err(e) = &windows_result {
-        error!("activity summary: windows query failed: {}", e);
+    } else if let Err(e) = &frame_summary_result {
+        error!("activity summary: frame summary query failed: {}", e);
     }
 
     let mut key_texts = Vec::new();
@@ -717,22 +1031,11 @@ async fn collect_summary_core(
         error!("activity summary: edited files query failed: {}", e);
     }
 
-    let mut active_epochs: Vec<f64> = Vec::new();
-    if let Ok(rows) = &active_ts_result {
-        if let Some(arr) = rows.as_array() {
-            active_epochs.reserve(arr.len());
-            for row in arr {
-                let epoch = num_field(row, "epoch");
-                if epoch > 0.0 {
-                    active_epochs.push(epoch);
-                }
-            }
-        }
-    } else if let Err(e) = &active_ts_result {
-        error!("activity summary: active timestamps query failed: {}", e);
-    }
-    // Round to 0.1 min, matching the SQL `minutes` columns.
-    let total_active_minutes = (active_minutes(&active_epochs) * 10.0).round() / 10.0;
+    let coverage = if total_frames > 0 {
+        ((native_frames + recovered_frames) as f64 / total_frames as f64 * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
 
     SummaryCore {
         apps,
@@ -745,6 +1048,12 @@ async fn collect_summary_core(
             top_transcriptions,
         },
         total_frames,
+        app_attribution: AppAttributionStatus {
+            native_frames,
+            recovered_frames,
+            unresolved_frames,
+            coverage,
+        },
         total_active_minutes,
     }
 }
@@ -758,21 +1067,39 @@ async fn load_recording_status(
     app_name: Option<&str>,
 ) -> Result<RecordingStatus, String> {
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let app_filter = app_name
-        .map(|a| format!(" AND app_name = '{}'", sql_escape(a)))
-        .unwrap_or_default();
+    // The default recording-health count does not need app attribution. Keep
+    // that common path on the indexed frames table and only pay for recovery
+    // when the caller explicitly filters by a recovered app name.
+    let (frame_cte, frames_in_range_expr) = if let Some(app_name) = app_name {
+        (
+            format!("{} ", resolved_frames_cte(start, end)),
+            format!(
+                "(SELECT COUNT(*) FROM resolved_frames WHERE app_name = '{}')",
+                sql_escape(app_name)
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            format!("(SELECT COUNT(*) FROM frames WHERE timestamp BETWEEN '{start}' AND '{end}')"),
+        )
+    };
 
     let query = format!(
-        "SELECT \
+        "{frame_cte} \
+         SELECT \
          (SELECT MAX(timestamp) FROM frames) AS last_frame_at, \
          (SELECT MAX(timestamp) FROM audio_transcriptions) AS last_audio_at, \
-         (SELECT COUNT(*) FROM frames WHERE timestamp BETWEEN '{start}' AND '{end}'{app_filter}) AS frames_in_range, \
+         {frames_in_range_expr} AS frames_in_range, \
          (SELECT COUNT(*) FROM audio_transcriptions WHERE timestamp BETWEEN '{start}' AND '{end}') AS audio_segments_in_range, \
          (SELECT ROUND((JULIANDAY('{now}') - JULIANDAY(MAX(timestamp))) * 86400) FROM frames) AS seconds_since_last_frame, \
          (SELECT ROUND((JULIANDAY('{now}') - JULIANDAY(MAX(timestamp))) * 86400) FROM audio_transcriptions) AS seconds_since_last_audio"
     );
 
-    let rows = db.query_raw_sql(&query).await.map_err(|e| e.to_string())?;
+    let rows = db
+        .query_activity_summary_sql(&query)
+        .await
+        .map_err(|e| e.to_string())?;
     let row = rows
         .as_array()
         .and_then(|a| a.first())
@@ -869,36 +1196,72 @@ async fn load_snippets(
 
     let audio_query = balanced_audio_query(start, end, &audio_text_filter, audio_limit);
 
-    let screen_candidates: Vec<&KeyText> = key_texts
-        .iter()
-        .filter(|key_text| {
-            let text = key_text.text.trim();
-            text.len() >= 20
-                && !query_text_lower
-                    .as_ref()
-                    .is_some_and(|q| !text.to_lowercase().contains(q))
-        })
-        .collect();
-
     let mut snippets = Vec::new();
-    for index in evenly_spaced_indices(screen_candidates.len(), screen_limit as usize) {
-        let key_text = screen_candidates[index];
-        let text = key_text.text.trim();
+
+    // Parsed app-specific records are substantially denser than raw screen
+    // trees, so prefer them whenever the parser handled this range. Fall back
+    // to the bounded accessibility sample only when parsed produced nothing;
+    // mixing both repeats the same UI in two representations.
+    let parsed_contexts = match db
+        .search_semantic_context(&semantic_context_query(query, screen_limit))
+        .await
+    {
+        Ok(contexts) => contexts,
+        Err(error) => {
+            // Parsed is an enrichment layer. A stale/migrating semantic table
+            // must not suppress the accessibility fallback that already made
+            // this endpoint useful on every supported machine.
+            error!("activity summary: parsed snippets failed: {}", error);
+            Vec::new()
+        }
+    };
+    for context in parsed_contexts {
         push_snippet(
             &mut snippets,
             ActivitySnippet {
-                source: "screen".to_string(),
-                text: truncate_text(text, max_snippet_chars),
-                app_name: Some(key_text.app_name.clone()).filter(|s| !s.is_empty()),
-                window_name: Some(key_text.window_name.clone()).filter(|s| !s.is_empty()),
+                source: "parsed".to_string(),
+                text: truncate_text(&context.render_compact(), max_snippet_chars),
+                app_name: Some(context.app_name).filter(|s| !s.is_empty()),
+                window_name: Some(context.window_name).filter(|s| !s.is_empty()),
                 speaker: None,
-                timestamp: key_text.timestamp.clone(),
+                timestamp: context.timestamp.to_rfc3339(),
             },
         );
     }
 
+    // A parser run can exist yet render no useful text (for example an empty
+    // supported surface). Treat that exactly like no parsed result and retain
+    // the accessibility fallback.
+    if snippets.is_empty() {
+        let screen_candidates: Vec<&KeyText> = key_texts
+            .iter()
+            .filter(|key_text| {
+                let text = key_text.text.trim();
+                text.len() >= 20
+                    && query_text_lower
+                        .as_ref()
+                        .is_none_or(|q| text.to_lowercase().contains(q))
+            })
+            .collect();
+
+        for index in evenly_spaced_indices(screen_candidates.len(), screen_limit as usize) {
+            let key_text = screen_candidates[index];
+            push_snippet(
+                &mut snippets,
+                ActivitySnippet {
+                    source: "screen".to_string(),
+                    text: truncate_text(key_text.text.trim(), max_snippet_chars),
+                    app_name: Some(key_text.app_name.clone()).filter(|s| !s.is_empty()),
+                    window_name: Some(key_text.window_name.clone()).filter(|s| !s.is_empty()),
+                    speaker: None,
+                    timestamp: key_text.timestamp.clone(),
+                },
+            );
+        }
+    }
+
     let audio_rows = db
-        .query_raw_sql(&audio_query)
+        .query_activity_summary_sql(&audio_query)
         .await
         .map_err(|e| e.to_string())?;
     if let Some(rows) = audio_rows.as_array() {
@@ -920,6 +1283,21 @@ async fn load_snippets(
     snippets.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     snippets.truncate(max_snippets as usize);
     Ok(snippets)
+}
+
+fn semantic_context_query(query: &ActivitySummaryQuery, limit: u32) -> SemanticContextQuery {
+    SemanticContextQuery {
+        frame_id: None,
+        q: query.q.clone(),
+        start_time: Some(query.start_time),
+        end_time: Some(query.end_time),
+        app_name: query.app_name.clone(),
+        window_name: None,
+        actor_id: None,
+        limit: limit.clamp(1, 12),
+        offset: 0,
+        order: Order::Descending,
+    }
 }
 
 fn push_snippet(snippets: &mut Vec<ActivitySnippet>, snippet: ActivitySnippet) {
@@ -1143,12 +1521,10 @@ fn value_i64(value: &Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
 }
 
-/// Sum the frame-to-frame gaps (in seconds) that fall under the idle cap and
-/// return the result in minutes. `epochs` must be ascending epoch-seconds.
-/// Gaps >= `IDLE_CAP_SECS` are treated as idle and skipped; non-positive gaps
-/// (duplicate or out-of-order timestamps) are ignored. Pure and deterministic
-/// — this is the canonical definition of "active time" the SQL `minutes`
-/// columns mirror, so the number never comes from an LLM.
+/// Test oracle for the SQL active-time calculation. Sum frame-to-frame gaps
+/// under the idle cap from ascending epoch-seconds and return minutes. Gaps at
+/// or above `IDLE_CAP_SECS` and non-positive gaps are ignored.
+#[cfg(test)]
 fn active_minutes(epochs: &[f64]) -> f64 {
     let cap = IDLE_CAP_SECS as f64;
     let mut secs = 0.0;
@@ -1199,6 +1575,15 @@ mod tests {
         }
     }
 
+    fn empty_attribution() -> AppAttributionStatus {
+        AppAttributionStatus {
+            native_frames: 0,
+            recovered_frames: 0,
+            unresolved_frames: 0,
+            coverage: 0.0,
+        }
+    }
+
     fn empty_summary() -> SummaryCore {
         SummaryCore {
             apps: vec![],
@@ -1211,6 +1596,7 @@ mod tests {
                 top_transcriptions: vec![],
             },
             total_frames: 0,
+            app_attribution: empty_attribution(),
             total_active_minutes: 0.0,
         }
     }
@@ -1227,6 +1613,12 @@ mod tests {
                 top_transcriptions: vec![],
             },
             total_frames: 42,
+            app_attribution: AppAttributionStatus {
+                native_frames: 42,
+                recovered_frames: 0,
+                unresolved_frames: 0,
+                coverage: 1.0,
+            },
             total_active_minutes: 0.0,
         }
     }
@@ -1470,10 +1862,58 @@ mod tests {
             include_memories: true,
             include_snippets: true,
             include_guidance: true,
+            include_parsed_count: false,
+            include_starred: true,
             max_snippets: 8,
             max_snippet_chars: 500,
             max_memories: 5,
         }
+    }
+
+    fn fixed_now() -> DateTime<Utc> {
+        "2026-08-24T20:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn restricted_activity_summary_clamps_partial_ranges_and_empties_old_ranges() {
+        let policy = HistoryAccessPolicy::last_24_hours();
+        let cutoff = fixed_now() - chrono::Duration::hours(24);
+        let mut partial = default_query();
+        partial.start_time = fixed_now() - chrono::Duration::days(7);
+        partial.end_time = fixed_now();
+        assert!(!apply_activity_summary_history_access(
+            &policy,
+            &mut partial,
+            fixed_now(),
+        ));
+        assert_eq!(partial.start_time, cutoff);
+
+        let mut old = default_query();
+        old.start_time = fixed_now() - chrono::Duration::days(7);
+        old.end_time = fixed_now() - chrono::Duration::days(2);
+        assert!(apply_activity_summary_history_access(
+            &policy,
+            &mut old,
+            fixed_now(),
+        ));
+        let empty = empty_activity_summary_response(&old);
+        assert_eq!(empty.total_frames, 0);
+        assert_eq!(empty.total_active_minutes, 0.0);
+        assert_eq!(empty.data_status, "no_capture_in_range");
+    }
+
+    #[test]
+    fn unrestricted_activity_summary_preserves_paid_ranges() {
+        let mut query = default_query();
+        query.start_time = fixed_now() - chrono::Duration::days(7);
+        query.end_time = fixed_now();
+        let original_start = query.start_time;
+        assert!(!apply_activity_summary_history_access(
+            &HistoryAccessPolicy::unrestricted(),
+            &mut query,
+            fixed_now(),
+        ));
+        assert_eq!(query.start_time, original_start);
     }
 
     #[test]
@@ -1575,7 +2015,7 @@ mod db_tests {
     /// A throwaway migrated DB. We use a temp FILE rather than `sqlite::memory:`
     /// because the manager opens a multi-connection pool and each connection to
     /// `:memory:` is a separate database; a file is shared across the pool.
-    async fn fresh_db() -> (DatabaseManager, tempfile::TempDir) {
+    pub(super) async fn fresh_db() -> (DatabaseManager, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("test.db");
         let db = DatabaseManager::new(path.to_str().unwrap(), Default::default())
@@ -1614,9 +2054,28 @@ mod db_tests {
         db.execute_raw_sql_write(&q).await.expect("insert frame");
     }
 
+    async fn add_ui_event(
+        db: &DatabaseManager,
+        ts: &str,
+        app: &str,
+        window: &str,
+        frame_id: Option<i64>,
+    ) {
+        let q = format!(
+            "INSERT INTO ui_events \
+             (timestamp, relative_ms, event_type, app_name, window_title, frame_id) \
+             VALUES ('{}', 0, 'click', '{}', '{}', {})",
+            ts.replace('\'', "''"),
+            app.replace('\'', "''"),
+            window.replace('\'', "''"),
+            frame_id.map_or_else(|| "NULL".to_string(), |id| id.to_string())
+        );
+        db.execute_raw_sql_write(&q).await.expect("insert ui event");
+    }
+
     async fn last_frame_id(db: &DatabaseManager) -> i64 {
         let rows = db
-            .query_raw_sql("SELECT MAX(id) AS id FROM frames")
+            .query_activity_summary_sql("SELECT MAX(id) AS id FROM frames")
             .await
             .expect("select latest frame id");
         rows.as_array()
@@ -1642,6 +2101,8 @@ mod db_tests {
             include_memories: false,
             include_snippets: false,
             include_guidance: false,
+            include_parsed_count: false,
+            include_starred: true,
             max_snippets: 8,
             max_snippet_chars: 500,
             max_memories: 5,
@@ -1799,7 +2260,7 @@ mod db_tests {
     }
 
     #[tokio::test]
-    async fn null_and_empty_app_excluded() {
+    async fn unresolved_frames_count_toward_total_without_becoming_apps() {
         let (db, _d) = fresh_db().await;
         add_frame(&db, &format!("{DAY} 10:00:00"), Some("Arc"), Some("Win")).await;
         add_frame(&db, &format!("{DAY} 10:00:30"), None, Some("Win")).await; // NULL app
@@ -1807,14 +2268,114 @@ mod db_tests {
         add_frame(&db, &format!("{DAY} 10:01:00"), Some("Arc"), Some("Win")).await;
         let (s, e) = full_range();
         let core = collect_summary_core(&db, &query(None), &s, &e).await;
-        // Only Arc frames feed durations: 10:00:00 -> 10:01:00 = 60s = 1.0 min.
         assert_eq!(core.apps.len(), 1, "null/empty app must not become apps");
+        // Every frame contributes to the whole-range active total, but the two
+        // frames with no independent UI-event context remain explicitly
+        // unresolved rather than being silently assigned to Arc.
+        assert_eq!(core.total_frames, 4);
+        assert_eq!(core.app_attribution.native_frames, 2);
+        assert_eq!(core.app_attribution.recovered_frames, 0);
+        assert_eq!(core.app_attribution.unresolved_frames, 2);
+        assert!(near(core.app_attribution.coverage, 0.5));
+        // App duration keeps its established labeled-frame continuity: the
+        // unresolved rows do not invent a second app or interrupt two known
+        // Arc observations.
         assert!(near(app_min(&core, "Arc").unwrap(), 1.0));
         assert!(
             near(core.total_active_minutes, 1.0),
             "got {}",
             core.total_active_minutes
         );
+    }
+
+    #[tokio::test]
+    async fn missing_frame_apps_recover_from_recent_ui_event_context() {
+        let (db, _d) = fresh_db().await;
+        add_ui_event(&db, &format!("{DAY} 10:00:00"), "Arc", "Inbox", None).await;
+        for ts in ["10:00:01", "10:00:21"] {
+            add_frame(&db, &format!("{DAY} {ts}"), None, None).await;
+        }
+        add_ui_event(&db, &format!("{DAY} 10:00:30"), "Code", "main.rs", None).await;
+        for ts in ["10:00:31", "10:00:51"] {
+            add_frame(&db, &format!("{DAY} {ts}"), None, None).await;
+        }
+
+        let (s, e) = full_range();
+        let core = collect_summary_core(&db, &query(None), &s, &e).await;
+
+        assert_eq!(core.total_frames, 4);
+        assert_eq!(core.app_attribution.native_frames, 0);
+        assert_eq!(core.app_attribution.recovered_frames, 4);
+        assert_eq!(core.app_attribution.unresolved_frames, 0);
+        assert!(near(core.app_attribution.coverage, 1.0));
+        assert!(app_min(&core, "Arc").is_some());
+        assert!(app_min(&core, "Code").is_some());
+        assert!(win_min(&core, "Arc", "Inbox").is_some());
+        assert!(win_min(&core, "Code", "main.rs").is_some());
+        assert!(
+            near(core.total_active_minutes, 0.8),
+            "all recovered frames should feed total time, got {}",
+            core.total_active_minutes
+        );
+    }
+
+    #[tokio::test]
+    async fn native_frame_app_wins_over_recent_ui_event() {
+        let (db, _d) = fresh_db().await;
+        add_ui_event(&db, &format!("{DAY} 10:00:00"), "Arc", "Inbox", None).await;
+        add_frame(
+            &db,
+            &format!("{DAY} 10:00:01"),
+            Some("Code"),
+            Some("main.rs"),
+        )
+        .await;
+
+        let (s, e) = full_range();
+        let core = collect_summary_core(&db, &query(None), &s, &e).await;
+
+        assert_eq!(core.app_attribution.native_frames, 1);
+        assert_eq!(core.app_attribution.recovered_frames, 0);
+        assert!(app_min(&core, "Code").is_some());
+        assert!(app_min(&core, "Arc").is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_ui_event_does_not_invent_frame_context() {
+        let (db, _d) = fresh_db().await;
+        add_ui_event(&db, &format!("{DAY} 10:00:00"), "Arc", "Inbox", None).await;
+        // Exactly five minutes old is outside the strict active-time window.
+        add_frame(&db, &format!("{DAY} 10:05:00"), None, None).await;
+
+        let (s, e) = full_range();
+        let core = collect_summary_core(&db, &query(None), &s, &e).await;
+
+        assert_eq!(core.total_frames, 1);
+        assert_eq!(core.app_attribution.recovered_frames, 0);
+        assert_eq!(core.app_attribution.unresolved_frames, 1);
+        assert!(core.apps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn app_filter_matches_recovered_context() {
+        let (db, _d) = fresh_db().await;
+        add_ui_event(&db, &format!("{DAY} 10:00:00"), "Arc", "Inbox", None).await;
+        for ts in ["10:00:01", "10:00:21"] {
+            add_frame(&db, &format!("{DAY} {ts}"), None, None).await;
+        }
+
+        let (s, e) = full_range();
+        let core = collect_summary_core(&db, &query(Some("Arc")), &s, &e).await;
+
+        assert_eq!(core.total_frames, 2);
+        assert_eq!(core.app_attribution.recovered_frames, 2);
+        assert!(core.apps.iter().all(|app| app.name == "Arc"));
+        assert!(near(core.total_active_minutes, 0.3));
+
+        let recording = load_recording_status(&db, &s, &e, Some("Arc"))
+            .await
+            .expect("recording status with recovered app filter");
+        assert_eq!(recording.frames_in_range, 2);
     }
 
     #[tokio::test]
@@ -2095,6 +2656,34 @@ mod db_tests {
             "key_texts missing the accessibility text: {:?}",
             core.key_texts.iter().map(|k| &k.text).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn key_text_query_is_skipped_when_texts_and_snippets_are_disabled() {
+        let (db, _d) = fresh_db().await;
+        add_frame(
+            &db,
+            &format!("{DAY} 10:00:00"),
+            Some("Notes"),
+            Some("Draft"),
+        )
+        .await;
+        db.execute_raw_sql_write(
+            "INSERT INTO elements (frame_id, source, role, text, depth, sort_order) \
+             VALUES (1, 'accessibility', 'AXTextField', \
+             'This text must stay out of the lean activity summary', 0, 0)",
+        )
+        .await
+        .unwrap();
+
+        let mut lean_query = query(None);
+        lean_query.include_key_texts = false;
+        lean_query.include_snippets = false;
+        let (s, e) = full_range();
+        let core = collect_summary_core(&db, &lean_query, &s, &e).await;
+
+        assert!(core.key_texts.is_empty());
+        assert_eq!(core.total_frames, 1);
     }
 
     #[tokio::test]
@@ -2396,7 +2985,7 @@ mod db_tests {
         let (db, _d) = fresh_db().await;
         // Mirrors the WHERE clause shared by the apps / windows / active-ts queries.
         let plan = db
-            .query_raw_sql(
+            .query_activity_summary_sql(
                 "EXPLAIN QUERY PLAN SELECT timestamp FROM frames \
                  WHERE timestamp BETWEEN '2026-05-15T00:00:00Z' AND '2026-05-15T01:00:00Z' \
                  AND app_name IS NOT NULL AND app_name != ''",
@@ -2494,6 +3083,9 @@ mod include_flag_tests {
             timestamp: "2026-06-02T10:00:30Z".to_string(),
         }];
         ActivitySummaryResponse {
+            privacy: None,
+            starred_sessions: None,
+            starred_sessions_has_more: None,
             apps: include_apps.then_some(apps),
             windows: include_windows.then_some(windows),
             key_texts: include_key_texts.then_some(key_texts),
@@ -2504,7 +3096,14 @@ mod include_flag_tests {
                 top_transcriptions: vec![],
             },
             total_frames: 3,
+            app_attribution: AppAttributionStatus {
+                native_frames: 3,
+                recovered_frames: 0,
+                unresolved_frames: 0,
+                coverage: 1.0,
+            },
             total_active_minutes: 1.0,
+            parsed_context_count: None,
             time_range: TimeRange {
                 start: "2026-06-02T10:00:00Z".to_string(),
                 end: "2026-06-02T11:00:00Z".to_string(),
@@ -2538,8 +3137,10 @@ mod include_flag_tests {
         );
         // Stable always-present fields are unaffected.
         assert_eq!(j["total_frames"], 3);
+        assert_eq!(j["app_attribution"]["coverage"], 1.0);
         assert_eq!(j["total_active_minutes"], 1.0);
         assert_eq!(j["data_status"], "ok");
+        assert!(j.get("parsed_context_count").is_none());
     }
 
     /// The headline lean-mode case: `include_key_texts=false` omits the
@@ -2605,6 +3206,7 @@ mod include_flag_tests {
         assert!(q.include_apps);
         assert!(q.include_windows);
         assert!(q.include_key_texts);
+        assert!(!q.include_parsed_count);
     }
 
     /// Each flag is parsed independently from the query string.
@@ -2617,5 +3219,11 @@ mod include_flag_tests {
         assert!(q.include_apps, "include_apps stays default-true");
         assert!(q.include_windows, "include_windows stays default-true");
         assert!(!q.include_key_texts, "include_key_texts honored as false");
+
+        let q = parse_query(
+            "start_time=2026-06-02T10:00:00Z&end_time=2026-06-02T11:00:00Z\
+             &include_parsed_count=true",
+        );
+        assert!(q.include_parsed_count);
     }
 }

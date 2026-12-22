@@ -24,6 +24,7 @@ import path from 'node:path';
 const SIGNING_PASSWORD = 'screenpipe-local-updater-e2e';
 const CARGO_PROFILE    = 'release-local';
 const PORT             = 8765;
+const TAURI_CLI        = ['bun', 'x', '--bun', '@tauri-apps/cli@2.11.2'];
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
 
@@ -76,7 +77,7 @@ function ensureSigning(): void {
   if (!existsSync(PRIVATE_KEY)) {
     console.info('[updater-local] generating dev minisign keypair…');
     const gen = Bun.spawnSync(
-      ['bunx', 'tauri', 'signer', 'generate', '-w', PRIVATE_KEY, '--ci', '--password', SIGNING_PASSWORD],
+      [...TAURI_CLI, 'signer', 'generate', '-w', PRIVATE_KEY, '--ci', '--password', SIGNING_PASSWORD],
       { cwd: APP_ROOT, stdin: 'ignore', stderr: 'inherit', stdout: 'inherit' },
     );
     if (gen.exitCode !== 0) throw new Error('tauri signer generate failed (exit ' + gen.exitCode + ')');
@@ -103,14 +104,42 @@ function cmdSetupKeys(): void {
   console.info('[updater-local] merge:  ', PUBKEY_MERGE);
 }
 
-function cmdBuild(): void {
+function cmdBuild(argv: string[]): void {
+  // Optional overrides for the packaged updater e2e:
+  //   --app-version 9.9.9      bake a different version into the binary via a
+  //                            config merge (old app vs. served update)
+  //   --features a,b           extra cargo features on top of official-build
+  //                            (the packaged test adds `e2e` for its driver)
+  let appVersion: string | undefined;
+  let extraFeatures: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--app-version') appVersion = argv[++i];
+    else if (argv[i] === '--features') extraFeatures = (argv[++i] ?? '').split(',').filter(Boolean);
+  }
+
   const cfgE2e = path.join(APP_ROOT, 'src-tauri', 'tauri.e2e.json');
   const customSigning =
     Boolean(process.env.TAURI_SIGNING_PRIVATE_KEY?.trim()) ||
     Boolean(process.env.TAURI_SIGNING_PRIVATE_KEY_PATH?.trim());
 
+  const features = ['official-build', ...extraFeatures].join(',');
   let env: Record<string, string | undefined> = { ...process.env };
-  let tauriArgs = ['bunx', 'tauri', 'build', '--features', 'official-build', '--config', cfgE2e];
+  let tauriArgs = [...TAURI_CLI, 'build', '--features', features, '--config', cfgE2e];
+
+  if (appVersion) {
+    if (!/^\d+\.\d+\.\d+$/.test(appVersion)) {
+      console.error(`--app-version must be plain semver, got: ${appVersion}`);
+      process.exit(1);
+    }
+    const versionMerge = path.join(SIGNING, `version-merge-${appVersion}.json`);
+    mkdirSync(path.dirname(versionMerge), { recursive: true });
+    writeFileSync(
+      versionMerge,
+      `${JSON.stringify({ $schema: 'https://schema.tauri.app/config/2', version: appVersion }, null, 2)}\n`,
+      'utf8',
+    );
+    tauriArgs = [...tauriArgs, '--config', versionMerge];
+  }
 
   if (!customSigning) {
     ensureSigning();
@@ -265,7 +294,7 @@ async function cmdServe(): Promise<void> {
 const [cmd, ...rest] = process.argv.slice(2);
 
 switch (cmd) {
-  case 'build':            cmdBuild(); break;
+  case 'build':            cmdBuild(rest); break;
   case 'setup-keys':       cmdSetupKeys(); break;
   case 'stage-last':       await cmdStageLast(rest); break;
   case 'prepare-manifest': await cmdPrepareManifest(rest); break;

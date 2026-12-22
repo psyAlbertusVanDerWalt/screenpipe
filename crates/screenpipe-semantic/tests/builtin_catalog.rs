@@ -25,11 +25,16 @@ const EXPECTED_TARGETS: &[&str] = &[
     "codex",
     "cursor",
     "discord",
+    "fastmail",
     "fantastical",
     "gemini_desktop",
     "geminiweb",
     "ghostty",
+    "github",
+    "gitlab",
     "gmail",
+    "hackernews",
+    "hey",
     "iterm2",
     "mail",
     "messages",
@@ -45,22 +50,26 @@ const EXPECTED_TARGETS: &[&str] = &[
     "obsidian",
     "omnifocus",
     "pages",
+    "protonmail",
     "slack",
     "sparkdesktop",
     "sparkmailclassic",
     "superhuman",
     "terminal",
     "textedit",
+    "thunderbird",
     "todoist",
     "toggl",
     "vscode",
     "warp",
     "whatsapp",
     "whatsapp_web",
+    "wikipedia",
     "windowsconsole",
     "windowsterminal",
     "windsurf",
     "xcode",
+    "zed",
 ];
 
 fn identity_for(profile: &screenpipe_semantic::parsers::BuiltinAppProfile) -> AppIdentity {
@@ -83,21 +92,21 @@ fn identity_for(profile: &screenpipe_semantic::parsers::BuiltinAppProfile) -> Ap
 }
 
 #[test]
-fn catalog_exactly_matches_all_51_targets() {
+fn catalog_exactly_matches_all_60_targets() {
     let actual: BTreeSet<_> = builtin_app_profiles()
         .iter()
         .map(|profile| profile.id)
         .collect();
     let expected: BTreeSet<_> = EXPECTED_TARGETS.iter().copied().collect();
-    assert_eq!(builtin_app_profiles().len(), 51);
-    assert_eq!(actual.len(), 51, "profile ids must be unique");
+    assert_eq!(builtin_app_profiles().len(), 60);
+    assert_eq!(actual.len(), 60, "profile ids must be unique");
     assert_eq!(actual, expected);
 }
 
 #[test]
 fn every_profile_has_identity_family_and_bounded_registry_coverage() {
     let registry = builtin_parser_registry().expect("built-in manifests must compile");
-    assert_eq!(registry.len(), 23);
+    assert_eq!(registry.len(), 27);
     for profile in builtin_app_profiles() {
         assert!(!profile.families.is_empty(), "{} has no family", profile.id);
         let unique_families: HashSet<_> = profile.families.iter().copied().collect();
@@ -142,7 +151,11 @@ fn every_profile_has_identity_family_and_bounded_registry_coverage() {
         ));
         assert_eq!(
             plan.parser_ids.len(),
-            profile.families.len() + override_count,
+            if matches!(profile.id, "github" | "gitlab" | "hackernews" | "wikipedia") {
+                1
+            } else {
+                profile.families.len() + override_count
+            },
             "{} matched unexpected parser candidates",
             profile.id
         );
@@ -169,6 +182,39 @@ fn web_variants_match_their_url_without_native_identity() {
             registry.capture_plan(&app).is_some(),
             "{} URL was not matched",
             profile.id
+        );
+    }
+}
+
+#[test]
+fn windows_desktop_executables_select_a_parser() {
+    // Executable names taken from live Windows captures on this machine. A
+    // missing alias means the app matches no parser at all, which is how the
+    // default Windows mail client (`olk.exe`, the "new Outlook") and store
+    // apps hosted behind ApplicationFrameHost went unparsed.
+    let registry = builtin_parser_registry().expect("built-in manifests must compile");
+    for executable in [
+        "olk.exe",
+        "OUTLOOK.EXE",
+        "ms-teams.exe",
+        "Notepad.exe",
+        "WINWORD.EXE",
+        "ToDo.exe",
+        "WindowsTerminal.exe",
+        "ChatGPT.exe",
+        "claude.exe",
+    ] {
+        let app = AppIdentity {
+            platform: Platform::Windows,
+            app_id: None,
+            executable: Some(executable.into()),
+            display_name: executable.into(),
+            version: None,
+            browser_url: None,
+        };
+        assert!(
+            registry.capture_plan(&app).is_some(),
+            "{executable} matched no parser identity"
         );
     }
 }

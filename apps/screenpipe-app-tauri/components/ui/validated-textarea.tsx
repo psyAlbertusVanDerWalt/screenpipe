@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo } from "react";
+import React, { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { Textarea, TextareaProps } from "./textarea";
 import { Label } from "./label";
 import { cn } from "@/lib/utils";
@@ -10,6 +10,8 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "./tooltip";
+import { useGT } from "gt-react";
+
 
 export interface ValidatedTextareaProps extends Omit<TextareaProps, "onChange"> {
   label?: string;
@@ -37,9 +39,29 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
     className,
     ...props
   }, ref) => {
+  const ui = useGT();
     const [value, setValue] = useState(props.value?.toString() || "");
     const [validationResult, setValidationResult] = useState<FieldValidationResult>({ isValid: true });
     const [isTouched, setIsTouched] = useState(false);
+    const innerRef = useRef<HTMLTextAreaElement | null>(null);
+
+    // Sync external value changes into the field, but never while the user
+    // is focused in it: their keystrokes reach the parent through a
+    // debounce, so the prop can briefly lag what they typed.
+    const propValue = props.value?.toString() || "";
+    useEffect(() => {
+      if (document.activeElement === innerRef.current) return;
+      setValue((current) => (current === propValue ? current : propValue));
+    }, [propValue]);
+
+    const setRefs = useCallback(
+      (node: HTMLTextAreaElement | null) => {
+        innerRef.current = node;
+        if (typeof ref === "function") ref(node);
+        else if (ref) ref.current = node;
+      },
+      [ref],
+    );
 
     // Debounced validation function
     const debouncedValidation = useMemo(
@@ -59,7 +81,7 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
       const newValue = e.target.value;
       setValue(newValue);
       setIsTouched(true);
-      
+
       // Immediate validation for basic checks
       if (required && !newValue.trim()) {
         setValidationResult({ isValid: false, error: `${label || "Field"} is required` });
@@ -71,43 +93,43 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
         // Clear immediate errors for debounced validation
         setValidationResult({ isValid: true });
       }
-      
+
       debouncedValidation(newValue);
     }, [required, minLength, maxLength, label, debouncedValidation]);
 
     const getValidationIcon = () => {
       if (!showValidationIcon || !isTouched) return null;
-      
+
       if (!validationResult.isValid) {
         return <AlertCircle className="h-4 w-4 text-destructive" />;
       }
-      
+
       if (validationResult.warning) {
         return <Info className="h-4 w-4 text-warning" />;
       }
-      
+
       if (validation && value) {
         return <CheckCircle2 className="h-4 w-4 text-success" />;
       }
-      
+
       return null;
     };
 
     const getTextareaVariant = () => {
       if (!isTouched) return "";
-      
+
       if (!validationResult.isValid) {
         return "border-destructive focus-visible:ring-destructive";
       }
-      
+
       if (validationResult.warning) {
         return "border-warning focus-visible:ring-warning";
       }
-      
+
       if (validation && value) {
         return "border-success focus-visible:ring-success";
       }
-      
+
       return "";
     };
 
@@ -131,10 +153,10 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
             {required && <span className="text-destructive">*</span>}
           </Label>
         )}
-        
+
         <div className="relative">
           <Textarea
-            ref={ref}
+            ref={setRefs}
             {...props}
             value={value}
             onChange={handleChange}
@@ -146,7 +168,7 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
             )}
             maxLength={maxLength}
           />
-          
+
           {showValidationIcon && (
             <div className="absolute right-3 top-3">
               <TooltipProvider>
@@ -155,14 +177,14 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
                     <div>{getValidationIcon()}</div>
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>{validationResult.error || validationResult.warning || "Valid"}</p>
+                    <p>{validationResult.error || validationResult.warning || ui("Valid")}</p>
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
             </div>
           )}
         </div>
-        
+
         {getMessage() && (
           <p className={cn("text-sm", getMessageColor())}>
             {getMessage()}
@@ -178,4 +200,4 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
   }
 );
 
-ValidatedTextarea.displayName = "ValidatedTextarea"; 
+ValidatedTextarea.displayName = "ValidatedTextarea";

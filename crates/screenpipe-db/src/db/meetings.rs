@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// True when the error is the `idx_meetings_calendar_event_id` uniqueness
+/// violation — i.e. another meeting already owns this calendar event.
+fn is_calendar_event_conflict(e: &SqlxError) -> bool {
+    let msg = e.to_string();
+    // SQLite names a partial unique index on a plain column by that column
+    // ("meetings.calendar_event_id"); expression indexes report the index name
+    // instead. Accept both so this stays correct if the index shape changes.
+    msg.contains("UNIQUE constraint failed")
+        && (msg.contains("meetings.calendar_event_id")
+            || msg.contains("idx_meetings_calendar_event_id"))
+}
+
 impl DatabaseManager {
     // ── Meeting persistence ──────────────────────────────────────────
     //
@@ -20,18 +32,94 @@ impl DatabaseManager {
         title: Option<&str>,
         attendees: Option<&str>,
     ) -> Result<i64, SqlxError> {
-        let mut tx = self.begin_immediate_with_retry().await?;
-        let now = chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
-        let id = sqlx::query(
-            "INSERT INTO meetings (meeting_start, meeting_app, detection_source, title, attendees) VALUES (?1, ?2, ?3, ?4, ?5)",
+        self.insert_meeting_with_calendar(meeting_app, detection_source, title, attendees, None)
+            .await
+    }
+
+    /// Insert a meeting, optionally claiming a calendar event as its identity.
+    ///
+    /// `calendar_event_id` is protected by `idx_meetings_calendar_event_id`, so
+    /// a second meeting cannot claim an event another meeting already owns. On
+    /// that collision the meeting is still created — it simply keeps no
+    /// calendar identity and gets named from its own content instead.
+    pub async fn insert_meeting_with_calendar(
+        &self,
+        meeting_app: &str,
+        detection_source: &str,
+        title: Option<&str>,
+        attendees: Option<&str>,
+        calendar_event_id: Option<&str>,
+    ) -> Result<i64, SqlxError> {
+        self.insert_meeting_with_calendar_at(
+            meeting_app,
+            detection_source,
+            title,
+            attendees,
+            calendar_event_id,
+            chrono::Utc::now(),
         )
-        .bind(&now)
+        .await
+    }
+
+    /// Insert a meeting with an explicit start timestamp in the same immediate
+    /// transaction that creates the row.
+    pub async fn insert_meeting_with_calendar_at(
+        &self,
+        meeting_app: &str,
+        detection_source: &str,
+        title: Option<&str>,
+        attendees: Option<&str>,
+        calendar_event_id: Option<&str>,
+        meeting_start: chrono::DateTime<chrono::Utc>,
+    ) -> Result<i64, SqlxError> {
+        match self
+            .try_insert_meeting(
+                meeting_app,
+                detection_source,
+                title,
+                attendees,
+                calendar_event_id,
+                meeting_start,
+            )
+            .await
+        {
+            Err(e) if calendar_event_id.is_some() && is_calendar_event_conflict(&e) => {
+                // Lost the race to another meeting between the pre-check and
+                // this insert. The event belongs to whoever claimed it first.
+                self.try_insert_meeting(
+                    meeting_app,
+                    detection_source,
+                    None,
+                    None,
+                    None,
+                    meeting_start,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    async fn try_insert_meeting(
+        &self,
+        meeting_app: &str,
+        detection_source: &str,
+        title: Option<&str>,
+        attendees: Option<&str>,
+        calendar_event_id: Option<&str>,
+        meeting_start: chrono::DateTime<chrono::Utc>,
+    ) -> Result<i64, SqlxError> {
+        let mut tx = self.begin_immediate_with_retry().await?;
+        let meeting_start = meeting_start.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let id = sqlx::query(
+            "INSERT INTO meetings (meeting_start, meeting_app, detection_source, title, attendees, calendar_event_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(&meeting_start)
         .bind(meeting_app)
         .bind(detection_source)
         .bind(title)
         .bind(attendees)
+        .bind(calendar_event_id)
         .execute(&mut **tx.conn())
         .await?
         .last_insert_rowid();
@@ -39,25 +127,139 @@ impl DatabaseManager {
         Ok(id)
     }
 
+    /// The meeting that already owns `calendar_event_id`, if any.
+    pub async fn meeting_id_for_calendar_event(
+        &self,
+        calendar_event_id: &str,
+    ) -> Result<Option<i64>, SqlxError> {
+        if calendar_event_id.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_scalar::<_, i64>("SELECT id FROM meetings WHERE calendar_event_id = ?1")
+            .bind(calendar_event_id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// The calendar event this meeting is bound to, if any. The detector reads
+    /// this at a suspected meeting boundary to tell "same scheduled event,
+    /// mic hiccup" apart from "the calendar rolled into the next event".
+    pub async fn meeting_calendar_event_id(
+        &self,
+        meeting_id: i64,
+    ) -> Result<Option<String>, SqlxError> {
+        let key = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT calendar_event_id FROM meetings WHERE id = ?1",
+        )
+        .bind(meeting_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten()
+        .filter(|key| !key.is_empty());
+        Ok(key)
+    }
+
+    /// How the meeting was finalized: one of the `MEETING_END_REASON_*`
+    /// constants, or `None` for an open row / legacy natural end.
+    pub async fn meeting_end_reason(&self, meeting_id: i64) -> Result<Option<String>, SqlxError> {
+        let reason = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT end_reason FROM meetings WHERE id = ?1",
+        )
+        .bind(meeting_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(reason)
+    }
+
+    /// Claim `calendar_event_id` for `meeting_id`. Atomic, and idempotent for
+    /// the owner: returns true when this meeting owns the event afterwards,
+    /// whether this call did the claiming or a previous one did.
+    ///
+    /// Callers treat false as "another meeting owns this, drop the
+    /// calendar-derived fields", so re-claiming your own event must not read
+    /// as a refusal. Returns false only when the event belongs to someone
+    /// else, this meeting already owns a *different* event, or the meeting
+    /// does not exist.
+    pub async fn bind_calendar_event(
+        &self,
+        meeting_id: i64,
+        calendar_event_id: &str,
+    ) -> Result<bool, SqlxError> {
+        if calendar_event_id.is_empty() {
+            return Ok(false);
+        }
+        let mut tx = self.begin_immediate_with_retry().await?;
+        sqlx::query(
+            "UPDATE meetings SET calendar_event_id = ?2 \
+             WHERE id = ?1 \
+               AND (calendar_event_id IS NULL OR calendar_event_id = '') \
+               AND NOT EXISTS ( \
+                     SELECT 1 FROM meetings other \
+                      WHERE other.calendar_event_id = ?2 AND other.id != ?1 \
+               )",
+        )
+        .bind(meeting_id)
+        .bind(calendar_event_id)
+        .execute(&mut **tx.conn())
+        .await?;
+        // Ownership, not "did this statement write a row" — the owner
+        // re-claiming its own event updates nothing and still owns it.
+        let owns = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM meetings WHERE id = ?1 AND calendar_event_id = ?2",
+        )
+        .bind(meeting_id)
+        .bind(calendar_event_id)
+        .fetch_one(&mut **tx.conn())
+        .await?
+            > 0;
+        tx.commit().await?;
+        Ok(owns)
+    }
+
     /// End a meeting and persist the reason it ended. `end_reason` should be
     /// one of the `MEETING_END_REASON_*` constants (or `None` for legacy /
     /// natural grace-timeout ends). The reason drives the auto-merge filter
     /// in [`Self::find_recent_meeting_for_app`] — explicit stops are excluded.
+    /// Returns true only for the transition from open to ended; racing duplicate
+    /// callers receive false even if they upgrade the end reason.
     pub async fn end_meeting(
         &self,
         id: i64,
         meeting_end: &str,
         end_reason: Option<&str>,
-    ) -> Result<(), SqlxError> {
+    ) -> Result<bool, SqlxError> {
         let mut tx = self.begin_immediate_with_retry().await?;
-        sqlx::query("UPDATE meetings SET meeting_end = ?1, end_reason = ?2 WHERE id = ?3")
-            .bind(normalize_timestamp_for_range_query(meeting_end))
-            .bind(end_reason)
-            .bind(id)
-            .execute(&mut **tx.conn())
-            .await?;
+        let newly_ended =
+            sqlx::query_scalar::<_, bool>("SELECT meeting_end IS NULL FROM meetings WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&mut **tx.conn())
+                .await?
+                .unwrap_or(false);
+        // The detector and an explicit stop can race on the same active row.
+        // Preserve the first committed end so duplicate end paths share one
+        // stable generation. An explicit user stop may still upgrade the end
+        // reason when it races an automatic end, and cannot be downgraded by a
+        // later detector delivery. A real resume clears both fields before the
+        // next end, so that later generation can commit normally.
+        sqlx::query(
+            "UPDATE meetings
+             SET meeting_end = COALESCE(meeting_end, ?1),
+                 end_reason = CASE
+                   WHEN end_reason = 'explicit_stop' THEN end_reason
+                   WHEN ?2 = 'explicit_stop' THEN ?2
+                   WHEN meeting_end IS NULL THEN ?2
+                   ELSE end_reason
+                 END
+             WHERE id = ?3",
+        )
+        .bind(normalize_timestamp_for_range_query(meeting_end))
+        .bind(end_reason)
+        .bind(id)
+        .execute(&mut **tx.conn())
+        .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(newly_ended)
     }
 
     /// Collect text typed during a meeting's time interval from ui_events.
@@ -187,12 +389,22 @@ impl DatabaseManager {
         meeting_end: &str,
         append_typed_text: bool,
         end_reason: Option<&str>,
-    ) -> Result<(), SqlxError> {
+    ) -> Result<String, SqlxError> {
         // First end the meeting so the time range is set
-        self.end_meeting(id, meeting_end, end_reason).await?;
+        let newly_ended = self.end_meeting(id, meeting_end, end_reason).await?;
+        // Return the database-owned generation to callers. Competing end paths
+        // may propose different timestamps, but events must carry the exact
+        // first value committed above so scheduler deduplication stays stable.
+        let persisted_end = self
+            .get_meeting_by_id(id)
+            .await?
+            .meeting_end
+            .ok_or(SqlxError::RowNotFound)?;
 
-        if !append_typed_text {
-            return Ok(());
+        // A racing duplicate end may upgrade end_reason above, but must not
+        // append the same typed-text/files suffix to the note a second time.
+        if !newly_ended || !append_typed_text {
+            return Ok(persisted_end);
         }
 
         // Build the auto-injected suffix from the available signals. Each
@@ -208,7 +420,7 @@ impl DatabaseManager {
             sections.push(files);
         }
         if sections.is_empty() {
-            return Ok(());
+            return Ok(persisted_end);
         }
         let suffix = sections.join("\n\n");
 
@@ -236,7 +448,7 @@ impl DatabaseManager {
             tx.commit().await?;
         }
 
-        Ok(())
+        Ok(persisted_end)
     }
 
     /// Reopen a previously-ended meeting (clears both `meeting_end` and
@@ -525,6 +737,37 @@ impl DatabaseManager {
         transcript: &str,
         captured_at: DateTime<Utc>,
     ) -> Result<i64, SqlxError> {
+        self.insert_meeting_transcript_segment_with_identity(
+            meeting_id,
+            provider,
+            model,
+            item_id,
+            device_name,
+            device_type,
+            "legacy",
+            None,
+            speaker_name,
+            transcript,
+            captured_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_meeting_transcript_segment_with_identity(
+        &self,
+        meeting_id: i64,
+        provider: &str,
+        model: Option<&str>,
+        item_id: &str,
+        device_name: &str,
+        device_type: &str,
+        stream_id: &str,
+        session_speaker_id: Option<&str>,
+        speaker_name: Option<&str>,
+        transcript: &str,
+        captured_at: DateTime<Utc>,
+    ) -> Result<i64, SqlxError> {
         let trimmed = transcript.trim();
         if trimmed.is_empty() {
             return Ok(0);
@@ -533,8 +776,8 @@ impl DatabaseManager {
         let mut tx = self.begin_immediate_with_retry().await?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO meeting_transcript_segments \
-             (meeting_id, provider, model, item_id, device_name, device_type, speaker_name, transcript, captured_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (meeting_id, provider, model, item_id, device_name, device_type, stream_id, session_speaker_id, speaker_name, transcript, captured_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(meeting_id)
         .bind(provider)
@@ -542,6 +785,8 @@ impl DatabaseManager {
         .bind(item_id)
         .bind(device_name)
         .bind(device_type)
+        .bind(stream_id)
+        .bind(session_speaker_id)
         .bind(speaker_name)
         .bind(trimmed)
         .bind(captured_at.to_rfc3339())
@@ -773,8 +1018,48 @@ impl DatabaseManager {
         }
 
         let window_ms = (coverage_window_secs * 1000.0) as i64;
-        let mut tx = self.begin_immediate_with_retry().await?;
-        let mut inserted: u64 = 0;
+
+        // Precompute per-chunk max durations from the next chunk on the same
+        // device track (falling back to the typical 30s chunk length) so
+        // estimated `end_time` does not overshoot into the next chunk / past EOF.
+        let mut chunk_bounds_by_id: std::collections::HashMap<i64, f64> =
+            std::collections::HashMap::new();
+        {
+            let mut by_device_prefix: std::collections::HashMap<&str, Vec<(i64, i64)>> =
+                std::collections::HashMap::new();
+            for (id, ts_ms, lower_path) in &chunks {
+                // Prefix up to `)_` identifies `<device> (input|output)`.
+                let prefix = lower_path
+                    .rfind(")_")
+                    .map(|idx| &lower_path[..=idx])
+                    .unwrap_or(lower_path.as_str());
+                by_device_prefix
+                    .entry(prefix)
+                    .or_default()
+                    .push((*ts_ms, *id));
+            }
+            for list in by_device_prefix.values_mut() {
+                list.sort_by_key(|(ts_ms, id)| (*ts_ms, *id));
+                for pair in list.windows(2) {
+                    let span_secs = (pair[1].0 - pair[0].0) as f64 / 1000.0;
+                    if span_secs > 0.0 && span_secs <= 120.0 {
+                        chunk_bounds_by_id.insert(pair[0].1, span_secs);
+                    }
+                }
+            }
+        }
+
+        // Resolve each segment's target chunk and start offset BEFORE opening
+        // the IMMEDIATE write transaction so planning never holds the write lock.
+        struct PlannedMirror<'a> {
+            seg: &'a Seg,
+            chunk_id: i64,
+            device_key: String,
+            start_time: Option<f64>,
+            end_time: Option<f64>,
+        }
+
+        let mut planned: Vec<PlannedMirror<'_>> = Vec::with_capacity(segs.len());
         for s in &segs {
             let seg_ms = s.captured_at.timestamp_millis();
             // Match the SAME physical device's chunk so an input (mic) segment can't
@@ -804,107 +1089,200 @@ impl DatabaseManager {
                     // In-window chunks (false) sort before out-of-window (true); the
                     // nearest wins within each group. So an in-window chunk is always
                     // preferred, but a far same-device chunk still beats dropping.
-                    let dt = (c.1 - seg_ms).abs();
-                    (dt > window_ms, dt)
+                    let dt = seg_ms - c.1;
+                    // Chunk timestamps mark their START. Nearest-by-distance
+                    // picks the next file for the second half of each chunk.
+                    (!(0..=window_ms).contains(&dt), dt.unsigned_abs())
                 });
             let Some(chunk) = pick else {
                 continue;
             };
-            let chunk_id = chunk.0;
+            let start_time = (seg_ms >= chunk.1).then_some((seg_ms - chunk.1) as f64 / 1000.0);
+            planned.push(PlannedMirror {
+                seg: s,
+                chunk_id: chunk.0,
+                device_key,
+                start_time,
+                end_time: None,
+            });
+        }
+
+        // Group start times per (chunk_id, device_key) so each turn's estimated
+        // `end_time` never overlaps the following turn on the same track.
+        let mut starts_by_track: std::collections::HashMap<(i64, String), Vec<f64>> =
+            std::collections::HashMap::new();
+        for item in &planned {
+            if let Some(st) = item.start_time {
+                starts_by_track
+                    .entry((item.chunk_id, item.device_key.clone()))
+                    .or_default()
+                    .push(st);
+            }
+        }
+        for starts in starts_by_track.values_mut() {
+            starts.sort_by(|a, b| a.total_cmp(b));
+        }
+
+        // Compute bounded `end_time` completely outside the write transaction.
+        for item in &mut planned {
+            let Some(st) = item.start_time else {
+                continue;
+            };
+            let starts = starts_by_track
+                .get(&(item.chunk_id, item.device_key.clone()))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            // Check for tied start times on the same track; when two turns share
+            // the exact same millisecond timestamp their ordering is ambiguous,
+            // so leave `end_time` NULL rather than inventing overlapping spans.
+            let first_eq = starts.partition_point(|&t| t < st);
+            let after_eq = starts.partition_point(|&t| t <= st);
+            if after_eq - first_eq > 1 {
+                continue;
+            }
+
+            let words = item.seg.transcript.split_whitespace().count();
+            let non_ws_chars = item
+                .seg
+                .transcript
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count();
+            // Conversational speech averages ~2.5 words/sec for space-delimited
+            // scripts and ~4 chars/sec for unspaced scripts (e.g. CJK/Thai).
+            let estimated = if words <= 1 && non_ws_chars >= 6 {
+                (non_ws_chars as f64 / 4.0).clamp(0.5, 15.0)
+            } else {
+                (words.max(1) as f64 / 2.5).clamp(0.5, 15.0)
+            };
+
+            let mut end = st + estimated;
+            if let Some(&next_st) = starts.get(after_eq) {
+                end = end.min(next_st);
+            }
+            // Cap against known chunk span (or default 30s when inside chunk)
+            // so playback intervals do not run past EOF.
+            let chunk_cap = chunk_bounds_by_id
+                .get(&item.chunk_id)
+                .copied()
+                .or_else(|| (st < 30.0).then_some(30.0));
+            if let Some(cap) = chunk_cap {
+                if cap > st {
+                    end = end.min(cap);
+                }
+            }
+            if end > st {
+                item.end_time = Some(end);
+            }
+        }
+
+        let mut tx = self.begin_immediate_with_retry().await?;
+        let mut inserted: u64 = 0;
+        for item in &planned {
+            let s = item.seg;
             let text_length = s.transcript.len() as i64;
             let res = sqlx::query(
                 "INSERT OR IGNORE INTO audio_transcriptions \
                  (audio_chunk_id, transcription, offset_index, timestamp, transcription_engine, \
                   device, is_input_device, speaker_id, start_time, end_time, text_length) \
-                 VALUES (?1, ?2, 0, ?3, 'live', ?4, ?5, NULL, 0, 0, ?6)",
+                 VALUES (?1, ?2, 0, ?3, 'live', ?4, ?5, NULL, ?7, ?8, ?6)",
             )
-            .bind(chunk_id)
+            .bind(item.chunk_id)
             .bind(&s.transcript)
             .bind(s.captured_at)
             .bind(&s.device_name)
             .bind(s.is_input)
             .bind(text_length)
+            .bind(item.start_time)
+            .bind(item.end_time)
             .execute(&mut **tx.conn())
             .await?;
-            inserted += res.rows_affected();
+            let added = res.rows_affected();
+            inserted += added;
+            // When turns arrive incrementally, Turn 1 was inserted with no
+            // following turn to cap its `end_time`. Once Turn 2 arrives,
+            // tighten Turn 1's `end_time` in place (works on both SQLite and
+            // hybrid bulk storage where the unique index may be replaced).
+            if added == 0 {
+                if let Some(end_time) = item.end_time {
+                    sqlx::query(
+                        "UPDATE audio_transcriptions \
+                         SET end_time = ?1 \
+                         WHERE audio_chunk_id = ?2 \
+                           AND transcription = ?3 \
+                           AND transcription_engine = 'live' \
+                           AND (end_time IS NULL OR end_time > ?1)",
+                    )
+                    .bind(end_time)
+                    .bind(item.chunk_id)
+                    .bind(&s.transcript)
+                    .execute(&mut **tx.conn())
+                    .await?;
+                }
+            }
         }
         tx.commit().await?;
         Ok(inserted)
     }
 
-    /// Give live meeting-transcript segments the SAME global `speaker_id` that the
-    /// engine-agnostic backfill (`backfill_missing_speakers`) resolved on
-    /// `audio_transcriptions` — so the Meeting view shows the cross-meeting, nameable
-    /// identity instead of Deepgram's per-stream "speaker N" label.
-    ///
-    /// For each segment still missing a speaker (and `captured_at >= since`), take the
-    /// `speaker_id` of the nearest already-identified `audio_transcriptions` row within
-    /// `coverage_window_secs`. The mirrored live row shares the segment's exact
-    /// timestamp, so once the chunk backfill stamps it, it matches first. Idempotent —
-    /// only fills NULLs, and the `EXISTS` guard avoids no-op NULL writes. Returns rows
-    /// updated. Cheap: runs on the reconciliation sweep, never the hot path.
+    /// Copy an identity only from this turn's identified live mirror. A nearby
+    /// same-direction row may be a different participant, device, or stream.
+    /// Exact time, text and device are required, and conflicting mirror identities
+    /// leave the provider-local label unresolved. Existing assignments survive.
     pub async fn backfill_meeting_segment_speakers(
         &self,
         since: DateTime<Utc>,
-        coverage_window_secs: f64,
+        _coverage_window_secs: f64,
     ) -> Result<u64, SqlxError> {
-        // One statement instead of fetch-candidates → per-row nearest-lookup →
-        // update-by-id (up to 501 round-trips per pass). The scalar lookup is
-        // correlated to each of the capped candidates, but — critically — its
-        // timestamp predicates leave `at.timestamp` bare. SQLite can therefore
-        // range-scan `idx_audio_transcriptions_timestamp` instead of materializing
-        // candidate × the entire audio history under a BEGIN IMMEDIATE lock.
-        //
-        // Device match preserved: a mic segment (device_type = 'input') only
-        // pulls an input-device speaker, everything else an output-device one;
-        // COALESCE(is_input_device, 1) keeps the old NULL-defaults-to-input
-        // behaviour. Resolved segments drop out of the candidate set, so
-        // steady-state work is just newly-mirrored segments.
-        //
-        // Calculate proximity from rounded epoch milliseconds rather than a
-        // julianday delta. Equal offsets around a timestamp can differ by one
-        // floating-point ULP in julianday(), which would bypass the documented
-        // timestamp/id tie breakers.
+        // Keep each mirror lookup bounded by the timestamp index. Limit eligible
+        // updates, not unresolved candidates: newer unknown turns must not starve
+        // older turns whose exact mirrors have since acquired an identity.
+        // The old proximity window is retained in the API for callers but cannot
+        // widen identity evidence beyond an exact timestamp match.
         const PER_PASS_LIMIT: i64 = 500;
         let mut tx = self.begin_immediate_with_retry().await?;
         let r = sqlx::query(
-            "WITH cand AS ( \
-                 SELECT id, device_type, captured_at \
-                 FROM meeting_transcript_segments \
-                 WHERE speaker_id IS NULL AND julianday(captured_at) >= julianday(?1) \
-                 ORDER BY captured_at DESC LIMIT ?3 \
-             ), \
-             nearest AS ( \
-                 SELECT c.id AS seg_id, at.speaker_id AS sid, \
-                        ROW_NUMBER() OVER ( \
-                            PARTITION BY c.id \
-                            ORDER BY ABS( \
-                                CAST(ROUND(unixepoch(at.timestamp, 'subsec') * 1000.0) AS INTEGER) - \
-                                CAST(ROUND(unixepoch(c.captured_at, 'subsec') * 1000.0) AS INTEGER) \
-                            ), \
-                                     at.timestamp, at.id \
-                        ) AS rn \
-                 FROM cand c \
-                 JOIN audio_transcriptions at INDEXED BY idx_audio_transcriptions_timestamp \
-                   ON at.timestamp >= strftime( \
-                          '%Y-%m-%dT%H:%M:%f+00:00', c.captured_at, printf('-%f seconds', ?2) \
-                      ) \
-                  AND at.timestamp <= strftime( \
-                          '%Y-%m-%dT%H:%M:%f+00:00', c.captured_at, printf('+%f seconds', ?2) \
-                      ) \
-                  AND at.speaker_id IS NOT NULL \
-                  AND COALESCE(at.is_input_device, 1) = \
-                      (CASE WHEN c.device_type = 'input' THEN 1 ELSE 0 END) \
-             ) \
-             UPDATE meeting_transcript_segments SET speaker_id = ( \
-                 SELECT sid FROM nearest \
-                 WHERE nearest.seg_id = meeting_transcript_segments.id AND nearest.rn = 1 \
-             ) \
-             WHERE speaker_id IS NULL \
-               AND id IN (SELECT seg_id FROM nearest WHERE rn = 1)",
+            r#"
+            WITH cand AS (
+                SELECT id, device_name, device_type, captured_at, transcript
+                FROM meeting_transcript_segments
+                WHERE speaker_id IS NULL AND julianday(captured_at) >= julianday(?1)
+                  AND TRIM(transcript) != ''
+            ), matches AS (
+                SELECT c.id AS seg_id, MIN(a.speaker_id) AS sid
+                FROM cand c
+                -- Do not use `INDEXED BY` here: hybrid/privacy connections shadow
+                -- `audio_transcriptions` with a view where SQLite rejects `INDEXED BY`.
+                JOIN audio_transcriptions a
+                  ON a.timestamp >= strftime('%Y-%m-%dT%H:%M:%f+00:00', c.captured_at, printf('-%f seconds', ?2))
+                 AND a.timestamp <= strftime('%Y-%m-%dT%H:%M:%f+00:00', c.captured_at, printf('+%f seconds', ?2))
+                 AND julianday(a.timestamp) = julianday(c.captured_at)
+                 AND a.transcription_engine = 'live'
+                 AND a.transcription = c.transcript
+                 AND a.device = c.device_name
+                 AND a.is_input_device = CASE WHEN c.device_type = 'input' THEN 1 ELSE 0 END
+                 AND a.speaker_id IS NOT NULL
+                WHERE c.device_type IN ('input', 'output')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM meeting_transcript_segments other
+                      WHERE other.id != c.id
+                        AND julianday(other.captured_at) = julianday(c.captured_at)
+                        AND other.device_name = c.device_name AND other.device_type = c.device_type
+                        AND other.transcript = c.transcript
+                  )
+                GROUP BY c.id HAVING COUNT(DISTINCT a.speaker_id) = 1
+                ORDER BY c.captured_at DESC, c.id DESC LIMIT ?3
+            )
+            UPDATE meeting_transcript_segments SET speaker_id = (
+                SELECT sid FROM matches WHERE matches.seg_id = meeting_transcript_segments.id
+            )
+            WHERE speaker_id IS NULL AND id IN (SELECT seg_id FROM matches)
+            "#,
         )
         .bind(since)
-        .bind(coverage_window_secs.max(0.0))
+        // SQLite timestamps are millisecond-rounded; the index envelope must
+        // include the original microsecond value on either side of that rounding.
+        .bind(0.001_f64)
         .bind(PER_PASS_LIMIT)
         .execute(&mut **tx.conn())
         .await?;
@@ -949,7 +1327,7 @@ impl DatabaseManager {
 
         let candidate_rows = sqlx::query(
             "SELECT at.transcription, at.timestamp, at.audio_chunk_id, \
-                    at.is_input_device, ac.file_path \
+                    at.is_input_device, ac.file_path, ac.timestamp AS chunk_timestamp \
              FROM audio_transcriptions at \
              JOIN audio_chunks ac ON ac.id = at.audio_chunk_id \
              WHERE at.transcription_engine = 'live' \
@@ -962,8 +1340,10 @@ impl DatabaseManager {
         .await?;
 
         // (is_input, text) → [(ts_ms, chunk_id, file_path)]
-        let mut candidates: std::collections::HashMap<(bool, String), Vec<(i64, i64, String)>> =
-            std::collections::HashMap::new();
+        let mut candidates: std::collections::HashMap<
+            (bool, String),
+            Vec<(i64, i64, String, Option<f64>)>,
+        > = std::collections::HashMap::new();
         for row in &candidate_rows {
             let (Ok(text), Ok(ts), Ok(chunk_id)) = (
                 row.try_get::<String, _>("transcription"),
@@ -977,7 +1357,16 @@ impl DatabaseManager {
             candidates
                 .entry((is_input, text.trim().to_string()))
                 .or_default()
-                .push((ts.timestamp_millis(), chunk_id, file_path));
+                .push((
+                    ts.timestamp_millis(),
+                    chunk_id,
+                    file_path,
+                    row.try_get::<DateTime<Utc>, _>("chunk_timestamp")
+                        .ok()
+                        .and_then(|start| {
+                            (ts >= start).then_some((ts - start).num_milliseconds() as f64 / 1000.0)
+                        }),
+                ));
         }
 
         for (idx, seg_ms) in unresolved.drain(..) {
@@ -989,16 +1378,33 @@ impl DatabaseManager {
             let Some(matches) = candidates.get(&key) else {
                 continue;
             };
-            if let Some((_, chunk_id, file_path)) = matches
+            if let Some((_, chunk_id, file_path, offset)) = matches
                 .iter()
-                .filter(|(ts, _, _)| (ts - seg_ms).abs() <= WINDOW_MS)
-                .min_by_key(|(ts, _, _)| (ts - seg_ms).abs())
+                .filter(|(ts, _, _, _)| (ts - seg_ms).abs() <= WINDOW_MS)
+                .min_by_key(|(ts, _, _, _)| (ts - seg_ms).abs())
             {
                 seg.audio_chunk_id = Some(*chunk_id);
                 seg.audio_file_path = Some(file_path.clone());
+                seg.audio_start_time_secs = *offset;
             }
         }
         Ok(())
+    }
+
+    /// Fast existence signal for "did anything get transcribed live": counts
+    /// only `meeting_transcript_segments` rows, not the audio_transcriptions
+    /// window join that [`Self::list_meeting_transcript_segments`] performs.
+    pub async fn count_meeting_transcript_segments(
+        &self,
+        meeting_id: i64,
+    ) -> Result<i64, SqlxError> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM meeting_transcript_segments WHERE meeting_id = ?1",
+        )
+        .bind(meeting_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     pub async fn list_meeting_transcript_segments(
@@ -1031,16 +1437,14 @@ impl DatabaseManager {
                     NULL AS audio_transcription_id,
                     NULL AS audio_chunk_id,
                     NULL AS audio_file_path,
+                    NULL AS audio_start_time_secs,
                     mts.speaker_id AS speaker_id,
-                    -- Prefer the resolved global speaker's name; output rows fall
-                    -- back to the free-text Deepgram label until backfilled / if
-                    -- the speaker is unnamed (NULLIF treats '' as "no name yet").
-                    -- Input (mic) rows get NULL instead of the raw label so the
-                    -- client can render "me" until the user assigns someone.
-                    CASE
-                        WHEN mts.device_type = 'input' THEN NULLIF(s.name, '')
-                        ELSE COALESCE(NULLIF(s.name, ''), mts.speaker_name)
-                    END AS speaker_name,
+                    mts.session_speaker_id AS session_speaker_id,
+                    -- Prefer the resolved global speaker's name, then preserve
+                    -- Deepgram's stream-local label until voice backfill gives it
+                    -- a durable identity. A mic is a capture source, not proof
+                    -- that every voice on it belongs to the local user.
+                    COALESCE(NULLIF(s.name, ''), mts.speaker_name) AS speaker_name,
                     mts.transcript,
                     mts.captured_at,
                     mts.created_at
@@ -1064,7 +1468,9 @@ impl DatabaseManager {
                     at.id AS audio_transcription_id,
                     at.audio_chunk_id AS audio_chunk_id,
                     ac.file_path AS audio_file_path,
+                    at.start_time AS audio_start_time_secs,
                     at.speaker_id AS speaker_id,
+                    NULL AS session_speaker_id,
                     s.name AS speaker_name,
                     at.transcription AS transcript,
                     at.timestamp AS captured_at,
@@ -1078,23 +1484,16 @@ impl DatabaseManager {
                   AND TRIM(at.transcription) != ''
                   AND ac.file_path NOT LIKE 'cloud://%'
                   AND (s.id IS NULL OR s.hallucination = 0)
-                  -- Drop background rows already covered by a live segment in the
-                  -- same meeting (within ±15s). Live + background both writing the
-                  -- same audio is by design (live = real-time, background = post-hoc
-                  -- archival via reconciliation), but consumers should see one copy.
-                  -- The window is half a typical chunk; gaps in live coverage stay
-                  -- visible because their background rows won't have a nearby live row.
-                  --
-                  -- The match MUST be scoped to the same direction (input vs
-                  -- output). Input and output are independent captures: when the
-                  -- user is the primary speaker their input live segments are
-                  -- dense, and a direction-agnostic window would suppress every
-                  -- backfilled *output* (other participants') row that merely
-                  -- happens to fall within 15s of the user talking — silently
-                  -- dropping the audience from the transcript.
+                  -- Suppress only matching text from the same capture source.
+                  -- A nearby live fragment does not cover a different sentence
+                  -- recovered from saved audio, even when both use the same mic.
+                  -- Keep richer or differently punctuated ASR results intact:
+                  -- fuzzy matching can erase corrections, numbers and negations.
                   AND NOT EXISTS (
                       SELECT 1 FROM meeting_transcript_segments mts
                       WHERE mts.meeting_id = mw.meeting_id
+                        AND mts.device_name = at.device
+                        AND TRIM(mts.transcript) = TRIM(at.transcription)
                         AND mts.device_type = CASE
                               WHEN COALESCE(at.is_input_device, 1) THEN 'input'
                               ELSE 'output'
@@ -1218,7 +1617,6 @@ impl DatabaseManager {
             return Err(SqlxError::RowNotFound);
         }
         let mut tx = self.begin_immediate_with_retry().await?;
-        let survivor_id = *ids.iter().min().unwrap();
 
         // Fetch every row being merged so we can combine fields, not just
         // span endpoints. Ordered by meeting_start so concatenated notes
@@ -1239,6 +1637,11 @@ impl DatabaseManager {
         if rows.is_empty() {
             return Err(SqlxError::RowNotFound);
         }
+        // Pick the survivor from the rows that actually exist in the DB.
+        // Using `ids.iter().min()` directly would update 0 rows if the lowest
+        // requested id was already deleted, then delete every existing row in
+        // the set and commit the data loss.
+        let survivor_id = rows.iter().map(|r| r.id).min().unwrap();
 
         // Span: min/max across all rows. Missing ends collapse to their start.
         let merged_start: String = rows
@@ -1319,10 +1722,10 @@ impl DatabaseManager {
         .execute(&mut **tx.conn())
         .await?;
 
-        // Delete the non-survivor rows.
-        let losers: Vec<i64> = ids
+        // Delete the non-survivor rows that actually existed in the fetched set.
+        let losers: Vec<i64> = rows
             .iter()
-            .copied()
+            .map(|r| r.id)
             .filter(|&id| id != survivor_id)
             .collect();
         if !losers.is_empty() {
@@ -1417,7 +1820,8 @@ impl DatabaseManager {
     }
 
     /// Find the most recent ended meeting in `app` whose `meeting_end` is
-    /// within `within_secs` and that did NOT end via explicit user stop.
+    /// within `within_secs` and that did NOT end via explicit user stop or a
+    /// detected room change.
     ///
     /// The `end_reason != 'explicit_stop'` filter is the load-bearing piece
     /// of the meeting-merge fix: when a user clicks stop in the meeting note
@@ -1427,6 +1831,10 @@ impl DatabaseManager {
     /// "DUPLICATE: X" sync notifications. The detector loop also tracks
     /// `last_explicit_stop_id` in memory as defense-in-depth, but this SQL
     /// filter is the durable guarantee that survives restarts.
+    ///
+    /// `room_changed` rows are excluded for the same reason: the detector
+    /// closed that row precisely because the user moved to the next call, so
+    /// re-attaching the next call to it would recreate the merge it prevented.
     pub async fn find_recent_meeting_for_app(
         &self,
         app: &str,
@@ -1442,13 +1850,14 @@ impl DatabaseManager {
              WHERE meeting_app = ?1 \
                AND meeting_end IS NOT NULL \
                AND meeting_end >= ?2 \
-               AND (end_reason IS NULL OR end_reason != ?3) \
+               AND (end_reason IS NULL OR end_reason NOT IN (?3, ?4)) \
              ORDER BY meeting_end DESC \
              LIMIT 1",
         )
         .bind(app)
         .bind(&cutoff)
         .bind(MEETING_END_REASON_EXPLICIT_STOP)
+        .bind(MEETING_END_REASON_ROOM_CHANGED)
         .fetch_optional(&self.pool)
         .await?;
         Ok(meeting)

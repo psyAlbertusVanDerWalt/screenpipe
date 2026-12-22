@@ -30,6 +30,9 @@ pub(crate) fn lock(path: &Path) -> io::Result<LockGuard> {
         .create(true)
         .read(true)
         .write(true)
+        // Explicit: a lock file must never be truncated on open. Its contents
+        // are irrelevant, but truncating would race another holder.
+        .truncate(false)
         .open(path)?;
     file.lock()?;
     Ok(LockGuard { file })
@@ -54,7 +57,7 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .tempfile_in(parent)?;
     temporary.write_all(bytes)?;
     temporary.flush()?;
-    temporary.as_file().sync_all()?;
+    screenpipe_fs::sync_all(temporary.as_file())?;
 
     persist_replace(temporary, path)?;
 
@@ -65,7 +68,7 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         // Some external and network filesystems reject directory fsync even
         // after the file replacement succeeded. Keep the state write usable
         // there while taking the stronger durability guarantee when offered.
-        let _ = directory.sync_all();
+        let _ = screenpipe_fs::sync_all(&directory);
     }
 
     Ok(())

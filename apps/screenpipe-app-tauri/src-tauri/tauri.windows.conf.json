@@ -6,7 +6,8 @@
                 "headerImage": "assets/nsis-header.bmp",
                 "sidebarImage": "assets/nsis-sidebar.bmp",
                 "installerIcon": "icons/icon.ico",
-                "installerHooks": "windows/hooks.nsh"
+                "installerHooks": "windows/hooks.nsh",
+                "compression": "zlib"
             }
         },
         "externalBin": [
@@ -21,8 +22,8 @@
             "ffmpeg\\bin\\*.dll": "./",
             "ffmpeg\\lib\\*": "./",
             "onnxruntime*\\lib\\*.dll": "./",
+            "VulkanRT-License.txt": "./",
             "wer\\*.dll": "./",
-            "openblas\\bin\\*.dll": "./",
             "vcredist\\*.dll": "./",
             "assets/*": "./assets/"
         }

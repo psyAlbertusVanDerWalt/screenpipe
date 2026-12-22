@@ -77,6 +77,13 @@ pub async fn push_exports(
     for file in files {
         match push_one(&client, &target, &file, config.max_attempts).await {
             Ok(bytes) => {
+                // Best effort: without a marker the file is simply sent again.
+                if let Err(e) = std::fs::write(uploaded_marker(&file), b"") {
+                    warn!(
+                        "screenpipe-export: could not mark {} uploaded: {e}",
+                        file.display()
+                    );
+                }
                 summary.files_uploaded += 1;
                 summary.bytes_uploaded += bytes;
             }
@@ -212,7 +219,21 @@ fn token_file_path(config: &UploadConfig, data_dir: &Path) -> PathBuf {
     }
 }
 
-/// `*.jsonl` files modified within `since_days`. `0` means everything present.
+/// Written after a successful push. Older than its export file = changed since.
+fn uploaded_marker(path: &Path) -> PathBuf {
+    path.with_extension("jsonl.uploaded")
+}
+
+fn needs_upload(path: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified());
+    match (modified(path), modified(&uploaded_marker(path))) {
+        (Ok(file), Ok(marker)) => file > marker,
+        _ => true,
+    }
+}
+
+/// `*.jsonl` files modified within `since_days`, plus any file, however old,
+/// that never reached the server. `0` means everything present.
 ///
 /// Age is read from the file's mtime rather than its name so that a day file
 /// still being appended to is always eligible, and an old file that was
@@ -235,9 +256,12 @@ fn eligible_files(output_dir: &Path, since_days: u32) -> Vec<PathBuf> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .filter(|path| match cutoff {
             None => true,
-            Some(cutoff) => std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .is_ok_and(|modified| modified >= cutoff),
+            Some(cutoff) => {
+                needs_upload(path)
+                    || std::fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|modified| modified >= cutoff)
+            }
         })
         .collect();
 
@@ -299,6 +323,24 @@ mod tests {
         let files = eligible_files(dir.path(), 0);
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("2026-08-07.jsonl"));
+    }
+
+    #[test]
+    fn unsent_file_stays_eligible_past_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026-08-07.jsonl");
+        fs::write(&path, "{}").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        assert_eq!(eligible_files(dir.path(), 7), vec![path.clone()]);
+        fs::write(uploaded_marker(&path), "").unwrap();
+        assert!(eligible_files(dir.path(), 7).is_empty());
     }
 
     #[test]

@@ -315,7 +315,25 @@ fn browser_app_detection_is_case_insensitive() {
     assert!(is_browser_app("CHROME.EXE"));
     assert!(is_browser_app("Microsoft Edge Helper"));
     assert!(is_browser_app("brave.exe"));
+    assert!(is_browser_app("Dia"));
     assert!(!is_browser_app("Zoom.exe"));
+}
+
+/// Short `BROWSER_NAMES` entries are substrings of ordinary app names, so an
+/// unanchored match reports NVIDIA and Media Player as browsers. A window
+/// classified as a browser has its title and URL run against every meeting
+/// pattern, so a false positive there becomes a false meeting.
+#[test]
+fn browser_app_detection_requires_word_boundaries() {
+    assert!(!is_browser_app("NVIDIA GeForce Experience"));
+    assert!(!is_browser_app("Windows Media Player"));
+    assert!(!is_browser_app("Search"));
+    assert!(!is_browser_app("Diagnostics"));
+
+    assert!(is_browser_app("Dia"));
+    assert!(is_browser_app("Dia Browser"));
+    assert!(is_browser_app("Arc"));
+    assert!(is_browser_app("Arc Browser"));
 }
 
 #[test]
@@ -526,10 +544,12 @@ fn test_calendar_event_keep_alive() {
     let now = Utc::now();
     let rfc = |t: DateTime<Utc>| t.to_rfc3339();
     let ev = |start, end, all_day| CalendarEventSignal {
+        id: "cal-standup".to_string(),
         title: "Standup".to_string(),
         start: rfc(start),
         end: rfc(end),
         attendees: vec![],
+        meeting_url: None,
         is_all_day: all_day,
     };
 
@@ -1063,6 +1083,82 @@ fn test_real_browser_meetings_still_detected() {
         Some("https://www.amazon.com/amrit-meet/dp/B013JLWFDG"),
         Some("meet - App on Amazon Appstore")
     ));
+}
+
+#[test]
+fn test_arc_slack_huddle_titles_detected() {
+    // #6989 — Slack huddles in Arc/Chrome keep the tab at
+    // `app.slack.com/client/...` (never `/huddle`), so the URL pattern can't
+    // fire. The huddle window title is the only signal, and the URL is on
+    // Slack's own host, so the title fallback must apply.
+    //
+    // Huddles list / active huddle window title (captured from a live Arc
+    // frame): "Huddles - leadgen - Slack".
+    assert!(any_profile_matches(
+        Some("https://app.slack.com/client/T0123456/C0123456"),
+        Some("Huddles - leadgen - Slack")
+    ));
+    // URL-less window (Arc exposes no AXDocument) — plain fallback path.
+    assert!(any_profile_matches(None, Some("Huddles - leadgen - Slack")));
+    // Anchored prefix match: pattern "Huddles" + non-alphanumeric separator.
+    assert!(any_profile_matches(
+        Some("https://app.slack.com/client/T0123456/D0123456"),
+        Some("Huddles — My Workspace - Slack")
+    ));
+}
+
+#[test]
+fn test_arc_slack_non_huddle_titles_not_detected() {
+    // Ordinary Slack browsing must NOT start a meeting: the workspace URL is
+    // on Slack's host but the titles carry no huddle marker.
+    assert!(!any_profile_matches(
+        Some("https://app.slack.com/client/T0BBNEEH6Q2/D0BBT87MELU"),
+        Some("Alex N (DM) - 1651 Market Apartments Residents - 1 new item - Slack")
+    ));
+    assert!(!any_profile_matches(
+        Some("https://app.slack.com/client/T0123456/C0123456"),
+        Some("* Threads - leadgen - Slack")
+    ));
+    // #4246 guardrail unchanged: huddle-ish title on a FOREIGN host must not
+    // match even though "Huddles" would anchor-match the title.
+    assert!(!any_profile_matches(
+        Some("https://www.amazon.com/dp/B0123456"),
+        Some("Huddles - leadgen - Slack")
+    ));
+    // Substring anchoring: "Huddlesworth" must not match (next char is alnum).
+    assert!(!any_profile_matches(
+        Some("https://app.slack.com/client/T0123456/C0123456"),
+        Some("Huddlesworth notes - Slack")
+    ));
+}
+
+#[test]
+fn slack_title_fallback_checks_the_parsed_host() {
+    for url in [
+        "https://example.org/app.slack.com/client/T123/C456",
+        "https://app.slack.com@example.org/client/T123/C456",
+        "https://app.slack.com.example.org/client/T123/C456",
+        "https://notapp.slack.com/client/T123/C456",
+        "https://example.org/?next=https://app.slack.com/client/T123/C456",
+        "https://example.org/#app.slack.com/client/T123/C456",
+        "file:///app.slack.com/client/T123/C456",
+        "not a URL app.slack.com/client/T123/C456",
+    ] {
+        assert!(
+            !any_profile_matches(Some(url), Some("Huddles - workspace - Slack")),
+            "foreign or invalid URL must not enable the title fallback: {url}"
+        );
+    }
+    for url in [
+        "https://app.slack.com/client/T123/C456",
+        "https://APP.SLACK.COM:443/client/T123/C456?view=huddles#top",
+        "https://sub.app.slack.com/client/T123/C456",
+    ] {
+        assert!(any_profile_matches(
+            Some(url),
+            Some("Huddles - workspace - Slack")
+        ));
+    }
 }
 
 // ── State machine tests ────────────────────────────────────────────
@@ -2846,6 +2942,174 @@ fn ax_window_title_fallback_requires_meeting_code() {
 }
 
 #[test]
+fn windows_title_sweep_ignores_meet_end_and_landing_pages() {
+    // Windows has no per-tab URL, so the anchored `Meet` title pattern is the
+    // only thing this sweep can key on. Chrome titles the post-call ("You left
+    // the meeting") page and the Meet landing page identically — `Meet - Google
+    // Chrome` — so ungated they became meeting candidates. A browser candidate
+    // skips the call-signal check in the audio-process detector, so a Chrome mic
+    // session that outlived the call was then enough to start a phantom meeting
+    // the moment the user hit the end page.
+    let profiles = load_detection_profiles();
+    let meet = google_meet_profile(&profiles);
+
+    let non_call_titles = [
+        // Post-call "You left the meeting" page and the landing page.
+        "Meet - Google Chrome",
+        "Meet - Google Chrome — Personal",
+        "Meet and Microsoft\u{200B}Edge",
+        // Ordinary pages that merely start with the anchor.
+        "Meet the Team | Acme - Google Chrome",
+        "Meet Kevin - YouTube - Google Chrome",
+        "Meet: quarterly planning - Google Chrome",
+    ];
+    for title in &non_call_titles {
+        assert_eq!(
+            windows_browser_title_match(title, meet),
+            None,
+            "non-call window title {:?} must NOT become a Meet candidate",
+            title
+        );
+    }
+}
+
+#[test]
+fn windows_title_sweep_still_matches_real_meet_windows() {
+    let profiles = load_detection_profiles();
+    let meet = google_meet_profile(&profiles);
+
+    // Chrome/Edge Meet pop-out: anchored title + standalone meeting code.
+    for title in &[
+        "Meet - abc-defg-hij - Google Chrome",
+        "Meet – abc-defg-hij",
+        "Meet - abc-defg-hij and 3 more pages - Personal - Microsoft\u{200B} Edge",
+    ] {
+        assert_eq!(
+            windows_browser_title_match(title, meet),
+            Some(WindowsTitleMatch::AnchoredTitle),
+            "live Meet pop-out {:?} must still match",
+            title
+        );
+    }
+
+    // A verbatim domain in the title still wins on the URL-pattern path, with
+    // or without a meeting code — this branch is unchanged by the code gate.
+    for title in &[
+        "meet.google.com/abc-defg-hij - Google Chrome",
+        "meet.google.com - Google Chrome",
+    ] {
+        assert_eq!(
+            windows_browser_title_match(title, meet),
+            Some(WindowsTitleMatch::UrlPattern),
+            "verbatim Meet domain in title {:?} must still match",
+            title
+        );
+    }
+}
+
+#[test]
+fn windows_title_sweep_ignores_calendar_named_calls_as_before() {
+    // Real in-call Chrome titles are the calendar event name, which never
+    // started with the `Meet` anchor and so never matched this sweep. The code
+    // gate does not change that: those calls are detected via DB frame evidence
+    // (`browser_window_matches_meeting`) and the UIA call-signal scan, both
+    // untouched here. Asserted so a future widening of the anchor is a
+    // deliberate, visible change.
+    let profiles = load_detection_profiles();
+    let meet = google_meet_profile(&profiles);
+
+    for title in &[
+        "Weekly Reflections (time change) - Google Chrome",
+        "Screenpipe troubleshooting with Rajat - Google Chrome",
+        "apd-yzrk-jxn - Google Chrome",
+    ] {
+        assert_eq!(
+            windows_browser_title_match(title, meet),
+            None,
+            "calendar-named / bare-code title {:?} is out of scope for this sweep",
+            title
+        );
+    }
+}
+
+#[tokio::test]
+async fn database_free_ui_scan_lifecycle_and_detector_output_keepalive() {
+    use screenpipe_audio::{core::device::DeviceType, meeting_detector::MeetingDetector};
+
+    let detector = Arc::new(MeetingDetector::new());
+    let detector_opt = Some(detector.clone());
+    let in_meeting_flag = AtomicBool::new(false);
+    let manual_meeting = tokio::sync::RwLock::new(None);
+    let mut next_ephemeral_id = -2;
+    let mut flap_count = 0;
+
+    let mut state = MeetingState::Active {
+        meeting_id: -1,
+        app: "Zoom".to_string(),
+        started_at: Utc::now(),
+        last_seen: Instant::now(),
+        is_browser: false,
+    };
+    apply_state_action_with_optional_db(
+        StateAction::StartMeeting {
+            app: "Zoom".to_string(),
+        },
+        None,
+        &mut next_ephemeral_id,
+        &manual_meeting,
+        &mut state,
+        &mut flap_count,
+        None,
+        &[],
+        &[],
+        false,
+    )
+    .await;
+    sync_meeting_flag(true, &in_meeting_flag, &detector_opt);
+    assert!(matches!(state, MeetingState::Active { meeting_id: -2, .. }));
+    assert!(detector.is_in_meeting());
+
+    // Output chunk + voice activity on MeetingDetector keeps Ending alive without SQLite.
+    let ending_state = MeetingState::Ending {
+        meeting_id: -2,
+        app: "Zoom".to_string(),
+        started_at: Utc::now(),
+        since: Instant::now() - Duration::from_secs(5),
+        is_browser: false,
+        controls_seen_in_ending: 0,
+    };
+    let (has_output_before, keep_alive_before) =
+        ending_keepalive_with_optional_db(None, &detector_opt, &ending_state, &[]).await;
+    assert!(!has_output_before);
+    assert!(!keep_alive_before);
+
+    detector.on_audio_chunk(&DeviceType::Output);
+    detector.on_audio_activity(&DeviceType::Output, true);
+    let (has_output_after, keep_alive_after) =
+        ending_keepalive_with_optional_db(None, &detector_opt, &ending_state, &[]).await;
+    assert!(has_output_after);
+    assert!(keep_alive_after);
+
+    // Explicit auto-end without SQLite clears active state and detector flag.
+    let mut interval = ACTIVE_SCAN_INTERVAL;
+    handle_auto_end_request_with_optional_db(
+        MeetingAutoEndRequest {
+            meeting_id: -2,
+            reason: Some("inactivity".into()),
+        },
+        None,
+        &manual_meeting,
+        &mut state,
+        &mut interval,
+        &in_meeting_flag,
+        &detector_opt,
+    )
+    .await;
+    assert!(matches!(state, MeetingState::Idle));
+    assert!(!detector.is_in_meeting());
+}
+
+#[test]
 fn title_contains_meeting_code_requires_standalone_lowercase_token() {
     // Real pop-out shapes.
     assert!(title_contains_meeting_code("Meet – abc-defg-hij"));
@@ -3035,4 +3299,45 @@ fn test_check_signal_match_role_with_name_matches_windows_button() {
         None,
         None,
     ));
+}
+
+#[tokio::test]
+async fn blocked_scan_releases_the_loop_and_is_not_started_twice() {
+    let scan = BoundedScan::new("test scan");
+    let limit = Duration::from_millis(50);
+    let (window_answers, blocked) = std::sync::mpsc::channel::<()>();
+
+    // The window never answers, yet the caller gets control back.
+    assert_eq!(scan.run(limit, move || blocked.recv().is_ok()).await, None);
+
+    // No second scan starts while the first still holds its thread.
+    let started = Arc::new(AtomicBool::new(false));
+    let flag = started.clone();
+    let second = scan.run(limit, move || flag.swap(true, Ordering::SeqCst));
+    assert_eq!(second.await, None);
+    assert!(!started.load(Ordering::SeqCst));
+
+    // Scanning resumes by itself once the blocked call returns.
+    window_answers.send(()).unwrap();
+    let resumed = async {
+        loop {
+            if let Some(result) = scan.run(limit, || 7).await {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), resumed).await,
+        Ok(7)
+    );
+}
+
+#[tokio::test]
+async fn panicking_scan_does_not_stop_later_scans() {
+    let scan = BoundedScan::new("test scan");
+    let limit = Duration::from_secs(10);
+    let panicked = scan.run(limit, || -> u8 { panic!("scan failed") });
+    assert_eq!(panicked.await, None);
+    assert_eq!(scan.run(limit, || 7).await, Some(7));
 }

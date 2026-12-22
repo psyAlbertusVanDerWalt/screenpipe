@@ -9,15 +9,20 @@
 //! 1. Receives a screenshot from the caller when image capture is enabled
 //! 2. Walks the accessibility tree (in parallel)
 //! 3. Writes the JPEG snapshot to disk
-//! 4. Inserts a frame with accessibility text + snapshot path into the DB
+//! 4. Appends raw artifacts to the configured ledger, then optionally indexes the frame
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use image::{DynamicImage, GenericImageView};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use screenpipe_a11y::tree::{create_tree_walker, TreeSnapshot, TreeWalkerConfig};
-use screenpipe_core::pii_removal::remove_pii;
+use screenpipe_a11y::tree::{
+    create_tree_walker, TreeSnapshot, TreeWalkerConfig, TreeWalkerPlatform,
+};
+use screenpipe_core::{
+    pii_removal::{redact_ocr_entries, PiiRemovalScope},
+    raw_capture_ledger, raw_capture_metrics as metrics,
+};
 use screenpipe_db::DatabaseManager;
 use screenpipe_screen::snapshot_writer::SnapshotWriter;
 use screenpipe_screen::text_regions::{
@@ -26,11 +31,11 @@ use screenpipe_screen::text_regions::{
 use screenpipe_screen::OcrGateDecision;
 
 use crate::ocr_gate::{OcrDecision, OcrGate};
+#[cfg(target_os = "windows")]
+use std::cell::RefCell;
 use std::sync::Arc;
-#[cfg(not(target_os = "windows"))]
 use std::sync::OnceLock;
 use std::time::Instant;
-#[cfg(not(target_os = "windows"))]
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
@@ -50,10 +55,28 @@ fn strip_gutter_noise(text: &str) -> String {
 
 /// Limits concurrent OCR tasks to avoid CPU spikes when multiple monitors
 /// trigger capture simultaneously.
-#[cfg(not(target_os = "windows"))]
+///
+/// Process-global and shared with on-demand OCR (`POST /frames/{id}/text`),
+/// which search uses to verify that a hit is actually visible in the
+/// screenshot. Without a shared gate the two producers each enforce their own
+/// limit and still add up: capture stays at one job while a burst of search
+/// verifications runs alongside it. Sharing one permit makes capture immune to
+/// search load.
+///
+/// Defined on every platform, but capture only acquires it off Windows:
+/// `perform_ocr_windows` already serializes every caller through its own
+/// global permit, so a second gate around capture would be redundant. Windows
+/// is therefore bounded either way — this semaphore is the equivalent gate for
+/// the Apple and Tesseract paths, which have no such internal limit.
 static OCR_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
-#[cfg(not(target_os = "windows"))]
-fn ocr_semaphore() -> &'static Semaphore {
+
+/// The shared OCR permit. Hold it across the *whole* expensive span (frame
+/// extraction plus OCR), and — for the blocking-pool paths — move the permit
+/// into the blocking closure so it is released when OCR truly finishes rather
+/// than when the caller stops waiting. A client that aborts its request drops
+/// the handler future, but the blocking task keeps running; releasing on drop
+/// would hand the slot away while the CPU is still busy.
+pub fn ocr_semaphore() -> &'static Semaphore {
     OCR_SEMAPHORE.get_or_init(|| Semaphore::new(1))
 }
 
@@ -111,9 +134,22 @@ fn clamp_window_crop(b: FocusedWindowBounds, frame_w: u32, frame_h: u32) -> Opti
     })
 }
 
+/// Mark a retained AX observation as detached from screenshot pixels in place.
+/// This is intentionally allocation-free because focus races occur on the
+/// capture hot path.
+pub fn detach_tree_from_pixels(snapshot: &mut TreeSnapshot) {
+    for node in snapshot
+        .nodes
+        .iter_mut()
+        .chain(snapshot.semantic_nodes.iter_mut())
+    {
+        node.on_screen = Some(false);
+    }
+}
+
 /// Context for a paired capture operation — replaces positional arguments.
-pub struct CaptureContext<'a> {
-    pub db: &'a DatabaseManager,
+pub struct CaptureContextWithDb<'a, Db> {
+    pub db: Db,
     pub snapshot_writer: &'a SnapshotWriter,
     pub image: Arc<DynamicImage>,
     pub captured_at: DateTime<Utc>,
@@ -128,7 +164,7 @@ pub struct CaptureContext<'a> {
     pub document_path: Option<&'a str>,
     pub focused: bool,
     pub capture_trigger: &'a str,
-    pub use_pii_removal: bool,
+    pub pii_removal_scope: PiiRemovalScope,
     /// Languages for OCR recognition.
     pub languages: Vec<screenpipe_core::Language>,
     /// When Some, this frame references another frame's elements (dedup).
@@ -143,14 +179,18 @@ pub struct CaptureContext<'a> {
     /// meeting apps/URLs get no special OCR treatment at all.
     pub in_meeting: bool,
     /// Whether the captured monitor is the one hosting the focused window.
-    /// App/window metadata comes from the globally focused window, so on a
-    /// multi-monitor setup a second monitor's frames inherit the meeting
-    /// app's name while showing unrelated pixels — the meeting OCR gate
-    /// must not fingerprint-gate those (#5054 review). Callers without
-    /// per-monitor focus knowledge should pass `true` (single-monitor and
-    /// unknown-focus cases behave like the focused monitor, matching the
-    /// focus controller's own all-Active fallback).
+    /// This is a capture-source boundary: only that monitor may pair its
+    /// screenshot with the globally focused accessibility tree and focused
+    /// app/window identity or extract/reuse OCR text. Other and unknown-focus
+    /// monitors retain permitted screenshots without text. Callers must confirm
+    /// focused-window ownership at the capture boundary, never infer it from
+    /// scheduling state or the number of monitors.
     pub monitor_hosts_focus: bool,
+    /// Whether the focused accessibility snapshot was collected under the
+    /// same stable process identity as these pixels. When false, the AX data
+    /// is still persisted, but it cannot supply pixel text, bounds, identity,
+    /// dedup, or element references for this screenshot.
+    pub ax_screenshot_coherent: bool,
     /// Screen bounds of the focused window in this frame's pixel space, when
     /// the platform exposes them (macOS AX frame, Windows GetWindowRect).
     /// While meeting-gated, the text-region detect and any escalated OCR are
@@ -164,11 +204,17 @@ pub struct CaptureContext<'a> {
     pub focused_window_bounds: Option<FocusedWindowBounds>,
 }
 
+pub type CaptureContext<'a> = CaptureContextWithDb<'a, &'a DatabaseManager>;
+pub type OptionalDbCaptureContext<'a> = CaptureContextWithDb<'a, Option<&'a DatabaseManager>>;
+
 /// Result of a paired capture operation.
 #[derive(Debug)]
 pub struct PairedCaptureResult {
     /// Database frame ID
     pub frame_id: i64,
+    /// Matches the stored focus flag. Only these frames may anchor focused UI
+    /// events; screenshot-only background frames must not inherit event text.
+    pub focused: bool,
     /// Path to the JPEG snapshot on disk
     pub snapshot_path: String,
     /// Accessibility text (if available)
@@ -189,6 +235,9 @@ pub struct PairedCaptureResult {
     /// True when OCR ran but produced (near-)empty text — an OCR-quality
     /// failure proxy. False when OCR didn't run or returned usable text.
     pub ocr_was_empty: bool,
+    /// True only when this capture reused the live OCR gate's cached payload.
+    /// A gate skip with no detected text is not a cache hit.
+    pub ocr_cache_hit: bool,
     /// How the OCR gate resolved this capture — `Some` only when an OCR
     /// trigger fired AND a gate was wired (the engine loop).
     /// The capture loop feeds this to
@@ -221,28 +270,290 @@ pub async fn paired_capture(
     tree_snapshot: Option<&TreeSnapshot>,
     ocr_gate: Option<&mut OcrGate>,
 ) -> Result<PairedCaptureResult> {
-    let start = Instant::now();
+    paired_capture_with_snapshot(ctx, tree_snapshot, ocr_gate, false, None).await
+}
 
-    // Write JPEG snapshot to disk — skipped when screenshot_disabled (AudioPaused / FullPause).
-    // The accessibility tree walk still runs so metadata rows keep timestamp,
-    // app_name, window_name, and full_text for search/timeline queries.
-    let snapshot_path_str = if ctx.screenshot_disabled {
-        debug!(
-            "paired_capture: screenshot skipped (screenshot_disabled, trigger={})",
-            ctx.capture_trigger
-        );
-        String::new()
+/// Save an authorized screenshot while expensive text extraction is deferred.
+/// Never reuse accessibility or OCR text from an earlier image. The normal
+/// capture path can resume extraction on the next admitted walk.
+pub async fn paired_capture_deferred(ctx: &CaptureContext<'_>) -> Result<PairedCaptureResult> {
+    paired_capture_with_snapshot(ctx, None, None, true, None).await
+}
+
+pub async fn paired_capture_with_snapshot(
+    ctx: &CaptureContext<'_>,
+    tree_snapshot: Option<&TreeSnapshot>,
+    ocr_gate: Option<&mut OcrGate>,
+    defer_text_extraction: bool,
+    snapshot_image: Option<&DynamicImage>,
+) -> Result<PairedCaptureResult> {
+    match paired_capture_impl(
+        ctx,
+        tree_snapshot,
+        ocr_gate,
+        defer_text_extraction,
+        snapshot_image,
+    )
+    .await?
+    {
+        PairedCaptureOutcome::Indexed(result) => Ok(result),
+        _ => unreachable!("database-backed capture always indexes a frame"),
+    }
+}
+
+/// Persistence outcome without inventing a database frame ID in raw-only mode.
+#[derive(Debug)]
+pub enum PairedCaptureOutcome {
+    Indexed(PairedCaptureResult),
+    Raw {
+        duration_ms: u64,
+        /// Native pixel observation time, only after the JPEG reached the ledger.
+        screenshot_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    Skipped,
+}
+
+pub async fn paired_capture_with_optional_db(
+    ctx: &OptionalDbCaptureContext<'_>,
+    tree_snapshot: Option<&TreeSnapshot>,
+    ocr_gate: Option<&mut OcrGate>,
+    defer_text_extraction: bool,
+    snapshot_image: Option<&DynamicImage>,
+) -> Result<PairedCaptureOutcome> {
+    paired_capture_impl(
+        ctx,
+        tree_snapshot,
+        ocr_gate,
+        defer_text_extraction,
+        snapshot_image,
+    )
+    .await
+}
+
+async fn paired_capture_impl<'a, Db>(
+    ctx: &CaptureContextWithDb<'a, Db>,
+    tree_snapshot: Option<&TreeSnapshot>,
+    ocr_gate: Option<&mut OcrGate>,
+    defer_text_extraction: bool,
+    snapshot_image: Option<&DynamicImage>,
+) -> Result<PairedCaptureOutcome>
+where
+    Db: Copy + Into<Option<&'a DatabaseManager>>,
+{
+    let start = Instant::now();
+    let db = ctx.db.into();
+
+    // AX and focused-window identity describe one global focused window, not
+    // every monitor captured alongside it. Keep them inseparable from focus
+    // ownership so callers cannot attach the focused app's tree or identity
+    // to unrelated pixels from another monitor.
+    let tree_snapshot = tree_snapshot.filter(|_| ctx.monitor_hosts_focus);
+    // A caller detecting an app switch marks the retained AX observation
+    // off-screen in place. Reusing the existing visibility bit keeps visual
+    // search from projecting those bounds onto unrelated pixels without a
+    // second allocation-heavy shadow copy of the tree.
+    debug_assert!(
+        ctx.ax_screenshot_coherent
+            || tree_snapshot.is_none_or(|snapshot| {
+                snapshot
+                    .nodes
+                    .iter()
+                    .chain(snapshot.semantic_nodes.iter())
+                    .all(|node| node.on_screen == Some(false))
+            })
+    );
+    let stored_tree_snapshot = tree_snapshot;
+    let pixel_tree_snapshot = tree_snapshot.filter(|_| ctx.ax_screenshot_coherent);
+    let (app_name, window_name, browser_url, document_path) = if ctx.monitor_hosts_focus {
+        (
+            ctx.app_name,
+            ctx.window_name,
+            ctx.browser_url,
+            ctx.document_path,
+        )
     } else {
-        let snapshot_path =
-            ctx.snapshot_writer
-                .write(&ctx.image, ctx.captured_at, ctx.monitor_id)?;
-        debug!(
-            "paired_capture: snapshot written in {:?} (trigger={})",
-            start.elapsed(),
-            ctx.capture_trigger
-        );
-        snapshot_path.to_string_lossy().to_string()
+        (None, None, None, None)
     };
+
+    let ledger_enabled = raw_capture_ledger::is_enabled();
+    let admitted_image = snapshot_image.unwrap_or(&ctx.image);
+    let jpeg = if ledger_enabled && !ctx.screenshot_disabled {
+        ctx.snapshot_writer
+            .encode_jpeg(admitted_image)
+            .map(|bytes| Some(Arc::new(bytes)))
+    } else {
+        Ok(None)
+    };
+    let ledger_jpeg = jpeg.as_ref().ok().and_then(|bytes| bytes.clone());
+    // Start the ledger write from the admitted bytes, without depending on
+    // creation or read-back of the local snapshot file.
+    let ledger_append =
+        if ledger_enabled && (ledger_jpeg.is_some() || stored_tree_snapshot.is_some()) {
+            let captured_at = ctx.captured_at;
+            let paired = ctx.ax_screenshot_coherent;
+            let (mut context, ax) = raw_screen_metadata(ctx, stored_tree_snapshot);
+            let ax_capture = stored_tree_snapshot.map(|tree| {
+                let mut ax_context = context.clone();
+                ax_context["utc_offset_minutes"] =
+                    serde_json::json!(local_utc_offset_minutes(tree.timestamp,));
+                ax_context["app_name"] = serde_json::json!(tree.app_name);
+                ax_context["app_id"] = serde_json::json!(tree.app_id);
+                ax_context["executable"] = serde_json::json!(tree.executable);
+                ax_context["app_version"] = serde_json::json!(tree.app_version);
+                ax_context["window_name"] = serde_json::json!(tree.window_name);
+                ax_context["browser_url"] = serde_json::json!(tree.browser_url);
+                (tree.timestamp, ax_context)
+            });
+            Some(tokio::task::spawn_blocking(move || {
+                let screenshot = ledger_jpeg.map(|bytes| {
+                    serde_json::json!({
+                        "kind": "screenpipe.screenshot",
+                        "schema_version": 1,
+                        "media_type": "image/jpeg",
+                        "encoding": "base64",
+                        "payload": raw_capture_ledger::encode_base64(&bytes),
+                    })
+                });
+                let ax = ax.zip(ax_capture).map(|(ax, (timestamp, context))| {
+                    (
+                        timestamp,
+                        context,
+                        serde_json::json!({
+                            "kind": "screenpipe.ax",
+                            "schema_version": 1,
+                            "media_type": "application/json",
+                            "encoding": "utf8",
+                            "payload": ax.to_string(),
+                        }),
+                    )
+                });
+                let append = |timestamp, context, entries| match raw_capture_ledger::append(
+                    timestamp, context, entries,
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        warn!(%error, "raw screen capture could not be appended");
+                        false
+                    }
+                };
+                match (screenshot, ax) {
+                    (Some(screenshot), Some((_, _, ax))) if paired => {
+                        let saved = append(captured_at, context, vec![screenshot, ax]);
+                        (saved, saved.then_some(captured_at))
+                    }
+                    (screenshot, ax) => {
+                        context["ax_captured_at"] = serde_json::Value::Null;
+                        let screenshot_saved = screenshot
+                            .is_some_and(|entry| append(captured_at, context, vec![entry]));
+                        let ax_saved = ax.is_some_and(|(timestamp, context, entry)| {
+                            append(timestamp, context, vec![entry])
+                        });
+                        (
+                            screenshot_saved || ax_saved,
+                            screenshot_saved.then_some(captured_at),
+                        )
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+    let snapshot_path = if ctx.screenshot_disabled || (db.is_none() && ledger_enabled) {
+        Ok(None)
+    } else {
+        jpeg.and_then(|jpeg| {
+            match jpeg {
+                Some(bytes) => {
+                    ctx.snapshot_writer
+                        .write_encoded(&bytes, ctx.captured_at, ctx.monitor_id)
+                }
+                None => ctx
+                    .snapshot_writer
+                    .write(admitted_image, ctx.captured_at, ctx.monitor_id),
+            }
+            .map(Some)
+        })
+    };
+    let (ledger_saved, screenshot_at) = if let Some(appended) = ledger_append {
+        match appended.await {
+            Ok(saved) => saved,
+            Err(error) => {
+                warn!(%error, "raw screen capture append task failed");
+                (false, None)
+            }
+        }
+    } else {
+        (false, None)
+    };
+
+    let measure = ledger_enabled && (!ctx.screenshot_disabled || stored_tree_snapshot.is_some());
+    if measure {
+        metrics::add(&metrics::VISUAL_CAPTURE_ATTEMPTS, 1);
+        metrics::add(
+            if ledger_saved {
+                &metrics::VISUAL_LEDGER_SAVED
+            } else {
+                &metrics::VISUAL_LEDGER_NOT_SAVED
+            },
+            1,
+        );
+    }
+    let record_history = |saved: Option<bool>| {
+        if measure {
+            let (counter, ledger_only_counter) = match saved {
+                Some(true) => (&metrics::VISUAL_DB_SAVED, None),
+                Some(false) => (
+                    &metrics::VISUAL_DB_FAILED,
+                    Some(&metrics::VISUAL_LEDGER_SAVED_DB_FAILED),
+                ),
+                None => (
+                    &metrics::VISUAL_DB_UNAVAILABLE,
+                    Some(&metrics::VISUAL_LEDGER_SAVED_DB_UNAVAILABLE),
+                ),
+            };
+            metrics::add(counter, 1);
+            if let Some(counter) = ledger_only_counter.filter(|_| ledger_saved) {
+                metrics::add(counter, 1);
+            }
+        } else if !ledger_enabled {
+            if let Some(saved) = saved {
+                metrics::add(
+                    if saved {
+                        &metrics::VISUAL_LOCAL_ONLY_DB_SAVED
+                    } else {
+                        &metrics::VISUAL_LOCAL_ONLY_DB_FAILED
+                    },
+                    1,
+                );
+            }
+        }
+    };
+    let Some(db) = db else {
+        record_history(None);
+        let persisted = if ledger_saved {
+            if let Err(error) = snapshot_path {
+                warn!(%error, "local snapshot failed after admitting raw capture");
+            }
+            true
+        } else {
+            snapshot_path?.is_some()
+        };
+        return Ok(if persisted {
+            PairedCaptureOutcome::Raw {
+                screenshot_at,
+                duration_ms: start.elapsed().as_millis() as u64,
+            }
+        } else {
+            PairedCaptureOutcome::Skipped
+        });
+    };
+    let snapshot_path_str = snapshot_path
+        .inspect_err(|_| {
+            record_history(Some(false));
+        })?
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     // --- Check if accessibility tree already provides text ---
     // When the tree snapshot has text we skip OCR entirely. This avoids
@@ -255,7 +566,7 @@ pub async fn paired_capture(
     // without visual formatting). For these apps we always run OCR to get
     // proper bounding-box text positions for the selectable overlay.
     let app_prefers_ocr = !ctx.screenshot_disabled
-        && ctx.app_name.is_some_and(|name| {
+        && app_name.is_some_and(|name| {
             let n = name.to_lowercase();
             // Terminal emulators whose AX text is raw buffer and not useful
             // for bounding-box overlay. OCR produces better results.
@@ -269,7 +580,7 @@ pub async fn paired_capture(
                 || n.contains("warp")
         });
     let has_accessibility_text = !app_prefers_ocr
-        && tree_snapshot
+        && pixel_tree_snapshot
             .map(|s| !s.text_content.is_empty())
             .unwrap_or(false);
 
@@ -280,18 +591,20 @@ pub async fn paired_capture(
     // Meeting apps/URLs are deliberately no longer part of this check —
     // their forced OCR is gated on an actual detected meeting below (#5054).
     let a11y_is_thin_generic = has_accessibility_text
-        && tree_snapshot
-            .map(|s| a11y_content_is_thin(s, ctx.window_name, ctx.browser_url))
+        && pixel_tree_snapshot
+            .map(|s| a11y_content_is_thin(s, window_name, browser_url))
             .unwrap_or(false);
 
     // What would trigger OCR at all (the pre-gate rules, unchanged):
     // terminals that always prefer OCR, meeting apps during a detected call
     // (screen-share pixels have no a11y tree even when chrome a11y is
     // rich), and the generic no/thin-a11y fallback (canvas apps, games).
-    let meeting_matched = ctx.app_name.map(is_meeting_app).unwrap_or(false)
-        || ctx.browser_url.map(is_meeting_url).unwrap_or(false);
+    let meeting_matched = app_name.map(is_meeting_app).unwrap_or(false)
+        || browser_url.map(is_meeting_url).unwrap_or(false);
     let meeting_trigger = ctx.in_meeting && meeting_matched && ctx.monitor_hosts_focus;
-    let wants_ocr = !ctx.screenshot_disabled
+    let wants_ocr = !defer_text_extraction
+        && ctx.monitor_hosts_focus
+        && !ctx.screenshot_disabled
         && (app_prefers_ocr || meeting_trigger || !has_accessibility_text || a11y_is_thin_generic);
 
     let mut ocr_gate = ocr_gate;
@@ -310,12 +623,14 @@ pub async fn paired_capture(
     // monitor-frame behavior.
     let (frame_w, frame_h) = ctx.image.dimensions();
     let window_crop = ctx
-        .focused_window_bounds
+        .monitor_hosts_focus
+        .then_some(ctx.focused_window_bounds)
+        .flatten()
         .and_then(|b| clamp_window_crop(b, frame_w, frame_h));
     if wants_ocr {
         match ocr_gate.as_deref_mut() {
             Some(gate) => {
-                let app_key = ctx.app_name.unwrap_or("unknown").to_lowercase();
+                let app_key = app_name.unwrap_or("unknown").to_lowercase();
                 // The gated OCR pipeline (#5060) — applies to EVERY OCR
                 // trigger, not just meetings: screenshot → crop to the app
                 // window → detect text → crop to the padded union of the
@@ -442,6 +757,7 @@ pub async fn paired_capture(
     // The raw crop-relative OCR output, cached into the gate at the commit
     // point so pixel-identical future captures can reuse it without OCR.
     let mut ocr_cache_payload: Option<(String, String)> = None;
+    let mut ocr_cache_hit = false;
     let (ocr_text, ocr_text_json) = if ocr_ran {
         // Gated captures OCR the padded union of the detected text regions
         // (#5054: measured 4-5.5x cheaper than full-frame on sparse
@@ -518,6 +834,7 @@ pub async fn paired_capture(
         // that text (json already re-mapped to the current crop position)
         // at zero OCR cost. Matters for surfaces whose ONLY text source is
         // OCR — terminals, no-a11y apps.
+        ocr_cache_hit = true;
         (cached_text, cached_json)
     } else {
         (String::new(), "[]".to_string())
@@ -553,7 +870,7 @@ pub async fn paired_capture(
             (None, None, None, None)
         }
     } else {
-        match tree_snapshot {
+        match stored_tree_snapshot {
             Some(snap) if !snap.text_content.is_empty() => {
                 let json = serde_json::to_string(&snap.nodes).ok();
                 (
@@ -579,9 +896,13 @@ pub async fn paired_capture(
         }
     };
 
-    // Determine text source: "accessibility" when tree nodes were available,
-    // "ocr" for fallback, "hybrid" when both ran (thin a11y supplemented by OCR)
-    let (final_text, text_source) = if let Some(ref text) = accessibility_text {
+    // An incoherent tree is retained as raw evidence, but must not enter the
+    // screenshot's FTS text. Otherwise a search for AX-only text would still
+    // return unrelated pixels even though every AX node is marked off-screen.
+    // OCR remains independently searchable for the screenshot.
+    let (final_text, text_source) = if !ctx.ax_screenshot_coherent {
+        (None, (!ocr_text.trim().is_empty()).then_some("ocr"))
+    } else if let Some(ref text) = accessibility_text {
         if text.is_empty() {
             (None, None)
         } else if tree_json.is_some() && a11y_is_thin && !ocr_text.is_empty() {
@@ -599,21 +920,22 @@ pub async fn paired_capture(
         (None, None)
     };
 
+    // Never let a later coherent AX frame deduplicate against this detached
+    // tree and inherit its element reference or pixel identity.
+    let (content_hash, simhash) = if ctx.ax_screenshot_coherent {
+        (content_hash, simhash)
+    } else {
+        (None, None)
+    };
+
     // Apply PII removal to text before DB insertion (if enabled).
     // This sanitizes emails, API keys, credit cards, SSNs, etc. from OCR/accessibility text
     // so pipes (like obsidian-sync) never see raw PII in search results.
-    let sanitized_text = if ctx.use_pii_removal {
-        final_text.map(remove_pii)
-    } else {
-        final_text.map(|t| t.to_string())
-    };
-    let sanitized_ocr_text = if ctx.use_pii_removal && !ocr_text.is_empty() {
-        remove_pii(&ocr_text)
-    } else {
-        ocr_text.clone()
-    };
-    let sanitized_ocr_json = if ctx.use_pii_removal && !ocr_text.is_empty() {
-        sanitize_ocr_text_json(&ocr_text_json)
+    let scope = ctx.pii_removal_scope;
+    let sanitized_text = final_text.map(|text| scope.redact(text));
+    let sanitized_ocr_text = scope.redact(&ocr_text);
+    let sanitized_ocr_json = if scope != PiiRemovalScope::Disabled && !ocr_text.is_empty() {
+        sanitize_ocr_text_json(&ocr_text_json, scope)
     } else {
         ocr_text_json.clone()
     };
@@ -636,17 +958,16 @@ pub async fn paired_capture(
         None
     };
 
-    let frame_id = ctx
-        .db
+    let frame_id = db
         .insert_snapshot_frame_with_ocr(
             ctx.device_name,
             ctx.captured_at,
             &snapshot_path_str,
-            ctx.app_name,
-            ctx.window_name,
-            ctx.browser_url,
-            ctx.document_path,
-            ctx.focused,
+            app_name,
+            window_name,
+            browser_url,
+            document_path,
+            ctx.focused && ctx.monitor_hosts_focus,
             Some(ctx.capture_trigger),
             sanitized_text.as_deref(),
             text_source,
@@ -654,9 +975,15 @@ pub async fn paired_capture(
             content_hash,
             simhash,
             ocr_data,
-            ctx.elements_ref_frame_id,
+            (!defer_text_extraction && ctx.monitor_hosts_focus && ctx.ax_screenshot_coherent)
+                .then_some(ctx.elements_ref_frame_id)
+                .flatten(),
         )
-        .await?;
+        .await
+        .inspect_err(|_| {
+            record_history(Some(false));
+        })?;
+    record_history(Some(true));
 
     // Commit the gate's pending signature (and cache the OCR result for
     // reuse on pixel-identical captures) only now that the frame is durably
@@ -669,11 +996,10 @@ pub async fn paired_capture(
     // detector boxed but that holds no readable text must stay marked or
     // it would re-OCR forever.
     if ocr_gate_escalated && !ocr_engine_failed {
-        if let (Some(gate), Some((cache_text, cache_json))) =
-            (ocr_gate.as_deref_mut(), ocr_cache_payload.as_ref())
+        if let (Some(gate), Some((cache_text, cache_json))) = (ocr_gate, ocr_cache_payload.as_ref())
         {
             gate.ocr_indexed(
-                &ctx.app_name.unwrap_or("unknown").to_lowercase(),
+                &app_name.unwrap_or("unknown").to_lowercase(),
                 cache_text,
                 cache_json,
             );
@@ -686,8 +1012,9 @@ pub async fn paired_capture(
         frame_id, ctx.capture_trigger, text_source
     );
 
-    Ok(PairedCaptureResult {
+    Ok(PairedCaptureOutcome::Indexed(PairedCaptureResult {
         frame_id,
+        focused: ctx.focused && ctx.monitor_hosts_focus,
         snapshot_path: snapshot_path_str,
         accessibility_text,
         text_source: text_source.map(String::from),
@@ -696,13 +1023,87 @@ pub async fn paired_capture(
         duration_ms,
         ocr_duration_ms,
         ocr_was_empty,
+        ocr_cache_hit,
         ocr_gate_decision,
         ocr_gate_detect_duration,
-        app_name: ctx.app_name.map(String::from),
-        window_name: ctx.window_name.map(String::from),
-        browser_url: ctx.browser_url.map(String::from),
+        app_name: app_name.map(String::from),
+        window_name: window_name.map(String::from),
+        browser_url: browser_url.map(String::from),
         content_hash,
-    })
+    }))
+}
+
+pub(crate) const fn raw_capture_platform() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return "macos";
+    #[cfg(target_os = "windows")]
+    return "windows";
+    #[cfg(target_os = "linux")]
+    return "linux";
+}
+
+fn local_utc_offset_minutes(timestamp: DateTime<Utc>) -> i16 {
+    (timestamp
+        .with_timezone(&chrono::Local)
+        .offset()
+        .local_minus_utc()
+        / 60) as i16
+}
+
+pub(crate) fn with_raw_ledger_identity(mut config: TreeWalkerConfig) -> TreeWalkerConfig {
+    if raw_capture_ledger::is_enabled() {
+        config.capture_app_identity = true;
+        config.capture_semantic_structure = true;
+    }
+    config
+}
+
+fn raw_screen_metadata<Db>(
+    ctx: &CaptureContextWithDb<'_, Db>,
+    tree: Option<&TreeSnapshot>,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    let platform = raw_capture_platform();
+    let mut context = serde_json::json!({
+        "platform": platform,
+        "utc_offset_minutes": local_utc_offset_minutes(ctx.captured_at),
+        "monitor_id": ctx.monitor_id,
+        "device_name": ctx.device_name,
+        "capture_trigger": ctx.capture_trigger,
+        "focused": ctx.focused && ctx.monitor_hosts_focus,
+        "ax_captured_at": tree.map(|snapshot| snapshot.timestamp),
+    });
+    if ctx.monitor_hosts_focus {
+        context["app_name"] = serde_json::json!(ctx.app_name);
+        context["window_name"] = serde_json::json!(ctx.window_name);
+        context["browser_url"] = serde_json::json!(ctx.browser_url);
+        if let Some(snapshot) = tree.filter(|_| ctx.ax_screenshot_coherent) {
+            context["app_id"] = serde_json::json!(snapshot.app_id);
+            context["executable"] = serde_json::json!(snapshot.executable);
+            context["app_version"] = serde_json::json!(snapshot.app_version);
+        }
+    }
+    let ax = tree.map(|snapshot| {
+        let browser_url = if ctx.ax_screenshot_coherent && ctx.monitor_hosts_focus {
+            snapshot.browser_url.as_deref().or(ctx.browser_url)
+        } else {
+            snapshot.browser_url.as_deref()
+        };
+        let nodes = snapshot.raw_ledger_nodes();
+        serde_json::json!({
+            "platform": platform,
+            "utc_offset_minutes": local_utc_offset_minutes(snapshot.timestamp),
+            "app_name": snapshot.app_name,
+            "app_id": snapshot.app_id,
+            "executable": snapshot.executable,
+            "app_version": snapshot.app_version,
+            "window_name": snapshot.window_name,
+            "browser_url": browser_url,
+            "text": snapshot.text_content,
+            "nodes": nodes,
+            "truncated": snapshot.truncated,
+        })
+    });
+    (context, ax)
 }
 
 /// Walk the accessibility tree for the currently focused window.
@@ -710,8 +1111,36 @@ pub async fn paired_capture(
 ///
 /// This is a blocking operation that should be spawned on a blocking thread.
 pub fn walk_accessibility_tree(config: &TreeWalkerConfig) -> screenpipe_a11y::tree::TreeWalkResult {
+    let config = with_raw_ledger_identity(config.clone());
+    #[cfg(target_os = "windows")]
+    {
+        thread_local! {
+            static CACHED_TREE_WALKER: RefCell<Option<Box<dyn TreeWalkerPlatform>>> =
+                RefCell::new(None);
+        }
+
+        return CACHED_TREE_WALKER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(create_tree_walker(config.clone()));
+            }
+            let walker = slot.as_mut().expect("cached walker initialized");
+            walker.update_config(config);
+            run_accessibility_tree_walk(walker.as_ref())
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let walker = create_tree_walker(config);
+        run_accessibility_tree_walk(walker.as_ref())
+    }
+}
+
+pub(crate) fn run_accessibility_tree_walk(
+    walker: &dyn TreeWalkerPlatform,
+) -> screenpipe_a11y::tree::TreeWalkResult {
     use screenpipe_a11y::tree::TreeWalkResult;
-    let walker = create_tree_walker(config.clone());
     match walker.walk_focused_window() {
         Ok(TreeWalkResult::Found(snapshot)) => {
             debug!(
@@ -983,17 +1412,29 @@ fn a11y_content_is_thin(
     false
 }
 
-/// Sanitize PII from OCR text_json (a JSON string of bounding-box entries).
-/// Parses the JSON array, applies `remove_pii` to each "text" field,
-/// and serializes back. Returns the original string on parse failure.
-fn sanitize_ocr_text_json(text_json: &str) -> String {
-    let Ok(entries) =
-        serde_json::from_str::<Vec<std::collections::HashMap<String, String>>>(text_json)
-    else {
-        return text_json.to_string();
-    };
-    let sanitized = screenpipe_core::pii_removal::remove_pii_from_text_json(&entries);
-    serde_json::to_string(&sanitized).unwrap_or_else(|_| text_json.to_string())
+/// Apply the capture policy to the text in OCR bounding boxes.
+fn sanitize_ocr_text_json(text_json: &str, scope: PiiRemovalScope) -> String {
+    let sanitized = serde_json::from_str::<Vec<std::collections::HashMap<String, String>>>(
+        text_json,
+    )
+    .and_then(|mut entries| {
+        redact_ocr_entries(&mut entries, scope);
+        serde_json::to_string(&entries)
+    });
+    match sanitized {
+        Ok(json) => json,
+        Err(error) if scope == PiiRemovalScope::SecretsOnly => {
+            // Store the independently redacted plain text without positions.
+            // Never log the payload or the error message, which can contain it.
+            warn!(
+                cause = ?error.classify(), line = error.line(), column = error.column(),
+                bytes = text_json.len(),
+                "invalid OCR positions; storing redacted OCR text without positions"
+            );
+            "[]".to_string()
+        }
+        Err(_) => text_json.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -1001,10 +1442,395 @@ mod tests {
     use super::*;
     use image::{DynamicImage, RgbImage};
     use screenpipe_a11y::tree::AccessibilityTreeNode;
+    use screenpipe_core::pii_removal::remove_pii;
     use tempfile::TempDir;
 
     fn test_image() -> Arc<DynamicImage> {
         Arc::new(DynamicImage::ImageRgb8(RgbImage::new(100, 100)))
+    }
+
+    #[tokio::test]
+    async fn deferred_extraction_persists_pixels_and_recovers_after_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("capture.sqlite");
+        let db = DatabaseManager::new(path.to_str().unwrap(), Default::default())
+            .await
+            .unwrap();
+        let writer = SnapshotWriter::new(tmp.path(), 80, 1920);
+        let mut ctx = CaptureContext {
+            db: &db,
+            snapshot_writer: &writer,
+            image: test_image(),
+            captured_at: Utc::now(),
+            monitor_id: 0,
+            device_name: "test_monitor",
+            app_name: Some("msedge.exe"),
+            window_name: Some("CPU list"),
+            browser_url: None,
+            document_path: None,
+            focused: true,
+            capture_trigger: "visual_change",
+            pii_removal_scope: PiiRemovalScope::Disabled,
+            languages: vec![],
+            elements_ref_frame_id: Some(999_999),
+            screenshot_disabled: false,
+            in_meeting: false,
+            monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
+            focused_window_bounds: None,
+        };
+        let first = paired_capture_deferred(&ctx).await.unwrap();
+        ctx.captured_at += chrono::Duration::seconds(1);
+        let second = paired_capture_deferred(&ctx).await.unwrap();
+        for frame in [&first, &second] {
+            assert!(std::path::Path::new(&frame.snapshot_path).is_file());
+            assert_eq!(frame.ocr_duration_ms, None);
+            assert_eq!(frame.accessibility_text, None);
+            assert_eq!(frame.text_source, None);
+        }
+        assert_ne!(first.frame_id, second.frame_id);
+        db.close().await;
+
+        let db = DatabaseManager::new(path.to_str().unwrap(), Default::default())
+            .await
+            .unwrap();
+        for frame in [&first, &second] {
+            let stored = db.get_frame(frame.frame_id).await.unwrap().unwrap();
+            assert_eq!(stored.0, frame.snapshot_path);
+            assert!(stored.2);
+            assert_eq!(
+                db.get_frame_accessibility_data(frame.frame_id)
+                    .await
+                    .unwrap(),
+                (None, None)
+            );
+        }
+
+        let mut recovered = make_snap(vec![AccessibilityTreeNode {
+            role: "AXStaticText".into(),
+            text: "Accessibility capture recovered with fresh page content".into(),
+            ..Default::default()
+        }]);
+        recovered.truncated = true;
+        recovered.truncation_reason = screenpipe_a11y::tree::TruncationReason::Timeout;
+        let ctx = CaptureContext {
+            db: &db,
+            captured_at: Utc::now() + chrono::Duration::seconds(2),
+            elements_ref_frame_id: None,
+            ..ctx
+        };
+        let result = paired_capture(&ctx, Some(&recovered), None).await.unwrap();
+        assert_eq!(
+            result.accessibility_text.as_deref(),
+            Some(recovered.text_content.as_str())
+        );
+        assert!(std::path::Path::new(&result.snapshot_path).is_file());
+        assert_eq!(
+            db.get_frame_accessibility_data(result.frame_id)
+                .await
+                .unwrap()
+                .0
+                .as_deref(),
+            Some(recovered.text_content.as_str())
+        );
+        db.close().await;
+    }
+
+    static RAW_LEDGER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn raw_capture_persists_screenshot_and_ax_without_database() -> Result<()> {
+        let _ledger_guard = RAW_LEDGER_TEST_LOCK.lock().await;
+        let tmp = TempDir::new()?;
+        let jpeg_dir = tmp.path().join("snapshots");
+        let writer = SnapshotWriter::new(&jpeg_dir, 80, 1920);
+        raw_capture_ledger::configure(
+            tmp.path().join("spool"),
+            "workspace".into(),
+            "device".into(),
+        )?;
+        struct DisableLedger;
+        impl Drop for DisableLedger {
+            fn drop(&mut self) {
+                raw_capture_ledger::disable();
+            }
+        }
+        let _disable_ledger = DisableLedger;
+        let mut ctx = OptionalDbCaptureContext {
+            db: None,
+            snapshot_writer: &writer,
+            image: test_image(),
+            captured_at: Utc::now(),
+            monitor_id: 7,
+            device_name: "raw_only_test_monitor",
+            app_name: Some("Test"),
+            window_name: Some("Contact me@example.com"),
+            browser_url: None,
+            document_path: None,
+            focused: true,
+            capture_trigger: "manual",
+            pii_removal_scope: PiiRemovalScope::All,
+            languages: vec![],
+            elements_ref_frame_id: None,
+            screenshot_disabled: false,
+            in_meeting: false,
+            monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
+            focused_window_bounds: None,
+        };
+        let mut tree = make_snap(vec![AccessibilityTreeNode {
+            text: "Contact me@example.com".into(),
+            value: Some("me@example.com".into()),
+            ..Default::default()
+        }]);
+        tree.window_name = "Contact me@example.com".into();
+        assert!(matches!(
+            paired_capture_with_optional_db(&ctx, Some(&tree), None, false, None).await?,
+            PairedCaptureOutcome::Raw { screenshot_at: Some(at), .. } if at == ctx.captured_at
+        ));
+        let jpeg = raw_capture_ledger::encode_base64(&writer.encode_jpeg(&ctx.image)?);
+        assert!(
+            !jpeg_dir.exists(),
+            "raw-only capture must not write a local history JPEG"
+        );
+
+        ctx.screenshot_disabled = true;
+        assert!(matches!(
+            paired_capture_with_optional_db(&ctx, Some(&tree), None, false, None).await?,
+            PairedCaptureOutcome::Raw {
+                screenshot_at: None,
+                ..
+            }
+        ));
+        ctx.screenshot_disabled = false;
+        ctx.captured_at += chrono::Duration::seconds(1);
+        assert!(matches!(
+            paired_capture_with_optional_db(&ctx, None, None, false, None).await?,
+            PairedCaptureOutcome::Raw { .. }
+        ));
+        ctx.captured_at += chrono::Duration::seconds(1);
+        ctx.ax_screenshot_coherent = false;
+        detach_tree_from_pixels(&mut tree);
+        assert!(matches!(
+            paired_capture_with_optional_db(&ctx, Some(&tree), None, false, None).await?,
+            PairedCaptureOutcome::Raw { .. }
+        ));
+        let blocked_snapshot_dir = tmp.path().join("not-a-directory");
+        std::fs::write(&blocked_snapshot_dir, b"blocked")?;
+        let blocked_writer = SnapshotWriter::new(&blocked_snapshot_dir, 80, 1920);
+        ctx.snapshot_writer = &blocked_writer;
+        assert!(matches!(
+            paired_capture_with_optional_db(&ctx, Some(&tree), None, false, None).await?,
+            PairedCaptureOutcome::Raw { .. }
+        ));
+
+        let mut pairs = 0;
+        let mut screenshots_only = 0;
+        let mut ax_only = 0;
+        for item in raw_capture_ledger::pending()? {
+            let body = String::from_utf8(raw_capture_ledger::read(&item)?)?;
+            let records = body
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+            if records[0]["context"]["device_name"] != ctx.device_name {
+                continue;
+            }
+            let ax_record = if records[1]["kind"] == "screenpipe.screenshot" {
+                if records.len() == 2 {
+                    screenshots_only += 1;
+                    assert!(records[0]["context"]["ax_captured_at"].is_null());
+                    continue;
+                }
+                pairs += 1;
+                assert_eq!(records[1]["payload"], jpeg);
+                &records[2]
+            } else {
+                ax_only += 1;
+                assert_eq!(records.len(), 2);
+                &records[1]
+            };
+            assert_eq!(ax_record["kind"], "screenpipe.ax");
+            let ax: serde_json::Value =
+                serde_json::from_str(ax_record["payload"].as_str().unwrap())?;
+            assert_eq!(
+                records[0]["context"]["window_name"],
+                "Contact me@example.com"
+            );
+            assert_eq!(ax["text"], tree.text_content);
+            assert_eq!(ax["nodes"][0]["value"], "me@example.com");
+        }
+        assert_eq!((pairs, screenshots_only, ax_only), (1, 3, 3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_capture_attaches_unredacted_app_identity_while_sqlite_branch_redacts() -> Result<()>
+    {
+        let _ledger_guard = RAW_LEDGER_TEST_LOCK.lock().await;
+        let tmp = TempDir::new()?;
+        let writer = SnapshotWriter::new(tmp.path().join("snapshots"), 80, 1920);
+        let db = DatabaseManager::new("sqlite::memory:", Default::default()).await?;
+
+        let default_cfg = with_raw_ledger_identity(TreeWalkerConfig::default());
+        assert!(!default_cfg.capture_app_identity);
+        assert!(!default_cfg.capture_semantic_structure);
+        raw_capture_ledger::configure(
+            tmp.path().join("spool"),
+            "workspace".into(),
+            "device".into(),
+        )?;
+        struct DisableLedger;
+        impl Drop for DisableLedger {
+            fn drop(&mut self) {
+                raw_capture_ledger::disable();
+            }
+        }
+        let _disable_ledger = DisableLedger;
+        let active_cfg = with_raw_ledger_identity(TreeWalkerConfig::default());
+        assert!(active_cfg.capture_app_identity);
+        assert!(active_cfg.capture_semantic_structure);
+
+        let mut text_node = AccessibilityTreeNode {
+            role: "AXStaticText".into(),
+            text: "Email alice@example.com about release".into(),
+            depth: 3,
+            value: Some("alice@example.com".into()),
+            on_screen: Some(false),
+            ..Default::default()
+        };
+        text_node.walk_index = 4;
+        text_node.semantic_offscreen = true;
+        text_node.semantic_description = Some("Offscreen scrollback".into());
+
+        let mut container = AccessibilityTreeNode {
+            role: "AXGroup".into(),
+            text: String::new(),
+            depth: 2,
+            subrole: Some("AXDocument".into()),
+            ..Default::default()
+        };
+        container.walk_index = 2;
+        container.semantic_only = true;
+        container.semantic_dom_identifier = Some("msg-42".into());
+        container.semantic_dom_classes = Some("message-item outgoing".into());
+
+        let mut tree = make_snap(vec![text_node]);
+        tree.semantic_nodes = vec![container];
+        tree.app_name = "Slack".into();
+        tree.app_id = Some("com.tinyspeck.slackmacgap".into());
+        tree.executable = Some("Slack".into());
+        tree.app_version = Some("4.39.95".into());
+        tree.window_name = "DM alice@example.com".into();
+        tree.browser_url = Some("https://app.slack.com/client/T1/C1?user=alice@example.com".into());
+
+        let mut ctx = CaptureContext {
+            db: &db,
+            snapshot_writer: &writer,
+            image: test_image(),
+            captured_at: Utc::now(),
+            monitor_id: 3,
+            device_name: "raw_identity_fork_monitor",
+            app_name: Some("Slack"),
+            window_name: Some("DM alice@example.com"),
+            browser_url: Some("https://app.slack.com/client/T1/C1?user=alice@example.com"),
+            document_path: None,
+            focused: true,
+            capture_trigger: "app_switch",
+            pii_removal_scope: PiiRemovalScope::All,
+            languages: vec![],
+            elements_ref_frame_id: None,
+            screenshot_disabled: true,
+            in_meeting: false,
+            monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
+            focused_window_bounds: None,
+        };
+
+        let result = paired_capture(&ctx, Some(&tree), None).await?;
+        let (sqlite_text, sqlite_tree_json) =
+            db.get_frame_accessibility_data(result.frame_id).await?;
+        let sqlite_text = sqlite_text.expect("SQLite frame text");
+        assert!(sqlite_text.contains("[EMAIL]"));
+        assert!(!sqlite_text.contains("alice@example.com"));
+        // SQLite keeps historical raw text-node shape without semantic_nodes.
+        let sqlite_nodes: serde_json::Value =
+            serde_json::from_str(&sqlite_tree_json.expect("SQLite tree json"))?;
+        assert_eq!(sqlite_nodes.as_array().unwrap().len(), 1);
+
+        // Detached AX tree after focus change keeps its own identity and never
+        // inherits the newly focused window's browser_url or app_name.
+        let mut detached = tree.clone();
+        detached.browser_url = None;
+        detach_tree_from_pixels(&mut detached);
+        ctx.device_name = "raw_identity_detached_monitor";
+        ctx.app_name = Some("Arc");
+        ctx.window_name = Some("Other Window");
+        ctx.browser_url = Some("https://unrelated.example/path");
+        ctx.ax_screenshot_coherent = false;
+        paired_capture(&ctx, Some(&detached), None).await?;
+
+        let expected_offset = local_utc_offset_minutes(tree.timestamp);
+        let mut coherent_checked = false;
+        let mut detached_checked = false;
+        for item in raw_capture_ledger::pending()? {
+            let body = String::from_utf8(raw_capture_ledger::read(&item)?)?;
+            let records = body
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+            let device = records[0]["context"]["device_name"].as_str();
+            if device == Some("raw_identity_fork_monitor") {
+                let ax: serde_json::Value =
+                    serde_json::from_str(records[1]["payload"].as_str().unwrap())?;
+                assert_eq!(records[0]["context"]["platform"], raw_capture_platform());
+                assert_eq!(
+                    records[0]["context"]["utc_offset_minutes"],
+                    local_utc_offset_minutes(ctx.captured_at)
+                );
+                assert_eq!(records[0]["context"]["app_id"], "com.tinyspeck.slackmacgap");
+                assert_eq!(records[0]["context"]["executable"], "Slack");
+                assert_eq!(records[0]["context"]["app_version"], "4.39.95");
+                assert_eq!(ax["platform"], raw_capture_platform());
+                assert_eq!(ax["utc_offset_minutes"], expected_offset);
+                assert_eq!(ax["app_name"], "Slack");
+                assert_eq!(ax["app_id"], "com.tinyspeck.slackmacgap");
+                assert_eq!(ax["executable"], "Slack");
+                assert_eq!(ax["app_version"], "4.39.95");
+                assert_eq!(ax["window_name"], "DM alice@example.com");
+                assert_eq!(
+                    ax["browser_url"],
+                    "https://app.slack.com/client/T1/C1?user=alice@example.com"
+                );
+                assert_eq!(ax["text"], "Email alice@example.com about release");
+                assert_eq!(ax["nodes"].as_array().unwrap().len(), 2);
+                assert_eq!(ax["nodes"][0]["role"], "AXGroup");
+                assert_eq!(ax["nodes"][0]["subrole"], "AXDocument");
+                assert_eq!(ax["nodes"][0]["dom_identifier"], "msg-42");
+                assert_eq!(ax["nodes"][0]["class_name"], "message-item outgoing");
+                assert_eq!(ax["nodes"][1]["role"], "AXStaticText");
+                assert_eq!(ax["nodes"][1]["value"], "alice@example.com");
+                assert_eq!(ax["nodes"][1]["help_text"], "Offscreen scrollback");
+                assert_eq!(ax["nodes"][1]["offscreen_geometry"], true);
+                coherent_checked = true;
+            } else if device == Some("raw_identity_detached_monitor") {
+                let ax: serde_json::Value =
+                    serde_json::from_str(records[1]["payload"].as_str().unwrap())?;
+                assert_eq!(records[0]["context"]["app_name"], "Slack");
+                assert_eq!(records[0]["context"]["app_id"], "com.tinyspeck.slackmacgap");
+                assert_eq!(records[0]["context"]["utc_offset_minutes"], expected_offset);
+                assert!(records[0]["context"]["browser_url"].is_null());
+                assert_eq!(ax["platform"], raw_capture_platform());
+                assert_eq!(ax["utc_offset_minutes"], expected_offset);
+                assert_eq!(ax["app_id"], "com.tinyspeck.slackmacgap");
+                assert_eq!(ax["executable"], "Slack");
+                assert!(ax["browser_url"].is_null());
+                detached_checked = true;
+            }
+        }
+        assert!(coherent_checked && detached_checked);
+        db.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1031,12 +1857,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "click",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: false,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
 
@@ -1047,6 +1874,117 @@ mod tests {
         assert_eq!(result.capture_trigger, "click");
         assert!(result.accessibility_text.is_none());
         assert!(result.text_source.is_none());
+    }
+
+    #[tokio::test]
+    async fn presized_snapshot_keeps_original_pixels_and_frame_record() {
+        let tmp = TempDir::new().unwrap();
+        let writer = SnapshotWriter::new(tmp.path(), 80, 50);
+        let db = DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap();
+        let ctx = CaptureContext {
+            db: &db,
+            snapshot_writer: &writer,
+            image: test_image(),
+            captured_at: Utc::now(),
+            monitor_id: 7,
+            device_name: "test_monitor",
+            app_name: None,
+            window_name: None,
+            browser_url: None,
+            document_path: None,
+            focused: false,
+            capture_trigger: "idle",
+            pii_removal_scope: PiiRemovalScope::Disabled,
+            languages: vec![],
+            elements_ref_frame_id: None,
+            screenshot_disabled: false,
+            in_meeting: false,
+            monitor_hosts_focus: false,
+            ax_screenshot_coherent: false,
+            focused_window_bounds: None,
+        };
+        let presized =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(50, 50, image::Rgb([200, 0, 0])));
+        let result = paired_capture_with_snapshot(&ctx, None, None, true, Some(&presized))
+            .await
+            .unwrap();
+
+        let stored = db.get_frame(result.frame_id).await.unwrap().unwrap();
+        assert_eq!(stored.0, result.snapshot_path);
+        assert!(stored.2);
+        assert_eq!(
+            db.get_frame_timestamp(result.frame_id).await.unwrap(),
+            Some(ctx.captured_at)
+        );
+        assert!(result
+            .snapshot_path
+            .ends_with(&format!("{}_m7.jpg", ctx.captured_at.timestamp_millis())));
+        let jpeg = image::open(&result.snapshot_path).unwrap().to_rgb8();
+        assert_eq!(jpeg.dimensions(), (50, 50));
+        assert!(jpeg.get_pixel(25, 25)[0] > 180);
+        assert_eq!(ctx.image.width(), 100);
+    }
+
+    #[tokio::test]
+    async fn pii_removal_scope_persists_redacted_accessibility_text() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let writer = SnapshotWriter::new(tmp.path(), 80, 1920);
+        let db = DatabaseManager::new("sqlite::memory:", Default::default()).await?;
+        let input = "Jane Example, jane@example.com\npassword: sample-password";
+        for (scope, expected) in [
+            (
+                PiiRemovalScope::All,
+                "Jane Example, [EMAIL]\npassword: [PASSWORD]",
+            ),
+            (
+                PiiRemovalScope::SecretsOnly,
+                "Jane Example, jane@example.com\npassword: [PASSWORD]",
+            ),
+            (PiiRemovalScope::Disabled, input),
+        ] {
+            let ctx = CaptureContext {
+                db: &db,
+                snapshot_writer: &writer,
+                image: test_image(),
+                captured_at: Utc::now(),
+                monitor_id: 0,
+                device_name: "pii_scope_test_monitor",
+                app_name: Some("Text Editor"),
+                window_name: None,
+                browser_url: None,
+                document_path: None,
+                focused: true,
+                capture_trigger: "manual",
+                pii_removal_scope: scope,
+                languages: vec![],
+                elements_ref_frame_id: None,
+                screenshot_disabled: true,
+                in_meeting: false,
+                monitor_hosts_focus: true,
+                ax_screenshot_coherent: true,
+                focused_window_bounds: None,
+            };
+            let mut snapshot = make_snap(vec![AccessibilityTreeNode {
+                text: input.into(),
+                value: Some(input.into()),
+                ..Default::default()
+            }]);
+            if scope == PiiRemovalScope::SecretsOnly {
+                snapshot.redact_secrets();
+            }
+            let result = paired_capture(&ctx, Some(&snapshot), None).await?;
+            let (text, tree) = db.get_frame_accessibility_data(result.frame_id).await?;
+            assert_eq!(text.as_deref(), Some(expected));
+            if scope == PiiRemovalScope::SecretsOnly {
+                let tree: serde_json::Value = serde_json::from_str(&tree.unwrap())?;
+                assert_eq!(tree[0]["value"], expected);
+                assert_eq!(tree[0]["text"], expected);
+            }
+        }
+        db.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1070,12 +2008,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "click",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: true,
             in_meeting: false,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
 
@@ -1086,6 +2025,29 @@ mod tests {
         assert!(result.accessibility_text.is_none());
         assert!(result.text_source.is_none());
         assert!(result.ocr_duration_ms.is_none());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        // The engine uses this same flag when isolated window capture fails.
+        // A privacy failure must not discard independently authorized AX text.
+        let snapshot = make_snap(vec![AccessibilityTreeNode {
+            role: "AXStaticText".into(),
+            text: "Allowed text survives a withheld screenshot".into(),
+            ..Default::default()
+        }]);
+        let text_only = paired_capture(&ctx, Some(&snapshot), None).await.unwrap();
+        assert_eq!(text_only.snapshot_path, "");
+        assert!(text_only.ocr_duration_ms.is_none());
+        let (text, tree) = db
+            .get_frame_accessibility_data(text_only.frame_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            text.as_deref(),
+            Some("Allowed text survives a withheld screenshot")
+        );
+        assert!(tree
+            .unwrap()
+            .contains("Allowed text survives a withheld screenshot"));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
@@ -1113,12 +2075,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "app_switch",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: false,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
 
@@ -1146,6 +2109,7 @@ mod tests {
             simhash: 67890,
             truncated: false,
             truncation_reason: screenpipe_a11y::tree::TruncationReason::None,
+            retained_work_pending: false,
             max_depth_reached: 0,
             window_bounds: None,
         };
@@ -1184,12 +2148,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "idle",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: false,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
 
@@ -1212,6 +2177,7 @@ mod tests {
             simhash: 0,
             truncated: false,
             truncation_reason: screenpipe_a11y::tree::TruncationReason::None,
+            retained_work_pending: false,
             max_depth_reached: 0,
             window_bounds: None,
         };
@@ -1223,9 +2189,34 @@ mod tests {
     }
 
     #[test]
+    fn pii_removal_scope_cleans_ocr_text_and_preserves_coordinates() {
+        let entries = r#"[{"text":"jane@example.com password: sample-password","left":"0.2"}]"#;
+        let sanitized = sanitize_ocr_text_json(entries, PiiRemovalScope::SecretsOnly);
+        let entries: serde_json::Value = serde_json::from_str(&sanitized).unwrap();
+        assert_eq!(entries[0]["text"], "jane@example.com password: [PASSWORD]");
+        assert_eq!(entries[0]["left"], "0.2");
+
+        let split_password =
+            r#"[{"text":"password:"},{"text":"sample-password"},{"text":"jane@example.com"}]"#;
+        let sanitized = sanitize_ocr_text_json(split_password, PiiRemovalScope::SecretsOnly);
+        let entries: serde_json::Value = serde_json::from_str(&sanitized).unwrap();
+        assert_eq!(entries[0]["text"], "password:");
+        assert_eq!(entries[1]["text"], "[PASSWORD]");
+        assert_eq!(entries[2]["text"], "jane@example.com");
+
+        let split_key = r#"[{"text":"before -----BEGIN"},{"text":"PRIVATE KEY-----"},{"text":"U1lOVEhFVElD"},{"text":"-----END PRIVATE KEY----- jane@example.com"}]"#;
+        let sanitized = sanitize_ocr_text_json(split_key, PiiRemovalScope::SecretsOnly);
+        let entries: serde_json::Value = serde_json::from_str(&sanitized).unwrap();
+        assert_eq!(entries[0]["text"], "before [PRIVATE_KEY]");
+        assert_eq!(entries[1]["text"], "");
+        assert_eq!(entries[2]["text"], "");
+        assert_eq!(entries[3]["text"], " jane@example.com");
+    }
+
+    #[test]
     fn test_sanitize_ocr_text_json_removes_emails() {
         let json = r#"[{"text":"contact louis@screenpi.pe for info","x":"10","y":"20"}]"#;
-        let result = sanitize_ocr_text_json(json);
+        let result = sanitize_ocr_text_json(json, PiiRemovalScope::All);
         assert!(
             !result.contains("louis@screenpi.pe"),
             "email should be redacted"
@@ -1239,14 +2230,14 @@ mod tests {
     #[test]
     fn test_sanitize_ocr_text_json_preserves_non_pii() {
         let json = r#"[{"text":"hello world","x":"10","y":"20"}]"#;
-        let result = sanitize_ocr_text_json(json);
+        let result = sanitize_ocr_text_json(json, PiiRemovalScope::All);
         assert!(result.contains("hello world"));
     }
 
     #[test]
     fn test_sanitize_ocr_text_json_invalid_json_passthrough() {
         let bad_json = "not json at all";
-        let result = sanitize_ocr_text_json(bad_json);
+        let result = sanitize_ocr_text_json(bad_json, PiiRemovalScope::All);
         assert_eq!(
             result, bad_json,
             "invalid JSON should pass through unchanged"
@@ -1256,7 +2247,7 @@ mod tests {
     #[test]
     fn test_sanitize_ocr_text_json_multiple_entries() {
         let json = r#"[{"text":"user@example.com","x":"0","y":"0"},{"text":"safe text","x":"1","y":"1"},{"text":"key: sk-1234567890abcdef1234567890abcdef","x":"2","y":"2"}]"#;
-        let result = sanitize_ocr_text_json(json);
+        let result = sanitize_ocr_text_json(json, PiiRemovalScope::All);
         assert!(
             !result.contains("user@example.com"),
             "email should be redacted"
@@ -1330,9 +2321,76 @@ mod tests {
             simhash: 0,
             truncated: false,
             truncation_reason: screenpipe_a11y::tree::TruncationReason::None,
+            retained_work_pending: false,
             max_depth_reached: 0,
             window_bounds: None,
         }
+    }
+
+    #[test]
+    fn mismatched_ax_tree_is_preserved_but_no_longer_claims_pixel_visibility() {
+        let mut snapshot = make_snap(vec![AccessibilityTreeNode {
+            role: "AXButton".into(),
+            text: "semantic label".into(),
+            on_screen: Some(true),
+            ..Default::default()
+        }]);
+        let original_text = snapshot.text_content.clone();
+
+        detach_tree_from_pixels(&mut snapshot);
+
+        assert_eq!(snapshot.text_content, original_text);
+        assert_eq!(snapshot.nodes[0].text, "semantic label");
+        assert_eq!(snapshot.nodes[0].on_screen, Some(false));
+    }
+
+    #[tokio::test]
+    async fn mismatched_ax_tree_is_durable_but_not_indexed_as_screenshot_text() {
+        let tmp = TempDir::new().unwrap();
+        let snapshot_writer = SnapshotWriter::new(tmp.path(), 80, 1920);
+        let db = DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap();
+        let mut snapshot = make_snap(vec![AccessibilityTreeNode {
+            role: "AXStaticText".into(),
+            text: "fried chicken".into(),
+            on_screen: Some(true),
+            ..Default::default()
+        }]);
+        detach_tree_from_pixels(&mut snapshot);
+        let ctx = CaptureContext {
+            db: &db,
+            snapshot_writer: &snapshot_writer,
+            image: test_image(),
+            captured_at: Utc::now(),
+            monitor_id: 0,
+            device_name: "test_monitor",
+            app_name: Some("Codex"),
+            window_name: None,
+            browser_url: None,
+            document_path: None,
+            focused: true,
+            capture_trigger: "focus_change",
+            pii_removal_scope: PiiRemovalScope::Disabled,
+            languages: vec![],
+            elements_ref_frame_id: None,
+            screenshot_disabled: true,
+            in_meeting: false,
+            monitor_hosts_focus: true,
+            ax_screenshot_coherent: false,
+            focused_window_bounds: None,
+        };
+
+        let result = paired_capture(&ctx, Some(&snapshot), None).await.unwrap();
+        let (indexed_text, tree_json) = db
+            .get_frame_accessibility_data(result.frame_id)
+            .await
+            .unwrap();
+
+        assert!(indexed_text.is_none());
+        let tree_json = tree_json.expect("raw AX tree should remain durable");
+        assert!(tree_json.contains("fried chicken"));
+        assert!(tree_json.contains("\"on_screen\":false"));
     }
 
     #[test]
@@ -1643,12 +2701,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "click",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: false,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
         let snap = rich_meeting_snap();
@@ -1687,12 +2746,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "visual_change",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: true,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
         let snap = rich_meeting_snap();
@@ -1703,6 +2763,10 @@ mod tests {
         assert!(
             result.ocr_duration_ms.is_none(),
             "gate must skip OCR when no text regions are detected"
+        );
+        assert!(
+            !result.ocr_cache_hit,
+            "a no-text gate skip has no cached OCR payload to reuse"
         );
         // The frame is still stored with its accessibility text.
         assert_eq!(result.text_source.as_deref(), Some("accessibility"));
@@ -1728,12 +2792,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "visual_change",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: true,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
         let snap = rich_meeting_snap();
@@ -1747,80 +2812,152 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_focused_monitor_gets_gated_ocr_on_its_own_pixels() {
-        // Multi-monitor: a second monitor's frames inherit the focused
-        // meeting app's NAME while showing unrelated pixels. Since the gate
-        // moved to pixel-exact skipping (#5060), gating them is safe — a
-        // changing dashboard changes the signature and OCRs; only truly
-        // static content skips. This replaced the earlier rule that
-        // exempted non-focused monitors (which existed to protect changing
-        // content from fingerprint-stability starvation).
+    async fn non_focused_monitor_keeps_pixels_without_any_text_or_element_reference() {
         let tmp = TempDir::new().unwrap();
         let snapshot_writer = SnapshotWriter::new(tmp.path(), 80, 1920);
-        let db = DatabaseManager::new("sqlite::memory:", Default::default())
-            .await
-            .unwrap();
-        // Thin a11y text (in-call meeting chrome is typically <100 chars).
-        let snap = make_snap(vec![AccessibilityTreeNode {
-            role: "AXStaticText".into(),
-            text: "Leave meeting".into(),
-            depth: 0,
-            bounds: None,
-            ..Default::default()
-        }]);
-        let make_ctx = |image| CaptureContext {
+        let db = DatabaseManager::new(
+            tmp.path().join("capture.sqlite").to_str().unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let mut snap = rich_meeting_snap();
+        snap.nodes[0].on_screen = Some(true);
+        snap.nodes[0].bounds = Some(screenpipe_a11y::tree::NodeBounds {
+            left: 0.1,
+            top: 0.1,
+            width: 0.8,
+            height: 0.1,
+        });
+        let mut ctx = CaptureContext {
             db: &db,
             snapshot_writer: &snapshot_writer,
-            image,
+            image: strokes_image(),
             captured_at: Utc::now(),
             monitor_id: 1,
             device_name: "monitor_2",
             app_name: Some("zoom.us"),
             window_name: Some("Zoom Meeting"),
-            browser_url: None,
-            document_path: None,
+            browser_url: Some("https://example.com/private"),
+            document_path: Some("/private/document"),
             focused: true,
             capture_trigger: "visual_change",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
-            in_meeting: true,
-            monitor_hosts_focus: false,
+            in_meeting: false,
+            monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
-        let mut gate = OcrGate::new();
-        // Text on this monitor: first sighting OCRs it.
-        let ctx = make_ctx(strokes_image_at(50, 100));
-        let result = paired_capture(&ctx, Some(&snap), Some(&mut gate))
+        // Establish a real focused frame with elements that must not leak
+        // through a reference when this display subsequently loses focus.
+        let focused = paired_capture(&ctx, Some(&snap), None).await.unwrap();
+        assert!(focused.focused);
+        assert_eq!(focused.text_source.as_deref(), Some("accessibility"));
+        // Element projection is asynchronous. Seed the reference target
+        // durably so this check cannot race its background projection.
+        db.execute_raw_sql_write(&format!(
+            "INSERT INTO elements (frame_id, source, role, text) VALUES ({}, 'accessibility', 'AXStaticText', 'reference secret')",
+            focused.frame_id,
+        )).await.unwrap();
+        assert!(!db
+            .get_frame_elements(focused.frame_id, None)
             .await
-            .unwrap();
-        assert!(
-            result.ocr_duration_ms.is_some(),
-            "new text on a non-focused monitor must be OCR'd"
-        );
-        // Content changes (a second text line appears): the union crop's
-        // pixels differ → OCR again. This is the coverage the old
-        // fingerprint gate starved. (Note: purely MOVED text is skipped by
-        // design — the union crop follows it and its pixels are identical.)
-        let mut canvas = image::RgbImage::from_pixel(400, 300, image::Rgb([235, 235, 235]));
-        for (y0, strokes) in [(100u32, 10u32), (200, 6)] {
-            for s in 0..strokes {
-                let sx = 50 + s * 7;
-                for dy in 0..12 {
-                    for dx in 0..3 {
-                        canvas.put_pixel(sx + dx, y0 + dy, image::Rgb([10, 10, 10]));
-                    }
+            .unwrap()
+            .is_empty());
+        ctx.elements_ref_frame_id = Some(focused.frame_id);
+        ctx.monitor_hosts_focus = false;
+        ctx.in_meeting = true;
+
+        let regions = detect_text_regions(&ctx.image);
+        let union = union_region(&regions, UNION_PAD_PX, 400, 300).unwrap();
+        let signature =
+            image_pixel_signature(
+                &ctx.image
+                    .crop_imm(union.x, union.y, union.width, union.height),
+            );
+        let mut cached_gate = OcrGate::new();
+        assert_eq!(cached_gate.observe("unknown", signature), OcrDecision::Ocr);
+        cached_gate.ocr_indexed("unknown", "cached background secret", "[]");
+        let mut empty_gate = OcrGate::new();
+        // Cover a stale cache, a new gate, no gate, absent AX, and text-only
+        // pause mode. The first case would have reused OCR before this fix.
+        for (gate, with_tree, screenshot_disabled) in [
+            (Some(&mut cached_gate), true, false),
+            (Some(&mut empty_gate), true, false),
+            (None, true, false),
+            (None, false, false),
+            (None, true, true),
+        ] {
+            ctx.captured_at += chrono::Duration::seconds(1);
+            ctx.screenshot_disabled = screenshot_disabled;
+            let result = paired_capture(&ctx, with_tree.then_some(&snap), gate)
+                .await
+                .unwrap();
+            assert!(
+                !result.focused,
+                "background frames must not anchor UI event text"
+            );
+            assert_eq!(result.ocr_duration_ms, None);
+            assert_eq!(result.ocr_gate_decision, None);
+            assert_eq!(result.ocr_gate_detect_duration, None);
+            assert!(!result.ocr_cache_hit);
+            assert_eq!(result.accessibility_text, None);
+            assert_eq!(result.text_source, None);
+            assert_eq!(result.content_hash, None);
+            assert_eq!(result.app_name, None);
+            assert_eq!(result.window_name, None);
+            assert_eq!(result.browser_url, None);
+            assert_eq!(
+                db.get_frame_accessibility_data(result.frame_id)
+                    .await
+                    .unwrap(),
+                (None, None)
+            );
+            assert!(db
+                .get_frame_elements(result.frame_id, None)
+                .await
+                .unwrap()
+                .is_empty());
+            let stored = db.query_raw_sql(&format!(
+                "SELECT full_text, text_json, accessibility_text, accessibility_tree_json, text_source, document_path, browser_url, app_name, window_name, content_hash, simhash, elements_ref_frame_id, focused FROM frames WHERE id = {}",
+                result.frame_id,
+            )).await.unwrap();
+            let row = stored[0].as_object().unwrap();
+            for (column, value) in row {
+                if column == "focused" {
+                    assert_eq!(*value, serde_json::json!(0));
+                } else {
+                    assert!(
+                        value.is_null(),
+                        "background column {column} retained {value}"
+                    );
                 }
             }
+            if screenshot_disabled {
+                assert!(result.snapshot_path.is_empty());
+            } else {
+                assert!(std::path::Path::new(&result.snapshot_path).is_file());
+                assert_eq!(
+                    db.get_frame(result.frame_id).await.unwrap().unwrap().0,
+                    result.snapshot_path
+                );
+            }
         }
-        let ctx2 = make_ctx(Arc::new(DynamicImage::ImageRgb8(canvas)));
-        let result2 = paired_capture(&ctx2, Some(&snap), Some(&mut gate))
-            .await
-            .unwrap();
-        assert!(
-            result2.ocr_duration_ms.is_some(),
-            "changed content on a non-focused monitor must re-OCR"
+        // Returning focus restores the normal text path; no global disable or
+        // destructive OCR-cache reset is needed.
+        ctx.monitor_hosts_focus = true;
+        ctx.screenshot_disabled = false;
+        ctx.in_meeting = false;
+        ctx.elements_ref_frame_id = None;
+        let restored = paired_capture(&ctx, Some(&snap), None).await.unwrap();
+        assert_eq!(restored.text_source.as_deref(), Some("accessibility"));
+        assert_eq!(restored.accessibility_text, focused.accessibility_text);
+        assert_eq!(
+            cached_gate.indexed_text("unknown"),
+            Some(("cached background secret", "[]"))
         );
     }
 
@@ -1844,12 +2981,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "visual_change",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: true,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
         let mut gate = OcrGate::new();
@@ -1860,6 +2998,7 @@ mod tests {
             result.ocr_duration_ms.is_some(),
             "new text crop must run OCR"
         );
+        assert!(!result.ocr_cache_hit, "a real OCR run is a cache miss");
         // Gate telemetry travels out with the result for PipelineMetrics.
         assert_eq!(result.ocr_gate_decision, Some(OcrGateDecision::CropOcr));
         assert!(
@@ -1873,6 +3012,10 @@ mod tests {
         assert!(
             result2.ocr_duration_ms.is_none(),
             "unchanged text crop must not re-run OCR"
+        );
+        assert!(
+            result2.ocr_cache_hit,
+            "unchanged indexed text must reuse the cached OCR payload"
         );
         assert_eq!(result2.ocr_gate_decision, Some(OcrGateDecision::Skip));
         assert!(
@@ -1938,12 +3081,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "visual_change",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: true,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: bounds,
         };
 
@@ -1996,12 +3140,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "visual_change",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: true,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: Some(bounds),
         };
 
@@ -2039,6 +3184,10 @@ mod tests {
         );
         assert_eq!(moved.ocr_gate_decision, Some(OcrGateDecision::Skip));
         assert!(
+            moved.ocr_cache_hit,
+            "moved identical content must reuse the remapped cached OCR payload"
+        );
+        assert!(
             moved.ocr_gate_detect_duration.is_some(),
             "detect ran (interval elapsed) and produced the skip"
         );
@@ -2067,12 +3216,13 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "visual_change",
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
             in_meeting: true,
             monitor_hosts_focus: true,
+            ax_screenshot_coherent: true,
             focused_window_bounds: None,
         };
 
@@ -2098,6 +3248,10 @@ mod tests {
             retried.ocr_duration_ms.is_some(),
             "layout unpersisted by the failed insert must be retried"
         );
+        assert!(
+            !retried.ocr_cache_hit,
+            "retrying uncommitted OCR work is not a cache hit"
+        );
 
         // Now durably stored: the identical frame skips OCR.
         let settled = paired_capture(&ctx_ok, None, Some(&mut gate))
@@ -2106,6 +3260,10 @@ mod tests {
         assert!(
             settled.ocr_duration_ms.is_none(),
             "persisted layout must not re-OCR"
+        );
+        assert!(
+            settled.ocr_cache_hit,
+            "the settled identical frame must reuse the persisted OCR payload"
         );
     }
 

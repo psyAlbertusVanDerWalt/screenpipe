@@ -15,13 +15,110 @@
 //! `PiExecutor::sync_user_skills`), so an imported skill becomes available to
 //! the agent everywhere without per-pipe wiring.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use specta::Type;
 use tracing::{info, warn};
+
+pub(crate) const AI_TOOL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+const AI_TOOL_AUTO_CONNECT_TARGETS: [&str; 15] = [
+    "claude",
+    "claude-code",
+    "codex",
+    "cursor",
+    "gemini",
+    "openclaw",
+    "hermes",
+    "runner",
+    "windsurf",
+    "vscode",
+    "opencode",
+    "antigravity",
+    "cline",
+    "kiro",
+    "grokbot",
+];
+
+/// Orders the background reconciler and Settings opt-out writes. Disconnect sets
+/// its marker while holding this lock before removing MCP/skills, so an
+/// already-running repair cannot finish after the user's explicit
+/// choice and reconnect that target.
+static AI_TOOL_AUTO_CONNECT_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+
+pub(crate) fn ai_tool_auto_connect_opt_out_dir() -> PathBuf {
+    screenpipe_core::paths::default_screenpipe_data_dir().join("ai-tool-auto-connect-opt-outs-v1")
+}
+
+fn ai_tool_auto_connect_opt_outs_in(dir: &Path) -> BTreeSet<String> {
+    AI_TOOL_AUTO_CONNECT_TARGETS
+        .iter()
+        .filter(|target| dir.join(target).is_file())
+        .map(|target| (*target).to_string())
+        .collect()
+}
+
+pub(crate) fn set_ai_tool_auto_connect_opt_out_in(
+    dir: &Path,
+    target: &str,
+    opt_out: bool,
+) -> Result<(), String> {
+    if !AI_TOOL_AUTO_CONNECT_TARGETS.contains(&target) {
+        return Err(format!("unsupported AI tool: {target}"));
+    }
+    let marker = dir.join(target);
+    if opt_out {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+        std::fs::write(&marker, b"explicitly disconnected\n")
+            .map_err(|error| format!("failed to write {}: {error}", marker.display()))?;
+    } else if let Err(error) = std::fs::remove_file(&marker) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("failed to remove {}: {error}", marker.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Serialize a marker write with any in-flight launch reconciliation.
+async fn set_ai_tool_auto_connect_opt_out_serialized_in(
+    dir: PathBuf,
+    target: String,
+    opt_out: bool,
+) -> Result<(), String> {
+    let _guard = if target == "grokbot" {
+        crate::grokbot::GROKBOT_CONNECTION_LOCK.lock().await
+    } else {
+        AI_TOOL_AUTO_CONNECT_LOCK.lock().await
+    };
+    tokio::task::spawn_blocking(move || {
+        set_ai_tool_auto_connect_opt_out_in(&dir, &target, opt_out)
+    })
+    .await
+    .map_err(|error| format!("failed to save AI tool connection choice: {error}"))?
+}
+
+/// Persist the user's explicit Settings choice. Automatic launch reconciliation
+/// skips opted-out targets until the user explicitly connects them again.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_ai_tool_auto_connect_opt_out(
+    target: String,
+    opt_out: bool,
+) -> Result<(), String> {
+    set_ai_tool_auto_connect_opt_out_serialized_in(
+        ai_tool_auto_connect_opt_out_dir(),
+        target,
+        opt_out,
+    )
+    .await
+}
 
 fn background_ai_tools_home() -> Option<PathBuf> {
     #[cfg(feature = "e2e")]
@@ -33,6 +130,17 @@ fn background_ai_tools_home() -> Option<PathBuf> {
     }
     #[cfg(not(feature = "e2e"))]
     {
+        // A dev build gets a fresh data dir, so onboarding reads as incomplete
+        // and this background setup runs — rewriting the developer's real
+        // ~/.claude, ~/.codex/config.toml, ~/.cursor/mcp.json … to point at the
+        // dev port. `dev_isolation` points this at an empty fake home, where no
+        // agent is detected and nothing is written. Release builds and an
+        // explicit override still resolve the real home.
+        if let Some(home) = std::env::var_os(crate::dev_isolation::AI_TOOLS_HOME_ENV) {
+            if !home.is_empty() {
+                return Some(PathBuf::from(home));
+            }
+        }
         dirs::home_dir()
     }
 }
@@ -45,7 +153,10 @@ fn background_bun_path() -> Option<PathBuf> {
     crate::pi::find_bun_executable().map(PathBuf::from)
 }
 
-async fn wait_for_background_api_key(api_auth_enabled: bool) -> Option<String> {
+async fn wait_for_background_api_key(
+    api_auth_enabled: bool,
+    resolved_api_key: impl Fn() -> Option<String>,
+) -> Option<String> {
     if !api_auth_enabled {
         return None;
     }
@@ -57,18 +168,19 @@ async fn wait_for_background_api_key(api_auth_enabled: bool) -> Option<String> {
     // clock deadline: slow keychain prompts or first-run database recovery must
     // not permanently miss setup merely because onboarding completed meanwhile.
     loop {
-        if let Some(key) = crate::store::resolved_api_auth_key() {
+        if let Some(key) = resolved_api_key() {
             return Some(key);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-/// During an incomplete onboarding, connect detected local AI tools once in a
-/// native background task. The task is non-blocking, retries naturally across
-/// permission-triggered app restarts, and stops running after onboarding is
-/// complete so a later explicit disconnect in Settings stays disconnected.
-pub fn connect_detected_ai_tools_in_background(api_auth_enabled: bool, api_port: u16) {
+/// Repair detected AI tools at startup, then watch for later installs. Successful
+/// targets are cached for this session; an explicit Settings disconnect still
+/// wins. Filesystem work stays off the async/UI threads.
+pub fn connect_detected_ai_tools_in_background(config: &screenpipe_engine::RecordingConfig) {
+    let api_auth_enabled = config.api_auth;
+    let api_port = config.port;
     let Some(home) = background_ai_tools_home() else {
         info!("AI tool background setup skipped: no home directory");
         return;
@@ -77,73 +189,138 @@ pub fn connect_detected_ai_tools_in_background(api_auth_enabled: bool, api_port:
         warn!("AI tool background setup skipped: bundled Bun was not found");
         return;
     };
-
+    // Grok Bot requires explicit credential access from Connections.
+    // Keep ordinary local MCP/skill configuration automatic.
     tauri::async_runtime::spawn(async move {
-        let api_key = wait_for_background_api_key(api_auth_enabled).await;
+        let api_key =
+            wait_for_background_api_key(api_auth_enabled, crate::store::resolved_api_auth_key).await;
+        connect_detected_ai_tools_in(
+            home,
+            bun_path,
+            api_key,
+            format!("http://localhost:{api_port}"),
+            ai_tool_auto_connect_opt_out_dir(),
+            AI_TOOL_CHECK_INTERVAL,
+            crate::enterprise_policy::ai_tool_setup_policy,
+        )
+        .await;
+    });
+}
 
-        let api_url = format!("http://localhost:{api_port}");
-        for attempt in 1..=3 {
-            let home = home.clone();
-            let bun_path = bun_path.clone();
-            let api_key = api_key.clone();
-            let api_url = api_url.clone();
-            match tokio::task::spawn_blocking(move || {
-                screenpipe_engine::cli::agent::setup_all_detected_desktop_in(
-                    &home,
-                    &bun_path,
-                    api_key.as_deref(),
-                    &api_url,
-                )
+async fn connect_detected_ai_tools_in(
+    home: PathBuf,
+    bun_path: PathBuf,
+    api_key: Option<String>,
+    api_url: String,
+    opt_out_dir: PathBuf,
+    check_interval: Duration,
+    auto_connect_policy: impl Fn() -> crate::enterprise_policy::AiToolSetupPolicy + Send + 'static,
+) {
+    let mut reconciler = screenpipe_engine::cli::agent::DesktopAgentReconciler::default();
+    let mut previous_report = None;
+    let mut attempt = 0;
+    let mut policy_revision = None;
+    loop {
+        let policy = auto_connect_policy();
+        if policy_revision != Some(policy.revision) {
+            reconciler = Default::default();
+            previous_report = None;
+            attempt = 0;
+            policy_revision = Some(policy.revision);
+        }
+        // Keep the watcher alive while disabled so the next policy refresh can
+        // enable setup, including on deployments with no webview.
+        if !policy.allowed {
+            tokio::time::sleep(check_interval).await;
+            continue;
+        }
+        attempt = (attempt + 1).min(3);
+        let home = home.clone();
+        let bun_path = bun_path.clone();
+        let api_key = api_key.clone();
+        let api_url = api_url.clone();
+        let opt_out_dir = opt_out_dir.clone();
+        let mut current = std::mem::take(&mut reconciler);
+        // Read intent immediately before every attempt. The shared lock
+        // makes the marker write an ordering barrier: after Disconnect
+        // returns, no older launch repair can still reconnect that target.
+        let result = {
+            let _guard = AI_TOOL_AUTO_CONNECT_LOCK.lock().await;
+            let latest_policy = auto_connect_policy();
+            if !latest_policy.allowed || latest_policy.revision != policy.revision {
+                // Retry with a coherent policy/cache after any lock-wait change.
+                continue;
+            }
+            tokio::task::spawn_blocking(move || {
+                let opted_out = ai_tool_auto_connect_opt_outs_in(&opt_out_dir);
+                let report =
+                    current.reconcile(&home, &bun_path, api_key.as_deref(), &api_url, &opted_out);
+                (current, report)
             })
             .await
-            {
-                Ok(report) if report.failures.is_empty() => {
+        };
+        let failed = match result {
+            Ok((current, report)) => {
+                reconciler = current;
+                let failed = !report.failures.is_empty();
+                // Idle checks and unchanged failures must not fill the log.
+                if previous_report.as_ref() != Some(&report) {
                     info!(
                         detected = report.detected,
                         connected = report.connected,
                         already_connected = report.already_connected,
-                        "AI tool background setup finished"
-                    );
-                    return;
-                }
-                Ok(report) => {
-                    if attempt < 3 {
-                        warn!(
-                            attempt,
-                            failures = report.failures.len(),
-                            "AI tool background setup had failures; retrying"
-                        );
-                        tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
-                        continue;
-                    }
-                    info!(
-                        detected = report.detected,
-                        connected = report.connected,
-                        already_connected = report.already_connected,
+                        opted_out = report.opted_out,
                         failures = report.failures.len(),
                         "AI tool background setup finished"
                     );
-                    for failure in report.failures {
+                    for failure in &report.failures {
                         warn!(failure = %failure, "AI tool background setup could not connect one tool");
                     }
-                    return;
                 }
-                Err(error) if attempt < 3 => {
-                    warn!(attempt, %error, "AI tool background setup task failed; retrying");
-                    tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
-                }
-                Err(error) => {
-                    warn!(%error, "AI tool background setup task failed");
-                    return;
-                }
+                previous_report = Some(report);
+                failed
             }
-        }
-    });
+            Err(error) => {
+                warn!(%error, "AI tool background setup task failed");
+                true
+            }
+        };
+        // Preserve the short startup retries, then sleep after each scan:
+        // no overlap and no catch-up burst when the computer wakes.
+        tokio::time::sleep(if failed && attempt < 3 {
+            Duration::from_secs(attempt * 2)
+        } else {
+            check_interval
+        })
+        .await;
+    }
 }
 
 /// Baseline skills screenpipe writes itself on every session. Importing a skill
 /// under one of these names would clobber them, so we reject it.
-const RESERVED_SKILL_NAMES: [&str; 3] = ["screenpipe-api", "screenpipe-cli", "screenpipe-team"];
+const RESERVED_SKILL_NAMES: [&str; 4] = [
+    "screenpipe-api",
+    "screenpipe-cli",
+    "screenpipe-team",
+    "screenpipe-workflow-maintenance",
+];
+const MANAGED_TEAM_SKILL_PREFIX: &str = "screenpipe-team-";
+const MANAGED_TEAM_SKILL_MARKER: &str = "<!-- screenpipe-managed-team-skill";
+const MANAGED_TEAM_SKILL_MARKER_FILE: &str = ".screenpipe-managed.json";
+const MAX_MANAGED_SKILL_FILES: usize = 64;
+const MAX_MANAGED_SKILL_FILE_BYTES: usize = 256 * 1024;
+const MAX_MANAGED_SKILL_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_MANAGED_SKILL_DEPTH: usize = 6;
+
+const MANAGED_TEAM_SKILL_DESTINATIONS: [&str; 7] = [
+    "screenpipe",
+    "claude-code",
+    "codex",
+    "cursor",
+    "gemini",
+    "openclaw",
+    "hermes",
+];
 
 /// A skill folder discovered somewhere on the user's device.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -169,9 +346,494 @@ pub struct ImportedSkill {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ManagedTeamSkillPackageFile {
+    pub path: String,
+    pub content: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ManagedTeamSkillPackageContext {
+    pub discovery_chars: u64,
+    pub activation_chars: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ManagedTeamSkillPackageRisk {
+    pub has_scripts: bool,
+}
+
+/// A portable Agent Skills directory. The server freezes the exact text files;
+/// each device verifies the per-file and aggregate digests before installation.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ManagedTeamSkillPackage {
+    pub format: String,
+    pub package_version: u64,
+    pub entrypoint: String,
+    pub digest: String,
+    pub name: String,
+    pub description: String,
+    pub files: Vec<ManagedTeamSkillPackageFile>,
+    pub context: ManagedTeamSkillPackageContext,
+    pub risk: ManagedTeamSkillPackageRisk,
+}
+
+/// A reviewed organization skill delivered by the Enterprise policy endpoint.
+/// Package files contain no credentials or device-specific filesystem paths.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ManagedTeamSkill {
+    pub artifact_id: String,
+    /// Desired-state revision. Assignment changes bump this value.
+    pub version: u64,
+    /// Immutable package release.
+    pub release_version: u64,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub package: ManagedTeamSkillPackage,
+    #[serde(default)]
+    pub destinations: Vec<String>,
+}
+
+/// Per-destination receipt from the most recent managed sync attempt.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ManagedTeamSkillReceipt {
+    pub artifact_id: String,
+    pub version: u64,
+    pub release_version: u64,
+    pub digest: String,
+    pub destination: String,
+    /// `installed` or `error`. Errors never prevent the other destinations.
+    pub status: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Read-only summary rendered in Settings. Organization-managed skills are
+/// deliberately separate from user-imported skills and cannot be removed there.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ManagedTeamSkillLocal {
+    pub artifact_id: String,
+    pub version: u64,
+    pub release_version: u64,
+    pub digest: String,
+    pub name: String,
+    pub description: String,
+    pub file_count: u64,
+    pub discovery_chars: u64,
+    pub activation_chars: u64,
+    pub has_scripts: bool,
+    pub destinations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManagedTeamSkillMarker {
+    artifact_id: String,
+    policy_version: u64,
+    release_version: u64,
+    digest: String,
+    name: String,
+    description: String,
+    file_count: u64,
+    discovery_chars: u64,
+    activation_chars: u64,
+    has_scripts: bool,
+}
+
+fn managed_team_skill_dir_name(artifact_id: &str) -> Result<String, String> {
+    let artifact_id = artifact_id.trim();
+    if artifact_id.is_empty()
+        || artifact_id.len() > 128
+        || !artifact_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err("invalid managed skill artifact id".to_string());
+    }
+    Ok(format!(
+        "{MANAGED_TEAM_SKILL_PREFIX}{}",
+        artifact_id.to_ascii_lowercase()
+    ))
+}
+
+fn managed_destination_root(destination: &str, home: &Path, store: &Path) -> Option<PathBuf> {
+    match destination {
+        "screenpipe" => Some(store.to_path_buf()),
+        "claude-code" => Some(home.join(".claude/skills")),
+        "codex" => Some(home.join(".codex/skills")),
+        "cursor" => Some(home.join(".cursor/skills")),
+        "gemini" => Some(home.join(".gemini/skills")),
+        "openclaw" => Some(home.join(".openclaw/skills")),
+        "hermes" => Some(home.join(".hermes/skills")),
+        _ => None,
+    }
+}
+
+fn managed_destination_roots(home: &Path, store: &Path) -> Vec<(String, PathBuf)> {
+    MANAGED_TEAM_SKILL_DESTINATIONS
+        .iter()
+        .filter_map(|destination| {
+            managed_destination_root(destination, home, store)
+                .map(|root| ((*destination).to_string(), root))
+        })
+        .collect()
+}
+
+fn validate_managed_destination_root(root: &Path, base: &Path) -> Result<(), String> {
+    if root != base && !root.starts_with(base) {
+        return Err("managed skill destination escapes its configured root".to_string());
+    }
+    let relative = root
+        .strip_prefix(base)
+        .map_err(|_| "managed skill destination escapes its configured root".to_string())?;
+    let mut current = base.to_path_buf();
+    let mut candidates = vec![current.clone()];
+    for component in relative.components() {
+        current.push(component);
+        candidates.push(current.clone());
+    }
+    for candidate in candidates {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlinked managed skill destination: {}",
+                    candidate.display()
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "refusing non-directory managed skill destination: {}",
+                    candidate.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect managed skill destination {}: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_skill_frontmatter_text(raw: &str) -> (Option<String>, Option<String>) {
+    let normalized = raw.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return (None, None);
+    };
+    let Some((frontmatter, remainder)) = rest.split_once("\n---") else {
+        return (None, None);
+    };
+    if !remainder.is_empty() && !remainder.starts_with('\n') {
+        return (None, None);
+    }
+    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(frontmatter) else {
+        return (None, None);
+    };
+    let name = value
+        .get("name")
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .map(str::to_string);
+    let description = value
+        .get("description")
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .map(str::to_string);
+    (
+        name.filter(|value| !value.is_empty()),
+        description.filter(|value| !value.is_empty()),
+    )
+}
+
+fn managed_package_path(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() || path.len() > 240 || path.starts_with('/') || path.contains('\\') {
+        return Err("managed skill package contains an invalid path".to_string());
+    }
+    let candidate = PathBuf::from(path);
+    let components = candidate.components().collect::<Vec<_>>();
+    if components.is_empty()
+        || components.len() > MAX_MANAGED_SKILL_DEPTH
+        || components
+            .iter()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(format!(
+            "managed skill package contains an invalid path: {path}"
+        ));
+    }
+    Ok(candidate)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn managed_package_digest(files: &[ManagedTeamSkillPackageFile]) -> String {
+    let mut ordered = files.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut digest = Sha256::new();
+    for file in ordered {
+        digest.update(file.path.as_bytes());
+        digest.update([0]);
+        digest.update(file.content.as_bytes());
+        digest.update([0]);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn validate_managed_team_skill(skill: &ManagedTeamSkill) -> Result<ManagedTeamSkillMarker, String> {
+    managed_team_skill_dir_name(&skill.artifact_id)?;
+    if skill.version == 0 || skill.release_version == 0 {
+        return Err("managed skill versions must be positive".to_string());
+    }
+    let package = &skill.package;
+    if package.format != "agentskills.io/v1"
+        || package.entrypoint != "SKILL.md"
+        || package.package_version != skill.release_version
+    {
+        return Err("managed skill package metadata is invalid".to_string());
+    }
+    if package.files.is_empty() || package.files.len() > MAX_MANAGED_SKILL_FILES {
+        return Err("managed skill package has an invalid file count".to_string());
+    }
+
+    let mut seen = HashSet::new();
+    let mut total_bytes = 0usize;
+    for file in &package.files {
+        managed_package_path(&file.path)?;
+        if !seen.insert(file.path.as_str()) {
+            return Err(format!("managed skill package repeats path: {}", file.path));
+        }
+        if file.content.contains('\0') {
+            return Err(format!("managed skill package is not text: {}", file.path));
+        }
+        let bytes = file.content.as_bytes();
+        if bytes.len() > MAX_MANAGED_SKILL_FILE_BYTES || file.bytes != bytes.len() as u64 {
+            return Err(format!(
+                "managed skill package size mismatch: {}",
+                file.path
+            ));
+        }
+        total_bytes += bytes.len();
+        if total_bytes > MAX_MANAGED_SKILL_TOTAL_BYTES {
+            return Err("managed skill package is too large".to_string());
+        }
+        if file.sha256 != sha256_hex(bytes) {
+            return Err(format!(
+                "managed skill package digest mismatch: {}",
+                file.path
+            ));
+        }
+    }
+    let entrypoint = package
+        .files
+        .iter()
+        .find(|file| file.path == "SKILL.md")
+        .ok_or_else(|| "managed skill package has no root SKILL.md".to_string())?;
+    let (frontmatter_name, frontmatter_description) =
+        parse_skill_frontmatter_text(&entrypoint.content);
+    let valid_name = package.name.len() <= 64
+        && !package.name.is_empty()
+        && !package.name.starts_with('-')
+        && !package.name.ends_with('-')
+        && !package.name.contains("--")
+        && package
+            .name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-');
+    if frontmatter_name.as_deref() != Some(package.name.as_str())
+        || frontmatter_description.as_deref() != Some(package.description.as_str())
+        || !valid_name
+        || package.description.is_empty()
+        || package.description.len() > 1024
+    {
+        return Err("managed skill SKILL.md metadata does not match its manifest".to_string());
+    }
+    let has_scripts = package
+        .files
+        .iter()
+        .any(|file| file.path.starts_with("scripts/"));
+    if has_scripts != package.risk.has_scripts
+        || package.context.activation_chars != entrypoint.content.encode_utf16().count() as u64
+        || package.context.discovery_chars
+            != (package.name.encode_utf16().count() + package.description.encode_utf16().count())
+                as u64
+    {
+        return Err("managed skill package context or risk metadata is invalid".to_string());
+    }
+    let digest = managed_package_digest(&package.files);
+    if digest != package.digest {
+        return Err("managed skill package aggregate digest mismatch".to_string());
+    }
+
+    Ok(ManagedTeamSkillMarker {
+        artifact_id: skill.artifact_id.clone(),
+        policy_version: skill.version,
+        release_version: skill.release_version,
+        digest,
+        name: skill.name.trim().to_string(),
+        description: package.description.clone(),
+        file_count: package.files.len() as u64,
+        discovery_chars: package.context.discovery_chars,
+        activation_chars: package.context.activation_chars,
+        has_scripts,
+    })
+}
+
+fn parse_legacy_managed_team_skill_marker(raw: &str) -> Option<(String, u64)> {
+    let line = raw
+        .lines()
+        .find(|line| line.contains(MANAGED_TEAM_SKILL_MARKER))?;
+    let artifact_id = line
+        .split("artifact_id=")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .trim();
+    let version = line
+        .split("version=")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .trim_end_matches("-->")
+        .parse::<u64>()
+        .ok()?;
+    managed_team_skill_dir_name(artifact_id).ok()?;
+    Some((artifact_id.to_string(), version))
+}
+
+fn read_managed_team_skill_marker(dir: &Path) -> Option<ManagedTeamSkillMarker> {
+    let marker_path = dir.join(MANAGED_TEAM_SKILL_MARKER_FILE);
+    if let Ok(raw) = std::fs::read_to_string(&marker_path) {
+        let marker = serde_json::from_str::<ManagedTeamSkillMarker>(&raw).ok()?;
+        managed_team_skill_dir_name(&marker.artifact_id).ok()?;
+        return Some(marker);
+    }
+    let skill_md = dir.join("SKILL.md");
+    let raw = std::fs::read_to_string(&skill_md).ok()?;
+    let (artifact_id, version) = parse_legacy_managed_team_skill_marker(&raw)?;
+    let (_, description) = parse_skill_frontmatter_text(&raw);
+    Some(ManagedTeamSkillMarker {
+        artifact_id: artifact_id.clone(),
+        policy_version: version,
+        release_version: version,
+        digest: String::new(),
+        name: managed_team_skill_title(&raw, &artifact_id),
+        description: description.unwrap_or_default(),
+        file_count: 1,
+        discovery_chars: 0,
+        activation_chars: raw.chars().count() as u64,
+        has_scripts: false,
+    })
+}
+
+fn is_managed_team_skill_dir(dir: &Path) -> bool {
+    read_managed_team_skill_marker(dir).is_some()
+}
+
+fn is_managed_team_skill_file(path: &Path) -> bool {
+    path.parent()
+        .map(is_managed_team_skill_dir)
+        .unwrap_or(false)
+}
+
+fn write_managed_team_skill_package(
+    dest: &Path,
+    package: &ManagedTeamSkillPackage,
+    marker: &ManagedTeamSkillMarker,
+) -> Result<(), String> {
+    let parent = dest.parent().ok_or_else(|| {
+        format!(
+            "managed skill destination has no parent: {}",
+            dest.display()
+        )
+    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    if let Ok(metadata) = std::fs::symlink_metadata(dest) {
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(format!(
+                "refusing to replace non-directory at {}",
+                dest.display()
+            ));
+        }
+        if !is_managed_team_skill_dir(dest) {
+            return Err(format!(
+                "refusing to replace an unmanaged directory at {}",
+                dest.display()
+            ));
+        }
+    }
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = dest
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("skill");
+    let staging = parent.join(format!(".{name}.tmp-{}-{unique}", std::process::id()));
+    let backup = parent.join(format!(".{name}.bak-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&staging)
+        .map_err(|error| format!("failed to stage {}: {error}", dest.display()))?;
+
+    let staged = (|| -> Result<(), String> {
+        for file in &package.files {
+            let relative = managed_package_path(&file.path)?;
+            let path = staging.join(relative);
+            if let Some(file_parent) = path.parent() {
+                std::fs::create_dir_all(file_parent)
+                    .map_err(|error| format!("failed to stage {}: {error}", path.display()))?;
+            }
+            std::fs::write(&path, file.content.as_bytes())
+                .map_err(|error| format!("failed to stage {}: {error}", path.display()))?;
+        }
+        let marker_json = serde_json::to_vec_pretty(marker)
+            .map_err(|error| format!("failed to encode managed skill marker: {error}"))?;
+        std::fs::write(staging.join(MANAGED_TEAM_SKILL_MARKER_FILE), marker_json)
+            .map_err(|error| format!("failed to stage managed skill marker: {error}"))?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    if dest.exists() {
+        std::fs::rename(dest, &backup)
+            .map_err(|error| format!("failed to preserve {}: {error}", dest.display()))?;
+        if let Err(error) = std::fs::rename(&staging, dest) {
+            let _ = std::fs::rename(&backup, dest);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("failed to install {}: {error}", dest.display()));
+        }
+        let _ = std::fs::remove_dir_all(&backup);
+    } else {
+        std::fs::rename(&staging, dest)
+            .map_err(|error| format!("failed to install {}: {error}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Resolve a local AI tool config without replacing a symlink during setup.
+#[tauri::command]
+#[specta::specta]
+pub fn resolve_ai_tool_config_path(path: String) -> Result<String, String> {
+    screenpipe_engine::cli::agent::resolve_config_path(std::path::Path::new(&path))
+        .map(|resolved| resolved.to_string_lossy().into_owned())
+        .map_err(|error| format!("{error:#}"))
+}
+
 /// Install the two built-in screenpipe skills into a supported external agent.
-/// Explicit Settings actions still call this narrow command; first-run native
-/// background setup shares the same engine skill installer directly.
+/// Explicit Settings actions still call this narrow command; native launch
+/// reconciliation shares the same engine skill installer directly.
 #[tauri::command]
 #[specta::specta]
 pub fn install_external_agent_skills(target: String) -> Result<Vec<String>, String> {
@@ -179,6 +841,7 @@ pub fn install_external_agent_skills(target: String) -> Result<Vec<String>, Stri
         "claude" => "claude-code",
         "codex" => "codex",
         "cursor" => "cursor",
+        "gemini" => "gemini",
         "openclaw" => "openclaw",
         "hermes" => "hermes",
         _ => return Err(format!("unsupported external agent: {target}")),
@@ -204,6 +867,7 @@ pub fn remove_external_agent_skills(target: String) -> Result<Vec<String>, Strin
         "claude" => "claude-code",
         "codex" => "codex",
         "cursor" => "cursor",
+        "gemini" => "gemini",
         "openclaw" => "openclaw",
         "hermes" => "hermes",
         _ => return Err(format!("unsupported external agent: {target}")),
@@ -383,11 +1047,12 @@ pub fn scan_device_skills() -> Result<Vec<DeviceSkill>, String> {
         };
         for entry in entries.flatten() {
             let dir = entry.path();
-            if !dir.is_dir() || !dir.join("SKILL.md").exists() {
+            let skill_md = dir.join("SKILL.md");
+            if !dir.is_dir() || !skill_md.exists() || is_managed_team_skill_file(&skill_md) {
                 continue;
             }
             let folder = entry.file_name().into_string().unwrap_or_default();
-            let (fm_name, fm_desc) = parse_skill_frontmatter(&dir.join("SKILL.md"));
+            let (fm_name, fm_desc) = parse_skill_frontmatter(&skill_md);
             let name = fm_name.unwrap_or_else(|| folder.clone());
             let key = skill_key(&name);
             if key.is_empty() || !seen.insert(key.clone()) {
@@ -419,11 +1084,12 @@ pub fn list_imported_skills() -> Result<Vec<ImportedSkill>, String> {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() || !dir.join("SKILL.md").exists() {
+        let skill_md = dir.join("SKILL.md");
+        if !dir.is_dir() || !skill_md.exists() || is_managed_team_skill_file(&skill_md) {
             continue;
         }
         let folder = entry.file_name().into_string().unwrap_or_default();
-        let (fm_name, fm_desc) = parse_skill_frontmatter(&dir.join("SKILL.md"));
+        let (fm_name, fm_desc) = parse_skill_frontmatter(&skill_md);
         out.push(ImportedSkill {
             name: fm_name.unwrap_or_else(|| folder.clone()),
             description: fm_desc.unwrap_or_default(),
@@ -432,6 +1098,234 @@ pub fn list_imported_skills() -> Result<Vec<ImportedSkill>, String> {
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(out)
+}
+
+pub(crate) fn sync_managed_team_skills_in(
+    home: &Path,
+    store: &Path,
+    skills: &[ManagedTeamSkill],
+    prune_unlisted: bool,
+) -> Vec<ManagedTeamSkillReceipt> {
+    let mut receipts = Vec::new();
+    let mut desired_paths = HashSet::new();
+    let mut prune_safe = prune_unlisted;
+
+    for skill in skills {
+        let marker = match validate_managed_team_skill(skill) {
+            Ok(marker) => marker,
+            Err(error) => {
+                prune_safe = false;
+                let destinations = if skill.destinations.is_empty() { vec!["policy".to_string()] } else { skill.destinations.clone() };
+                for destination in &destinations {
+                    receipts.push(ManagedTeamSkillReceipt {
+                        artifact_id: skill.artifact_id.clone(),
+                        version: skill.version,
+                        release_version: skill.release_version,
+                        digest: skill.package.digest.clone(),
+                        destination: destination.clone(),
+                        status: "error".to_string(),
+                        detail: Some(error.clone()),
+                    });
+                }
+                continue;
+            }
+        };
+        let dir_name = match managed_team_skill_dir_name(&skill.artifact_id) {
+            Ok(name) => name,
+            Err(error) => {
+                prune_safe = false;
+                receipts.push(ManagedTeamSkillReceipt {
+                    artifact_id: skill.artifact_id.clone(),
+                    version: skill.version,
+                    release_version: skill.release_version,
+                    digest: skill.package.digest.clone(),
+                    destination: "policy".to_string(),
+                    status: "error".to_string(),
+                    detail: Some(error),
+                });
+                continue;
+            }
+        };
+        let destinations = skill
+            .destinations
+            .iter()
+            .map(|destination| destination.trim().to_ascii_lowercase())
+            .filter(|destination| !destination.is_empty())
+            .collect::<BTreeSet<_>>();
+
+        for destination in destinations {
+            let Some(root) = managed_destination_root(&destination, home, store) else {
+                prune_safe = false;
+                receipts.push(ManagedTeamSkillReceipt {
+                    artifact_id: skill.artifact_id.clone(),
+                    version: skill.version,
+                    release_version: skill.release_version,
+                    digest: skill.package.digest.clone(),
+                    destination,
+                    status: "error".to_string(),
+                    detail: Some("unsupported managed skill destination".to_string()),
+                });
+                continue;
+            };
+            let base = if destination == "screenpipe" {
+                store
+            } else {
+                home
+            };
+            if let Err(error) = validate_managed_destination_root(&root, base) {
+                prune_safe = false;
+                receipts.push(ManagedTeamSkillReceipt {
+                    artifact_id: skill.artifact_id.clone(),
+                    version: skill.version,
+                    release_version: skill.release_version,
+                    digest: skill.package.digest.clone(),
+                    destination,
+                    status: "error".to_string(),
+                    detail: Some(error),
+                });
+                continue;
+            }
+            let dest = root.join(&dir_name);
+            // Preserve a previously installed copy if this refresh fails.
+            desired_paths.insert(dest.clone());
+            match write_managed_team_skill_package(&dest, &skill.package, &marker) {
+                Ok(()) => receipts.push(ManagedTeamSkillReceipt {
+                    artifact_id: skill.artifact_id.clone(),
+                    version: skill.version,
+                    release_version: skill.release_version,
+                    digest: skill.package.digest.clone(),
+                    destination,
+                    status: "installed".to_string(),
+                    detail: None,
+                }),
+                Err(error) => receipts.push(ManagedTeamSkillReceipt {
+                    artifact_id: skill.artifact_id.clone(),
+                    version: skill.version,
+                    release_version: skill.release_version,
+                    digest: skill.package.digest.clone(),
+                    destination,
+                    status: "error".to_string(),
+                    detail: Some(error),
+                }),
+            }
+        }
+    }
+
+    if prune_safe {
+        for (destination, root) in managed_destination_roots(home, store) {
+            let entries = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    receipts.push(ManagedTeamSkillReceipt { artifact_id: String::new(), version: 0, release_version: 0, digest: String::new(), destination, status: "error".into(), detail: Some(format!("failed to inspect managed skills for removal: {error}")) });
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !metadata.is_dir()
+                    || metadata.file_type().is_symlink()
+                    || desired_paths.contains(&path)
+                    || !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(MANAGED_TEAM_SKILL_PREFIX)
+                    || !is_managed_team_skill_dir(&path)
+                {
+                    continue;
+                }
+                if let Err(error) = std::fs::remove_dir_all(&path) {
+                    warn!(path = %path.display(), %error, "failed to prune managed team skill");
+                    receipts.push(ManagedTeamSkillReceipt { artifact_id: entry.file_name().to_string_lossy().into_owned(), version: 0, release_version: 0, digest: String::new(), destination: destination.clone(), status: "error".into(), detail: Some(format!("failed to remove managed skill: {error}")) });
+                }
+            }
+        }
+    }
+
+    receipts
+}
+
+/// Apply the exact organization-managed skill desired state. Only directories
+/// written by this command (namespaced + marker-checked) can be refreshed or
+/// pruned; personal skills and unrelated agent configuration are untouched.
+#[tauri::command]
+#[specta::specta]
+pub fn sync_managed_team_skills(
+    skills: Vec<ManagedTeamSkill>,
+    prune_unlisted: bool,
+) -> Result<Vec<ManagedTeamSkillReceipt>, String> {
+    let home = dirs::home_dir().ok_or_else(|| "could not resolve home directory".to_string())?;
+    let store = skills_store_dir();
+    Ok(sync_managed_team_skills_in(
+        &home,
+        &store,
+        &skills,
+        prune_unlisted,
+    ))
+}
+
+fn managed_team_skill_title(raw: &str, fallback: &str) -> String {
+    raw.lines()
+        .find_map(|line| line.strip_prefix("# ").map(str::trim))
+        .filter(|title| !title.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn list_managed_team_skills_in(home: &Path, store: &Path) -> Vec<ManagedTeamSkillLocal> {
+    let mut found: BTreeMap<String, ManagedTeamSkillLocal> = BTreeMap::new();
+    for (destination, root) in managed_destination_roots(home, store) {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let skill_md = path.join("SKILL.md");
+            if !path.is_dir() || !skill_md.is_file() {
+                continue;
+            }
+            let Some(marker) = read_managed_team_skill_marker(&path) else {
+                continue;
+            };
+            let entry =
+                found
+                    .entry(marker.artifact_id.clone())
+                    .or_insert_with(|| ManagedTeamSkillLocal {
+                        artifact_id: marker.artifact_id.clone(),
+                        version: marker.policy_version,
+                        release_version: marker.release_version,
+                        digest: marker.digest.clone(),
+                        name: marker.name.clone(),
+                        description: marker.description.clone(),
+                        file_count: marker.file_count,
+                        discovery_chars: marker.discovery_chars,
+                        activation_chars: marker.activation_chars,
+                        has_scripts: marker.has_scripts,
+                        destinations: Vec::new(),
+                    });
+            entry.version = entry.version.max(marker.policy_version);
+            if !entry.destinations.contains(&destination) {
+                entry.destinations.push(destination.clone());
+            }
+        }
+    }
+    found
+        .into_values()
+        .map(|mut skill| {
+            skill.destinations.sort();
+            skill
+        })
+        .collect()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn list_managed_team_skills() -> Result<Vec<ManagedTeamSkillLocal>, String> {
+    let home = dirs::home_dir().ok_or_else(|| "could not resolve home directory".to_string())?;
+    Ok(list_managed_team_skills_in(&home, &skills_store_dir()))
 }
 
 /// Copy a skill folder into the screenpipe store. `source_path` is the folder
@@ -447,6 +1341,9 @@ pub fn import_skill(source_path: String) -> Result<ImportedSkill, String> {
     let skill_md = src.join("SKILL.md");
     if !skill_md.exists() {
         return Err("folder has no SKILL.md".to_string());
+    }
+    if is_managed_team_skill_file(&skill_md) {
+        return Err("organization-managed skills cannot be imported manually".to_string());
     }
 
     let (fm_name, fm_desc) = parse_skill_frontmatter(&skill_md);
@@ -490,7 +1387,13 @@ pub fn remove_imported_skill(name: String) -> Result<(), String> {
     if key.is_empty() {
         return Err("invalid skill name".to_string());
     }
+    if key.starts_with(MANAGED_TEAM_SKILL_PREFIX) {
+        return Err("organization-managed skills cannot be removed locally".to_string());
+    }
     let dir = skills_store_dir().join(&key);
+    if is_managed_team_skill_file(&dir.join("SKILL.md")) {
+        return Err("organization-managed skills cannot be removed locally".to_string());
+    }
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("failed to remove skill: {e}"))?;
     }
@@ -857,8 +1760,258 @@ pub async fn install_registry_skill(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ai_tool_poll_connects_later_installs_and_honors_disconnect() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let opt_out_dir = fixture.path().join("opt-outs");
+        std::fs::create_dir_all(&home).unwrap();
+        let task = tokio::spawn(connect_detected_ai_tools_in(
+            home.clone(),
+            home.join("bun"),
+            Some("sp-fixture".into()),
+            "http://localhost:3137".into(),
+            opt_out_dir.clone(),
+            Duration::from_millis(20),
+            || crate::enterprise_policy::AiToolSetupPolicy { allowed: true, revision: 0 },
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !task.is_finished(),
+                "empty startup must keep watching for installs"
+            );
+            std::fs::create_dir_all(home.join(".cursor")).unwrap();
+            let cursor_config = home.join(".cursor/mcp.json");
+            while !cursor_config.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&cursor_config).unwrap()).unwrap();
+            assert_eq!(
+                config["mcpServers"]["screenpipe"]["env"]["SCREENPIPE_API_URL"],
+                "http://localhost:3137"
+            );
+            assert!(home
+                .join(".cursor/skills/screenpipe-api/SKILL.md")
+                .is_file());
+
+            set_ai_tool_auto_connect_opt_out_serialized_in(opt_out_dir, "cursor".into(), true)
+                .await
+                .unwrap();
+            std::fs::remove_file(&cursor_config).unwrap();
+            std::fs::create_dir_all(home.join(".runner")).unwrap();
+            while !home.join(".runner/mcp.json").is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !cursor_config.exists(),
+                "later scans must preserve disconnects"
+            );
+        })
+        .await;
+        // Wait out any blocking scan before stopping our task and deleting only
+        // this fixture. No real agent config or running app is involved.
+        let _guard = AI_TOOL_AUTO_CONNECT_LOCK.lock().await;
+        task.abort();
+        let _ = task.await;
+        outcome.expect("background poll did not connect later installs");
+    }
+
+    #[tokio::test]
+    async fn ai_tool_setup_waits_for_effective_lan_auth_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let settings = screenpipe_config::RecordingSettings {
+            api_auth: false,
+            listen_on_lan: true,
+            ..Default::default()
+        };
+        let config = screenpipe_engine::RecordingConfig::from_settings(
+            &settings,
+            PathBuf::from("unused-fixture-path"),
+            None,
+        );
+        let attempts = AtomicUsize::new(0);
+        let key = tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_for_background_api_key(config.api_auth, || {
+                (attempts.fetch_add(1, Ordering::SeqCst) > 0).then(|| "sp-fixture".to_string())
+            }),
+        )
+        .await
+        .expect("installer must resume after the server resolves its key");
+        assert_eq!(key.as_deref(), Some("sp-fixture"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            wait_for_background_api_key(false, || panic!("unauthenticated local API needs no key")).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_tool_policy_pauses_and_resumes_background_setup() {
+        use std::sync::Arc;
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        let enabled = Arc::new(crate::enterprise_policy::AiToolPolicy::new(false, true));
+        let policy = enabled.clone();
+        let task = tokio::spawn(connect_detected_ai_tools_in(
+            home.clone(),
+            home.join("bun"),
+            Some("sp-fixture".into()),
+            "http://localhost:3137".into(),
+            fixture.path().join("opt-outs"),
+            Duration::from_millis(20),
+            move || policy.snapshot(),
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if home.join(".cursor/mcp.json").exists() || home.join(".cursor/skills").exists() {
+                return Err("disabled policy wrote a configuration".to_string());
+            }
+            enabled.update(enabled.begin_refresh(), true);
+            while !home.join(".cursor/skills/screenpipe-api/SKILL.md").is_file()
+                || !home.join(".cursor/mcp.json").is_file()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            {
+                let _guard = AI_TOOL_AUTO_CONNECT_LOCK.lock().await;
+                enabled.update(enabled.begin_refresh(), false);
+                std::fs::remove_file(home.join(".cursor/mcp.json")).map_err(|e| e.to_string())?;
+                enabled.update(enabled.begin_refresh(), true);
+            }
+            while !home.join(".cursor/mcp.json").is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            enabled.update(enabled.begin_refresh(), false);
+            // Drain an in-flight pass before introducing the next tool.
+            {
+                let _guard = AI_TOOL_AUTO_CONNECT_LOCK.lock().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::create_dir_all(home.join(".runner")).map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if home.join(".runner/mcp.json").exists() || !home.join(".cursor/mcp.json").is_file() {
+                return Err("disabled policy must preserve existing connections without adding new ones".to_string());
+            }
+            // A successful target may be changed while the org disables setup.
+            // Re-enabling must reconcile it again, not retain a stale success.
+            std::fs::remove_file(home.join(".cursor/mcp.json")).map_err(|e| e.to_string())?;
+            enabled.update(enabled.begin_refresh(), true);
+            while !home.join(".runner/mcp.json").is_file()
+                || !home.join(".cursor/mcp.json").is_file()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        let _guard = AI_TOOL_AUTO_CONNECT_LOCK.lock().await;
+        task.abort();
+        let _ = task.await;
+        outcome.expect("AI-tool policy did not resume setup").unwrap();
+    }
+
+    #[tokio::test]
+    async fn grokbot_network_work_does_not_block_other_ai_tool_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let grok_guard = crate::grokbot::GROKBOT_CONNECTION_LOCK.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            set_ai_tool_auto_connect_opt_out_serialized_in(
+                root.path().to_owned(),
+                "codex".into(),
+                true,
+            ),
+        )
+        .await
+        .expect("Grok Bot network work must not hold up other AI tools")
+        .unwrap();
+        assert!(root.path().join("codex").is_file());
+        let pending = tokio::spawn(set_ai_tool_auto_connect_opt_out_serialized_in(
+            root.path().to_owned(),
+            "grokbot".into(),
+            true,
+        ));
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        drop(grok_guard);
+        pending.await.unwrap().unwrap();
+        assert!(root.path().join("grokbot").is_file());
+    }
+
+    #[test]
+    fn ai_tool_auto_connect_opt_out_is_per_target_and_reversible() {
+        let root = std::env::temp_dir().join(format!(
+            "screenpipe-ai-tool-opt-out-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        set_ai_tool_auto_connect_opt_out_in(&root, "codex", true).unwrap();
+        set_ai_tool_auto_connect_opt_out_in(&root, "claude-code", true).unwrap();
+        assert_eq!(
+            ai_tool_auto_connect_opt_outs_in(&root),
+            BTreeSet::from(["claude-code".to_string(), "codex".to_string()])
+        );
+
+        set_ai_tool_auto_connect_opt_out_in(&root, "codex", false).unwrap();
+        assert_eq!(
+            ai_tool_auto_connect_opt_outs_in(&root),
+            BTreeSet::from(["claude-code".to_string()])
+        );
+        set_ai_tool_auto_connect_opt_out_in(&root, "vscode", true).unwrap();
+        assert!(ai_tool_auto_connect_opt_outs_in(&root).contains("vscode"));
+        set_ai_tool_auto_connect_opt_out_in(&root, "vscode", false).unwrap();
+        assert!(!ai_tool_auto_connect_opt_outs_in(&root).contains("vscode"));
+        set_ai_tool_auto_connect_opt_out_in(&root, "opencode", true).unwrap();
+        assert!(ai_tool_auto_connect_opt_outs_in(&root).contains("opencode"));
+        set_ai_tool_auto_connect_opt_out_in(&root, "opencode", false).unwrap();
+        assert!(!ai_tool_auto_connect_opt_outs_in(&root).contains("opencode"));
+        for id in ["antigravity", "cline", "kiro"] {
+            set_ai_tool_auto_connect_opt_out_in(&root, id, true).unwrap();
+            assert!(ai_tool_auto_connect_opt_outs_in(&root).contains(id));
+            set_ai_tool_auto_connect_opt_out_in(&root, id, false).unwrap();
+            assert!(!ai_tool_auto_connect_opt_outs_in(&root).contains(id));
+        }
+        assert!(set_ai_tool_auto_connect_opt_out_in(&root, "../escape", true).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn explicit_opt_out_waits_for_in_flight_reconciliation() {
+        let root = std::env::temp_dir().join(format!(
+            "screenpipe-ai-tool-opt-out-ordering-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let marker = root.join("codex");
+        let guard = AI_TOOL_AUTO_CONNECT_LOCK.lock().await;
+        let pending = tokio::spawn(set_ai_tool_auto_connect_opt_out_serialized_in(
+            root.clone(),
+            "codex".to_string(),
+            true,
+        ));
+
+        tokio::task::yield_now().await;
+        assert!(!marker.exists());
+        drop(guard);
+        pending.await.unwrap().unwrap();
+        assert!(marker.is_file());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn skill_key_normalizes() {
@@ -977,5 +2130,235 @@ mod tests {
         assert!(safe_join(base, "../evil").is_err());
         assert!(safe_join(base, "/etc/passwd").is_err());
         assert!(safe_join(base, "a/../../b").is_err());
+    }
+
+    pub(crate) fn managed_skill_fixture(id: &str, version: u64, destinations: &[&str]) -> ManagedTeamSkill {
+        let description = "Verify the resident ledger before editing it.";
+        let skill_md = format!(
+            "---\nname: resident-record-review\ndescription: {description}\n---\n\n# Resident record review\n\nRead references/checklist.md, then run scripts/verify.sh.\n"
+        );
+        let mut files = vec![
+            ("SKILL.md", skill_md),
+            (
+                "references/checklist.md",
+                "# checklist\n\n- source matches\n".to_string(),
+            ),
+            ("scripts/verify.sh", "#!/bin/sh\nset -eu\n".to_string()),
+        ]
+        .into_iter()
+        .map(|(path, content)| ManagedTeamSkillPackageFile {
+            path: path.to_string(),
+            bytes: content.len() as u64,
+            sha256: sha256_hex(content.as_bytes()),
+            content,
+        })
+        .collect::<Vec<_>>();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let digest = managed_package_digest(&files);
+        let activation_chars = files
+            .iter()
+            .find(|file| file.path == "SKILL.md")
+            .unwrap()
+            .content
+            .chars()
+            .count() as u64;
+        ManagedTeamSkill {
+            artifact_id: id.to_string(),
+            version,
+            release_version: 1,
+            name: "Resident record review".to_string(),
+            description: description.to_string(),
+            package: ManagedTeamSkillPackage {
+                format: "agentskills.io/v1".to_string(),
+                package_version: 1,
+                entrypoint: "SKILL.md".to_string(),
+                digest,
+                name: "resident-record-review".to_string(),
+                description: description.to_string(),
+                files,
+                context: ManagedTeamSkillPackageContext {
+                    discovery_chars: ("resident-record-review".encode_utf16().count()
+                        + description.encode_utf16().count())
+                        as u64,
+                    activation_chars,
+                },
+                risk: ManagedTeamSkillPackageRisk { has_scripts: true },
+            },
+            destinations: destinations
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+        }
+    }
+
+    fn managed_skill_test_root(label: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "screenpipe-managed-skills-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn managed_team_skills_install_into_selected_agent_directories() {
+        let root = managed_skill_test_root("install");
+        let home = root.join("home");
+        let store = root.join("store");
+        let personal = home.join(".claude/skills/personal-skill");
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::write(personal.join("SKILL.md"), "# personal\n").unwrap();
+
+        let skill = managed_skill_fixture(
+            "resident-review-abc123",
+            4,
+            &["screenpipe", "claude-code", "codex", "gemini"],
+        );
+        let receipts = sync_managed_team_skills_in(&home, &store, &[skill], true);
+        assert_eq!(receipts.len(), 4);
+        assert!(receipts.iter().all(|receipt| receipt.status == "installed"));
+
+        let dir = "screenpipe-team-resident-review-abc123";
+        for path in [
+            store.join(dir),
+            home.join(".claude/skills").join(dir),
+            home.join(".codex/skills").join(dir),
+            home.join(".gemini/skills").join(dir),
+        ] {
+            let body = std::fs::read_to_string(path.join("SKILL.md")).unwrap();
+            assert!(body.contains("# Resident record review"));
+            assert!(path.join("references/checklist.md").is_file());
+            assert!(path.join("scripts/verify.sh").is_file());
+            assert!(path.join(MANAGED_TEAM_SKILL_MARKER_FILE).is_file());
+        }
+        assert!(personal.join("SKILL.md").is_file());
+
+        let listed = list_managed_team_skills_in(&home, &store);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].artifact_id, "resident-review-abc123");
+        assert_eq!(listed[0].version, 4);
+        assert_eq!(listed[0].release_version, 1);
+        assert_eq!(listed[0].file_count, 3);
+        assert!(listed[0].has_scripts);
+        assert_eq!(
+            listed[0].destinations,
+            vec!["claude-code", "codex", "gemini", "screenpipe"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_team_skill_pruning_removes_only_marked_managed_directories() {
+        let root = managed_skill_test_root("prune");
+        let home = root.join("home");
+        let store = root.join("store");
+        let personal = home.join(".codex/skills/personal-skill");
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::write(personal.join("SKILL.md"), "# personal\n").unwrap();
+        let skill = managed_skill_fixture("resident-review-abc123", 1, &["screenpipe", "codex"]);
+        sync_managed_team_skills_in(&home, &store, &[skill], true);
+
+        sync_managed_team_skills_in(&home, &store, &[], false);
+        assert!(home
+            .join(".codex/skills/screenpipe-team-resident-review-abc123/SKILL.md")
+            .is_file());
+
+        sync_managed_team_skills_in(&home, &store, &[], true);
+        assert!(!home
+            .join(".codex/skills/screenpipe-team-resident-review-abc123")
+            .exists());
+        assert!(!store
+            .join("screenpipe-team-resident-review-abc123")
+            .exists());
+        assert!(personal.join("SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_install_rejects_a_symlinked_agent_skill_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = managed_skill_test_root("symlink-root");
+        let home = root.join("home");
+        let store = root.join("store");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, home.join(".codex/skills")).unwrap();
+
+        let skill = managed_skill_fixture("resident-review", 1, &["codex"]);
+        let receipts = sync_managed_team_skills_in(&home, &store, &[skill], true);
+
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, "error");
+        assert!(receipts[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("symlinked managed skill destination"));
+        assert!(!outside.join("screenpipe-team-resident-review").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_update_replaces_the_complete_bundle_without_stale_files() {
+        let root = managed_skill_test_root("replace");
+        let home = root.join("home");
+        let store = root.join("store");
+        let original = managed_skill_fixture("resident-review", 1, &["screenpipe"]);
+        sync_managed_team_skills_in(&home, &store, &[original], true);
+
+        let mut updated = managed_skill_fixture("resident-review", 2, &["screenpipe"]);
+        updated.package.files.retain(|file| file.path == "SKILL.md");
+        updated.package.files[0].content = updated.package.files[0].content.replace(
+            "Read references/checklist.md, then run scripts/verify.sh.",
+            "Verify the record directly.",
+        );
+        updated.package.files[0].bytes = updated.package.files[0].content.len() as u64;
+        updated.package.files[0].sha256 = sha256_hex(updated.package.files[0].content.as_bytes());
+        updated.package.digest = managed_package_digest(&updated.package.files);
+        updated.package.context.activation_chars =
+            updated.package.files[0].content.encode_utf16().count() as u64;
+        updated.package.risk.has_scripts = false;
+        let receipts = sync_managed_team_skills_in(&home, &store, &[updated], true);
+
+        assert!(receipts.iter().all(|receipt| receipt.status == "installed"));
+        let installed = store.join("screenpipe-team-resident-review");
+        assert!(!installed.join("scripts/verify.sh").exists());
+        assert!(!installed.join("references/checklist.md").exists());
+        assert!(installed.join(MANAGED_TEAM_SKILL_MARKER_FILE).is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_managed_policy_preserves_the_last_valid_install() {
+        let root = managed_skill_test_root("invalid");
+        let home = root.join("home");
+        let store = root.join("store");
+        let skill = managed_skill_fixture("resident-review-abc123", 1, &["screenpipe"]);
+        sync_managed_team_skills_in(&home, &store, &[skill], true);
+
+        let invalid = managed_skill_fixture("../escape", 2, &["screenpipe"]);
+        let receipts = sync_managed_team_skills_in(&home, &store, &[invalid], true);
+        assert!(receipts.iter().any(|receipt| receipt.status == "error"));
+        assert!(store
+            .join("screenpipe-team-resident-review-abc123/SKILL.md")
+            .is_file());
+        assert!(!root.join("escape").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_package_rejects_traversal_and_tampered_content() {
+        let mut traversal = managed_skill_fixture("resident-review", 1, &["screenpipe"]);
+        traversal.package.files[0].path = "../escape".to_string();
+        assert!(validate_managed_team_skill(&traversal).is_err());
+
+        let mut tampered = managed_skill_fixture("resident-review", 1, &["screenpipe"]);
+        tampered.package.files[0].content.push_str("tampered");
+        assert!(validate_managed_team_skill(&tampered).is_err());
     }
 }

@@ -4,6 +4,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import { debounce } from "lodash";
+import { isRecorderStarting } from "@/lib/recorder-startup";
 import {
   appendAuthToken,
   ensureApiReady,
@@ -50,6 +51,7 @@ interface HealthCheckResponse {
   last_audio_timestamp: string | null;
   last_ui_timestamp: string | null;
   frame_status: string;
+  vision_reason?: string | null;
   audio_status: string;
   ui_status: string;
   message: string;
@@ -71,6 +73,7 @@ function isHealthChanged(
     oldHealth.last_audio_timestamp !== newHealth.last_audio_timestamp ||
     oldHealth.last_ui_timestamp !== newHealth.last_ui_timestamp ||
     oldHealth.frame_status !== newHealth.frame_status ||
+    oldHealth.vision_reason !== newHealth.vision_reason ||
     oldHealth.audio_status !== newHealth.audio_status ||
     oldHealth.ui_status !== newHealth.ui_status ||
     oldHealth.message !== newHealth.message ||
@@ -83,6 +86,7 @@ function isHealthChanged(
 
 interface HealthCheckHook {
   health: HealthCheckResponse | null;
+  isServerStarting: boolean | null;
   isServerDown: boolean;
   isLoading: boolean;
   fetchHealth: () => Promise<void>;
@@ -91,19 +95,23 @@ interface HealthCheckHook {
 
 interface HealthSnapshot {
   health: HealthCheckResponse | null;
+  isServerStarting: boolean | null;
   isServerDown: boolean;
   isLoading: boolean;
 }
 
 const SERVER_DOWN_GRACE_PERIOD_MS = 5000;
+const STARTUP_POLL_INTERVAL_MS = 1000;
 const HEALTH_RETRY_INTERVAL_MS = 10000;
 
 let snapshot: HealthSnapshot = {
   health: null,
+  isServerStarting: null,
   isServerDown: false,
   isLoading: true,
 };
 let wsRef: WebSocket | null = null;
+let healthConnectionAttempt = 0;
 let retryInterval: ReturnType<typeof setInterval> | null = null;
 let serverDownTimer: ReturnType<typeof setTimeout> | null = null;
 let consumerCount = 0;
@@ -119,6 +127,7 @@ function emitSnapshot(next: Partial<HealthSnapshot>) {
   const updated = { ...snapshot, ...next };
   if (
     updated.health === snapshot.health &&
+    updated.isServerStarting === snapshot.isServerStarting &&
     updated.isServerDown === snapshot.isServerDown &&
     updated.isLoading === snapshot.isLoading
   ) {
@@ -153,10 +162,18 @@ function clearServerDownTimer() {
 function scheduleServerDownGracePeriod() {
   if (serverDownTimer || snapshot.isServerDown) return;
 
-  serverDownTimer = setTimeout(() => {
-    emitSnapshot({ isServerDown: true });
+  const timer = setTimeout(async () => {
+    // An early socket can fail before the recorder leaves its idle phase.
+    const starting = await isRecorderStarting();
+    if (serverDownTimer !== timer) return;
     serverDownTimer = null;
+    if (starting) {
+      void fetchHealth();
+    } else {
+      emitSnapshot({ isServerDown: true });
+    }
   }, SERVER_DOWN_GRACE_PERIOD_MS);
+  serverDownTimer = timer;
 }
 
 function closeHealthSocket(code = 1000, reason = "cleanup") {
@@ -180,11 +197,11 @@ function closeHealthSocket(code = 1000, reason = "cleanup") {
   if (wsRef === ws) wsRef = null;
 }
 
-function startRetryInterval() {
+function startRetryInterval(interval = HEALTH_RETRY_INTERVAL_MS) {
   clearRetryInterval();
   retryInterval = setInterval(() => {
     if (consumerCount > 0) void fetchHealth();
-  }, HEALTH_RETRY_INTERVAL_MS);
+  }, interval);
 }
 
 function errorHealth(message: string): HealthCheckResponse {
@@ -202,10 +219,22 @@ function errorHealth(message: string): HealthCheckResponse {
 }
 
 export async function fetchHealth(): Promise<void> {
+  const attempt = ++healthConnectionAttempt;
   closeHealthSocket(1000, "refreshing");
 
   try {
+    const starting = await isRecorderStarting();
+    if (attempt !== healthConnectionAttempt) return;
+    if (starting) {
+      clearServerDownTimer();
+      emitSnapshot({ isServerStarting: true, isServerDown: false, isLoading: true });
+      if (consumerCount > 0) startRetryInterval(STARTUP_POLL_INTERVAL_MS);
+      return;
+    }
+    if (snapshot.isServerStarting) clearRetryInterval();
+    emitSnapshot({ isServerStarting: false });
     await ensureApiReady();
+    if (attempt !== healthConnectionAttempt) return;
     const wsBase = getApiBaseUrl().replace("http://", "ws://");
     const wsUrl = appendAuthToken(`${wsBase}/ws/health`);
     const ws = new WebSocket(wsUrl);
@@ -275,12 +304,13 @@ export async function fetchHealth(): Promise<void> {
         isLoading: false,
       });
 
-      if (event.code !== 1000) {
-        scheduleServerDownGracePeriod();
-        if (consumerCount > 0) startRetryInterval();
-      }
+      // Intentional local closes detach this listener. A server can close
+      // cleanly during shutdown and still needs to be reconnected.
+      scheduleServerDownGracePeriod();
+      if (consumerCount > 0) startRetryInterval();
     };
   } catch (error) {
+    if (attempt !== healthConnectionAttempt) return;
     console.error("Error creating WebSocket:", error);
     emitSnapshot({ isLoading: false });
     scheduleServerDownGracePeriod();
@@ -311,15 +341,18 @@ export function useHealthCheck(): HealthCheckHook {
       consumerCount = Math.max(0, consumerCount - 1);
       if (consumerCount > 0) return;
 
+      healthConnectionAttempt += 1;
       closeHealthSocket(1000, "last consumer unmounted");
       clearRetryInterval();
       clearServerDownTimer();
+      snapshot = { ...snapshot, isServerStarting: null };
       debouncedFetchHealthInternal.cancel();
     };
   }, []);
 
   return {
     health: healthSnapshot.health,
+    isServerStarting: healthSnapshot.isServerStarting,
     isServerDown: healthSnapshot.isServerDown,
     isLoading: healthSnapshot.isLoading,
     fetchHealth,

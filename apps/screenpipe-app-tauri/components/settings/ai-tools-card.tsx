@@ -4,14 +4,13 @@
 
 "use client";
 
-// "AI tools" block — 4th sibling to MCP servers / Pi extensions / Skills in
-// Settings > Connections. One place to see every AI tool detected on this
-// machine, connect them all in one click, connect/remove a single tool, or
-// disconnect everything (two-step confirm). Connect always leads; disconnect
-// never headlines. First-run setup runs in native Rust; this card remains the
-// visible repair, explicit connect, and explicit removal surface.
+// "AI apps" keeps detected apps ready to connect in one click. Protocol and
+// config details stay out of the default surface while per-app removal and the
+// two-step disconnect-all remain available.
+// First-run setup runs in native Rust; this card remains the visible repair,
+// explicit connect, and explicit removal surface.
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, Loader2, Plus, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import posthog from "posthog-js";
@@ -21,15 +20,21 @@ import { platform } from "@tauri-apps/plugin-os";
 import {
   CONNECT_ALL_TOOL_NAMES,
   type ConnectAllToolId,
-  SKILLS_TARGET,
-  connectAiTool,
-  disconnectAiTool,
+  connectAiToolTargets,
+  disconnectAiToolTargets,
   detectAiTools,
   friendlyToolError,
   type FriendlyToolError,
+  isClaudeCodeMcpInstalled,
   isOpenclawMcpInstalled,
   isHermesMcpInstalled,
+  isGeminiMcpInstalled,
+  isRunnerMcpInstalled,
   isWindsurfMcpInstalled,
+  isVscodeMcpInstalled,
+  isOpencodeMcpInstalled,
+  isLocalJsonMcpInstalled,
+  isPerplexityDetected,
 } from "@/lib/ai-tools-mcp";
 import { areExternalAgentSkillsInstalled } from "@/lib/external-agent-skills";
 import {
@@ -38,45 +43,120 @@ import {
   isCursorMcpInstalled,
 } from "@/lib/hooks/use-hardcoded-tiles";
 
+import { isGrokBotConnected } from "@/lib/grokbot-connection";
+import { useGT } from "gt-react";
+import { PerplexitySetup } from "./perplexity-setup";
+
+
 const DISPLAY_NAMES: Record<ConnectAllToolId, string> = {
   ...CONNECT_ALL_TOOL_NAMES,
-  claude: "Claude Desktop",
+  claude: "Claude",
+  "claude-code": "Claude Code",
 };
+
+type ToolRow = {
+  id: ConnectAllToolId;
+  targets: ConnectAllToolId[];
+};
+
+// Claude Desktop and Claude Code have separate MCP config files, but they are
+// one product in the UI and share ~/.claude/skills. Keep both native targets
+// behind one row so status, bulk counts, and removal cannot disagree.
+function groupDetectedTools(tools: ConnectAllToolId[]): ToolRow[] {
+  const rows: ToolRow[] = [];
+  const claudeTargets = tools.filter((id) => id === "claude" || id === "claude-code");
+  let addedClaude = false;
+
+  for (const id of tools) {
+    if (id === "claude" || id === "claude-code") {
+      if (!addedClaude) {
+        rows.push({ id: "claude", targets: claudeTargets });
+        addedClaude = true;
+      }
+      continue;
+    }
+    rows.push({ id, targets: [id] });
+  }
+  return rows;
+}
+
+function isRowConnected(
+  row: ToolRow,
+  connected: Partial<Record<ConnectAllToolId, boolean>>
+): boolean {
+  return row.targets.every((id) => connected[id]);
+}
+
+function hasRowConnection(
+  row: ToolRow,
+  connected: Partial<Record<ConnectAllToolId, boolean>>
+): boolean {
+  return row.targets.some((id) => connected[id]);
+}
 
 // Connected = MCP entry AND both skills where supported — same rule as tiles.
 async function isToolConnected(id: ConnectAllToolId): Promise<boolean> {
   switch (id) {
+    case "grokbot":
+      return isGrokBotConnected();
     case "claude":
       return !!(await getInstalledMcpVersion()) && (await areExternalAgentSkillsInstalled("claude"));
+    case "claude-code":
+      return (await isClaudeCodeMcpInstalled()) && (await areExternalAgentSkillsInstalled("claude"));
     case "codex":
       return (await isCodexMcpInstalled()) && (await areExternalAgentSkillsInstalled("codex"));
     case "cursor":
       return (await isCursorMcpInstalled()) && (await areExternalAgentSkillsInstalled("cursor"));
+    case "gemini":
+      return (await isGeminiMcpInstalled()) && (await areExternalAgentSkillsInstalled("gemini"));
     case "openclaw":
       return (await isOpenclawMcpInstalled()) && (await areExternalAgentSkillsInstalled("openclaw"));
     case "hermes":
       return (await isHermesMcpInstalled()) && (await areExternalAgentSkillsInstalled("hermes"));
+    case "runner":
+      return isRunnerMcpInstalled();
     case "windsurf":
       return isWindsurfMcpInstalled();
+    case "vscode":
+      return isVscodeMcpInstalled();
+    case "opencode":
+      return isOpencodeMcpInstalled();
+    case "antigravity":
+    case "cline":
+    case "kiro":
+      return isLocalJsonMcpInstalled(id);
   }
 }
 
 type ToolBusy = "connecting" | "removing";
 
-// Real product logos, shipped in public/images.
+// Product marks, shipped in public/images where available.
 function ToolIcon({ id }: { id: ConnectAllToolId }) {
   const img = "h-5 w-5";
   switch (id) {
     case "claude":
+    case "claude-code":
       return <img src="/images/claude-ai.svg" alt="" className={img} />;
     case "codex":
       return <img src="/images/codex.svg" alt="" className={`${img} rounded dark:invert`} />;
     case "cursor":
       return <CursorLogo className={img} />;
+    case "gemini":
+      return <img src="/images/gemini.svg" alt="" className={img} />;
     case "openclaw":
       return <img src="/images/openclaw.png" alt="" className={`${img} rounded`} />;
     case "hermes":
       return <img src="/images/hermes.png" alt="" className={`${img} rounded`} />;
+    case "opencode":
+      return <img src="/images/opencode.svg" alt="" className={`${img} dark:invert`} />;
+    case "vscode":
+      return <img src="/images/vscode.svg" alt="" className={img} />;
+    case "antigravity":
+    case "cline":
+    case "kiro":
+    case "grokbot":
+    case "runner":
+      return <Bot className={img} />;
     case "windsurf":
       // Devin mark (black vector) — Windsurf was rebranded to Devin Desktop.
       return <img src="/images/devin.svg" alt="" className={`${img} dark:invert`} />;
@@ -84,6 +164,9 @@ function ToolIcon({ id }: { id: ConnectAllToolId }) {
 }
 
 export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
+
+  const ui = useGT();
+  const [perplexityDetected, setPerplexityDetected] = useState(false);
   const [detected, setDetected] = useState<ConnectAllToolId[]>([]);
   const [connected, setConnected] = useState<Partial<Record<ConnectAllToolId, boolean>>>({});
   const [busy, setBusy] = useState<Partial<Record<ConnectAllToolId, ToolBusy>>>({});
@@ -95,12 +178,14 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
 
   const refresh = useCallback(async () => {
     try {
-      const tools = await detectAiTools();
+      const [tools, perplexity] = await Promise.all([detectAiTools(), Promise.resolve().then(() => isPerplexityDetected(platform())).catch(() => false)]);
+      setPerplexityDetected(perplexity);
       setDetected(tools);
-      const entries = await Promise.all(
-        tools.map(async (id) => [id, await isToolConnected(id).catch(() => false)] as const)
-      );
-      setConnected(Object.fromEntries(entries));
+      await Promise.all(tools.map(async (id) => {
+        const value = await isToolConnected(id).catch(() => false);
+        // A cloud status check must not delay the other apps' local status.
+        setConnected((previous) => ({ ...previous, [id]: value }));
+      }));
     } catch {
       /* keep previous state */
     }
@@ -113,58 +198,76 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
     };
   }, [refresh]);
 
-  const connectedCount = detected.filter((id) => connected[id]).length;
-  const allConnected = detected.length > 0 && connectedCount === detected.length;
-  const noneConnected = connectedCount === 0;
+  const rows = useMemo(() => groupDetectedTools(detected), [detected]);
+  const connectedCount = rows.filter((row) => isRowConnected(row, connected)).length;
+  const allConnected = rows.length > 0 && connectedCount === rows.length;
+  const hasAnyConnection = rows.some((row) => hasRowConnection(row, connected));
+  const noneConnected = !hasAnyConnection;
 
   const connectTool = useCallback(
-    async (id: ConnectAllToolId) => {
-      setBusy((prev) => ({ ...prev, [id]: "connecting" }));
-      setErrors((prev) => ({ ...prev, [id]: undefined }));
-      try {
-        await connectAiTool(id);
+    async (row: ToolRow) => {
+      setBusy((prev) => ({ ...prev, [row.id]: "connecting" }));
+      setErrors((prev) => ({ ...prev, [row.id]: undefined }));
+      const { succeeded, failed } = await connectAiToolTargets(row.targets);
+      for (const id of succeeded) {
         setConnected((prev) => ({ ...prev, [id]: true }));
         posthog.capture("settings_ai_tool_connected", { tool: id });
-      } catch (e) {
-        console.warn(`[ai-tools] ${id} connect failed:`, e);
-        setErrors((prev) => ({ ...prev, [id]: friendlyToolError(e) }));
-      } finally {
-        setBusy((prev) => ({ ...prev, [id]: undefined }));
       }
+      for (const { id, error } of failed) {
+        console.warn(`[ai-tools] ${id} connect failed:`, error);
+      }
+      if (failed.length > 0) {
+        const first = friendlyToolError(failed[0].error);
+        const suffix = failed.length > 1 ? ` (+${failed.length - 1} more)` : "";
+        setErrors((prev) => ({
+          ...prev,
+          [row.id]: { ...first, message: `${first.message}${suffix}` },
+        }));
+      }
+      setBusy((prev) => ({ ...prev, [row.id]: undefined }));
     },
     []
   );
 
-  const removeTool = useCallback(async (id: ConnectAllToolId) => {
-    setBusy((prev) => ({ ...prev, [id]: "removing" }));
-    setErrors((prev) => ({ ...prev, [id]: undefined }));
-    try {
-      await disconnectAiTool(id);
+  const removeTool = useCallback(async (row: ToolRow) => {
+    setBusy((prev) => ({ ...prev, [row.id]: "removing" }));
+    setErrors((prev) => ({ ...prev, [row.id]: undefined }));
+    const { succeeded, failed } = await disconnectAiToolTargets(row.targets);
+    for (const id of succeeded) {
       setConnected((prev) => ({ ...prev, [id]: false }));
       posthog.capture("settings_ai_tool_removed", { tool: id });
-    } catch (e) {
-      console.warn(`[ai-tools] ${id} remove failed:`, e);
-      setErrors((prev) => ({ ...prev, [id]: friendlyToolError(e) }));
-    } finally {
-      setBusy((prev) => ({ ...prev, [id]: undefined }));
     }
+    for (const { id, error } of failed) {
+      console.warn(`[ai-tools] ${id} remove failed:`, error);
+    }
+    if (failed.length > 0) {
+      const first = friendlyToolError(failed[0].error);
+      const suffix = failed.length > 1 ? ` (+${failed.length - 1} more)` : "";
+      setErrors((prev) => ({
+        ...prev,
+        [row.id]: { ...first, message: `${first.message}${suffix}` },
+      }));
+    }
+    setBusy((prev) => ({ ...prev, [row.id]: undefined }));
   }, []);
 
   const handleConnectAll = useCallback(async () => {
     setExpanded(true);
     setBulkRunning(true);
     try {
-      const targets = detected.filter((id) => !connected[id]);
-      posthog.capture("settings_ai_tools_connect_all_clicked", { tools: targets });
-      for (const id of targets) {
-        await connectTool(id);
+      const targets = rows.filter((row) => !isRowConnected(row, connected));
+      posthog.capture("settings_ai_tools_connect_all_clicked", {
+        tools: targets.map((row) => row.id),
+      });
+      for (const row of targets) {
+        await connectTool(row);
       }
       await refresh();
       onChanged?.();
     } finally {
       setBulkRunning(false);
     }
-  }, [detected, connected, connectTool, refresh, onChanged]);
+  }, [rows, connected, connectTool, refresh, onChanged]);
 
   const handleDisconnectAll = useCallback(async () => {
     // Two-step inline confirm for a destructive bulk action; auto-reverts.
@@ -177,40 +280,47 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
     setConfirmingDisconnect(false);
     setBulkRunning(true);
     try {
-      const targets = detected.filter((id) => connected[id]);
-      posthog.capture("settings_ai_tools_disconnect_all_clicked", { tools: targets });
-      for (const id of targets) {
-        await removeTool(id);
+      const targets = rows.filter((row) => hasRowConnection(row, connected));
+      posthog.capture("settings_ai_tools_disconnect_all_clicked", {
+        tools: targets.map((row) => row.id),
+      });
+      for (const row of targets) {
+        await removeTool(row);
       }
       await refresh();
       onChanged?.();
     } finally {
       setBulkRunning(false);
     }
-  }, [confirmingDisconnect, detected, connected, removeTool, refresh, onChanged]);
+  }, [confirmingDisconnect, rows, connected, removeTool, refresh, onChanged]);
 
   // Reveal the offending config next to the error so the fix is one click
-  // away. macOS `open -R` selects the file in Finder (the shell "open" command
-  // is already in the app's allowlist); other platforms fall back silently.
+  // away. macOS `open -R` selects the file in Finder (the "open-reveal" entry
+  // in the app's shell allowlist); other platforms fall back silently.
   const revealPath = async (path: string) => {
     try {
-      if (platform() === "macos") await Command.create("open", ["-R", path]).execute();
+      if (platform() === "macos") await Command.create("open-reveal", ["-R", path]).execute();
     } catch (e) {
       console.warn("[ai-tools] reveal failed:", e);
     }
   };
 
   // Machines with zero AI tools never see this card.
-  if (detected.length === 0) return null;
+  if (detected.length === 0 && !perplexityDetected) return null;
 
-  const summary = noneConnected
-    ? `${detected.length} tool${detected.length === 1 ? "" : "s"} found on this Mac — add screenpipe to ${detected.length === 1 ? "it" : "all of them"} in one click`
+  const summary = rows.length === 0
+    ? "Perplexity found. Finish setup in the app."
+    : perplexityDetected
+    ? `${connectedCount} of ${rows.length} automatic connections set up`
+    : noneConnected
+    ? `${rows.length} found. Connect ${rows.length === 1 ? "it" : "them"} in one click.`
     : allConnected
-    ? `All ${detected.length} tools connected`
-    : `${connectedCount} of ${detected.length} connected`;
+    ? `All ${rows.length} connected`
+    : `${connectedCount} of ${rows.length} connected`;
+
 
   return (
-    <div className={`rounded-xl border bg-card p-3 transition-colors ${expanded ? "border-foreground bg-accent" : "border-border"}`}>
+    <div className={`rounded-lg border bg-card p-3 transition-colors ${expanded ? "border-foreground bg-accent" : "border-border"}`}>
       <div className="flex items-center gap-3">
         <button
           type="button"
@@ -222,14 +332,14 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-medium text-foreground">AI tools</h3>
+              <h3 className="text-sm font-medium text-foreground">AI apps</h3>
               {connectedCount > 0 && <span className="h-2 w-2 rounded-full bg-foreground" />}
             </div>
             <p className="text-xs text-muted-foreground">{summary}</p>
           </div>
         </button>
         {/* Adaptive: one-click magic for first-timers, Manage once anything is on. */}
-        {noneConnected ? (
+        {noneConnected && rows.length > 0 ? (
           <Button
             type="button"
             size="sm"
@@ -243,7 +353,7 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
             ) : (
               <Plus className="h-3.5 w-3.5" />
             )}
-            {bulkRunning ? "Connecting..." : "Connect all"}
+            {bulkRunning ? ui("Connecting...") : perplexityDetected ? ui("Connect automatically") : ui("Connect all")}
           </Button>
         ) : (
           <Button
@@ -259,16 +369,22 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
         )}
       </div>
 
+      {detected.includes("grokbot") && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Connecting Grok Bot reads its saved connection credential and contacts its service.
+        </p>
+      )}
+
       {expanded && (
         <div className="mt-3 border-t border-border">
           <p className="text-xs text-muted-foreground pt-3 pb-1">
-            screenpipe adds its MCP server{" "}
-            <span className="text-muted-foreground/70">+ skills</span> to each tool&apos;s own
-            config — remove any time.
+            Connected apps can search your screen and audio history. Remove access any time.
           </p>
           <div>
-            {detected.map((id) => {
-              const isOn = !!connected[id];
+            {rows.map((row) => {
+              const { id } = row;
+              const isOn = isRowConnected(row, connected);
+              const isPartial = !isOn && hasRowConnection(row, connected);
               const toolBusy = busy[id];
               const err = errors[id];
               return (
@@ -279,7 +395,7 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
                   <div className="min-w-0 flex-1">
                     <span className="text-[13px] text-foreground">{DISPLAY_NAMES[id]}</span>
                     <span className="ml-2 text-xs text-muted-foreground">
-                      {SKILLS_TARGET[id] ? "MCP + skills" : "MCP"}
+                      Screen and audio history
                     </span>
                     {err && (
                       <p className="text-[11px] mt-1 flex items-center gap-1.5 flex-wrap">
@@ -293,16 +409,26 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
                             onClick={() => revealPath(err.path!)}
                             className="underline text-foreground/80 hover:text-foreground"
                           >
-                            open file
+                            Open file
                           </button>
                         )}
+                      </p>
+                    )}
+                    {id === "vscode" && isOn && !err && (
+                      <p className="text-[11px] mt-1 text-muted-foreground">
+                        In VS Code, open Copilot Chat and approve screenpipe when prompted.
+                      </p>
+                    )}
+                    {id === "runner" && isOn && !err && (
+                      <p className="text-[11px] mt-1 text-muted-foreground">
+                        In Runner, enable Settings &gt; Workspace &gt; Local MCP Servers, then start a new conversation.
                       </p>
                     )}
                   </div>
                   {toolBusy ? (
                     <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      {toolBusy === "connecting" ? "Connecting..." : "Removing..."}
+                      {toolBusy === "connecting" ? ui("Connecting...") : ui("Removing...")}
                     </span>
                   ) : isOn ? (
                     <>
@@ -312,7 +438,7 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
                       </span>
                       <button
                         type="button"
-                        onClick={() => removeTool(id)}
+                        onClick={() => removeTool(row)}
                         disabled={bulkRunning}
                         className="text-xs text-muted-foreground/60 hover:text-foreground transition-colors disabled:opacity-50"
                       >
@@ -320,18 +446,37 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
                       </button>
                     </>
                   ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => connectTool(id)}
-                      disabled={bulkRunning}
-                      aria-label={`${err ? "Retry" : "Connect"} ${DISPLAY_NAMES[id]}`}
-                      title={`${err ? "Retry" : "Connect"} ${DISPLAY_NAMES[id]}`}
-                      className="h-7 w-7 p-0 shrink-0"
-                    >
-                      {err ? <RotateCw className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-                    </Button>
+                    <>
+                      {isPartial && (
+                        <span className="text-xs text-muted-foreground">Needs repair</span>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => connectTool(row)}
+                        disabled={bulkRunning}
+                        aria-label={`${err || isPartial ? "Retry" : "Connect"} ${DISPLAY_NAMES[id]}`}
+                        title={`${err || isPartial ? "Retry" : "Connect"} ${DISPLAY_NAMES[id]}`}
+                        className="h-7 w-7 p-0 shrink-0"
+                      >
+                        {err || isPartial ? (
+                          <RotateCw className="h-3.5 w-3.5" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5" />
+                        )}
+                      </Button>
+                      {isPartial && (
+                        <button
+                          type="button"
+                          onClick={() => removeTool(row)}
+                          disabled={bulkRunning}
+                          className="text-xs text-muted-foreground/60 hover:text-foreground transition-colors disabled:opacity-50"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               );
@@ -340,10 +485,17 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
           {/* Bulk-action placement rule: one bulk action per place. When
               nothing is connected the header's "+ Connect all" is the only
               bulk control — no footer duplicate. */}
-          {connectedCount > 0 && (
+          {(["antigravity", "cline", "kiro"] as const).some((id) => connected[id]) && (
+            <p className="py-3 text-xs text-muted-foreground">
+              Restart newly connected apps and approve screenpipe when prompted. Try: “Summarize today by client and draft my timesheet.”
+            </p>
+          )}
+          {perplexityDetected && <PerplexitySetup />}
+
+          {hasAnyConnection && (
             <div className="flex items-center justify-between pt-2.5">
               <span className="text-[11px] text-muted-foreground/70">
-                {connectedCount} of {detected.length} connected
+                {connectedCount} of {rows.length} connected
               </span>
               <span className="flex items-center gap-2">
                 <button
@@ -352,7 +504,7 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
                   disabled={bulkRunning}
                   className="text-xs text-muted-foreground/60 hover:text-foreground transition-colors disabled:opacity-50"
                 >
-                  {confirmingDisconnect ? "Click again to confirm" : "Disconnect all…"}
+                  {confirmingDisconnect ? ui("Click again to confirm") : perplexityDetected ? ui("Disconnect automatic apps…") : ui("Disconnect all…")}
                 </button>
                 {!allConnected && (
                   <Button
@@ -364,7 +516,7 @@ export function AiToolsCard({ onChanged }: { onChanged?: () => void }) {
                     className="h-7 gap-1 text-xs normal-case font-sans tracking-normal"
                   >
                     <Plus className="h-3 w-3" />
-                    Connect all
+                    {perplexityDetected ? "Connect automatically" : "Connect all"}
                   </Button>
                 )}
               </span>
