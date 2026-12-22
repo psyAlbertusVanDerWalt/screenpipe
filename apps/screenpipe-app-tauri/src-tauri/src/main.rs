@@ -118,6 +118,8 @@ mod pi;
 mod pi_command_queue;
 mod power_awake;
 mod port_conflict;
+#[cfg(target_os = "windows")]
+mod single_instance_gate;
 mod process_exit;
 mod provider_automations;
 mod recording;
@@ -728,6 +730,16 @@ async fn main() {
         };
 
         let owns_early_control_listener = early_control_listener.is_some();
+        // LOCAL FORK: without the gate another instance is alive but may still be
+        // booting (retry until it answers) or quitting (take over once it is gone).
+        // After a minute it is presumed hung; carry on into upstream's port recovery.
+        let gate_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+        #[cfg(target_os = "windows")]
+        let owns_gate = windows_enterprise || single_instance_gate::claim();
+        #[cfg(not(target_os = "windows"))]
+        let owns_gate = true;
+
         let focus_response = if owns_early_control_listener { None } else { Some(reqwest::Client::new()
             .post(format!("http://127.0.0.1:{}/focus", focus_port))
             .timeout(std::time::Duration::from_secs(2))
@@ -756,8 +768,15 @@ async fn main() {
                     // Preserve the healthy instance after an explicit
                     // cross-install rejection from Screenpipe's control endpoint.
                     crate::port_conflict::mark_healthy_control_server_present();
+                    break;
                 }
             }
+        }
+
+        if owns_gate || std::time::Instant::now() >= gate_deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
 

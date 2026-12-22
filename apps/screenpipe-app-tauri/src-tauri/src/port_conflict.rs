@@ -41,6 +41,42 @@ fn listening_pid_on_port(line: &str, port: u16, my_pid: u32) -> Option<u32> {
     (local_port == Some(port) && remote_port == Some(0) && pid > 0 && pid != my_pid).then_some(pid)
 }
 
+/// LOCAL FORK: only our own processes may be killed to free a port. A dev server that
+/// happens to listen on 3030 is not ours; the user is told the port is taken instead.
+#[cfg(any(windows, test))]
+fn is_screenpipe_image(image_path: &str) -> bool {
+    let name = image_path.rsplit(['\\', '/']).next().unwrap_or_default();
+    ["screenpipe.exe", "screenpipe-app.exe"]
+        .iter()
+        .any(|ours| name.eq_ignore_ascii_case(ours))
+}
+
+/// `None` when the process is gone or may not be inspected; never kill those.
+#[cfg(windows)]
+fn process_image_path(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = vec![0u16; 32_768];
+        let mut len = path.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        result.ok()?;
+        Some(String::from_utf16_lossy(&path[..len as usize]))
+    }
+}
+
 /// Report a healthy Screenpipe owner without taking the port away from it.
 pub fn show_healthy_screenpipe(app: &AppHandle, port: u16) {
     if PORT_CONFLICT_REPORTED.swap(true, Ordering::SeqCst) {
@@ -130,7 +166,9 @@ where
             reclaim_unix_listener(port, LSOF, root).await?;
         }
         #[cfg(windows)]
-        reclaim_unhealthy_owner_windows(port).await;
+        if !reclaim_unhealthy_owner_windows(port).await {
+            return Err(error);
+        }
         retrying = true;
         // Reuse the port-release polling cadence. The owning server task
         // cancels this retry when the app shuts down. An empty lsof snapshot
@@ -316,7 +354,14 @@ async fn unix_listener_pids(port: u16, lsof: &str) -> anyhow::Result<Vec<i32>> {
 }
 
 #[cfg(windows)]
-async fn reclaim_unhealthy_owner_windows(port: u16) {
+async fn reclaim_unhealthy_owner_windows(port: u16) -> bool {
+    stop_port_owner_windows(port, is_screenpipe_image).await
+}
+
+/// `is_ours` gets the owner's program path; owners it rejects keep running. False when
+/// only such a program holds the port: retrying would never free it.
+#[cfg(windows)]
+async fn stop_port_owner_windows(port: u16, is_ours: fn(&str) -> bool) -> bool {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -325,13 +370,23 @@ async fn reclaim_unhealthy_owner_windows(port: u16) {
     netstat.args(["-ano", "-p", "tcp"]);
     netstat.creation_flags(CREATE_NO_WINDOW);
     let Ok(output) = netstat.output().await else {
-        return;
+        return true;
     };
 
     let mut pids = std::collections::HashSet::new();
+    let mut foreign_owner = false;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(pid) = listening_pid_on_port(line, port, my_pid) {
-            pids.insert(pid);
+            if process_image_path(pid).is_some_and(|path| is_ours(&path)) {
+                pids.insert(pid);
+            } else {
+                foreign_owner = true;
+                tracing::warn!(
+                    pid,
+                    port,
+                    "port owner is not screenpipe; leaving it running"
+                );
+            }
         }
     }
 
@@ -343,7 +398,7 @@ async fn reclaim_unhealthy_owner_windows(port: u16) {
     }
     wait_for_port_release(port, std::time::Duration::from_secs(3)).await;
     if port_is_available(port).await {
-        return;
+        return true;
     }
     for pid in &pids {
         let mut taskkill = tokio::process::Command::new("taskkill");
@@ -351,6 +406,7 @@ async fn reclaim_unhealthy_owner_windows(port: u16) {
         taskkill.creation_flags(CREATE_NO_WINDOW);
         let _ = taskkill.output().await;
     }
+    !pids.is_empty() || !foreign_owner
 }
 
 async fn wait_for_port_release(port: u16, timeout: std::time::Duration) {
@@ -371,7 +427,18 @@ async fn port_is_available(port: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{listening_pid_on_port, should_reclaim_owner};
+    use super::{is_screenpipe_image, listening_pid_on_port, should_reclaim_owner};
+
+    #[test]
+    fn only_screenpipe_images_may_be_killed() {
+        assert!(is_screenpipe_image(
+            r"C:\Apps\screenpipe\Screenpipe-App.exe"
+        ));
+        assert!(is_screenpipe_image("screenpipe.exe"));
+        assert!(!is_screenpipe_image(r"C:\screenpipe-app.exe\node.exe"));
+        assert!(!is_screenpipe_image(r"C:\tools\not-screenpipe.exe"));
+        assert!(!is_screenpipe_image(""));
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
@@ -629,11 +696,42 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn unhealthy_foreign_listener_is_reclaimed() {
+    async fn unhealthy_foreign_listener_is_left_running_and_reported() {
+        let port = unused_loopback_port();
+        let mut child = spawn_foreign_listener(port).await;
+        let root = tempfile::tempdir().unwrap();
+
+        super::reclaim_owner(port, false).await;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            super::bind_control_port(port, false, root.path(), || {
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            }),
+        )
+        .await
+        .expect("a port held by another program must not be retried forever")
+        .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert!(child.try_wait().expect("child status").is_none());
+        assert!(!super::port_is_available(port).await);
+        child.kill().await.expect("test listener cleanup");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unhealthy_screenpipe_listener_is_reclaimed() {
         let port = unused_loopback_port();
         let mut child = spawn_foreign_listener(port).await;
 
-        super::reclaim_owner(port, false).await;
+        // PowerShell stands in for a hung Screenpipe.
+        super::stop_port_owner_windows(port, |path| {
+            path.to_lowercase().ends_with("powershell.exe")
+        })
+        .await;
 
         for _ in 0..40 {
             if super::port_is_available(port).await {
