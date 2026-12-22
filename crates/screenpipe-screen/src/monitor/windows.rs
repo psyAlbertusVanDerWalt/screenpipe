@@ -464,16 +464,7 @@ impl SafeMonitor {
     pub async fn refresh(&mut self) -> Result<()> {
         self.privacy_session.clear();
         // Stop persistent capture so next capture_image() lazy-inits a new session
-        if let Ok(mut guard) = self.persistent_capture.lock() {
-            if let Some(mut capture) = guard.take() {
-                capture.stop();
-            }
-        }
-        if let Ok(mut guard) = self.recorder_capture.lock() {
-            if let Some(mut capture) = guard.take() {
-                capture.capture.stop();
-            }
-        }
+        self.stop_sessions();
         self.persistent_capture_disabled
             .store(false, Ordering::Relaxed);
         self.persistent_capture_failures.store(0, Ordering::Relaxed);
@@ -512,20 +503,20 @@ impl SafeMonitor {
 
     pub fn release_capture_stream(&self) {
         self.privacy_session.clear();
-        if let Ok(mut guard) = self.persistent_capture.lock() {
-            if let Some(mut capture) = guard.take() {
-                capture.stop();
-            }
-        }
-        if let Ok(mut guard) = self.recorder_capture.lock() {
-            if let Some(mut capture) = guard.take() {
-                capture.capture.stop();
-                tracing::info!(
-                    "released persistent WGC session for monitor {}",
-                    self.monitor_id
-                );
-            }
-        }
+        self.stop_sessions();
+    }
+
+    /// Close both WGC sessions without blocking the caller, which is an async worker:
+    /// teardown can hang in the driver, and so can a capture holding either mutex.
+    fn stop_sessions(&self) {
+        let monitor_id = self.monitor_id;
+        // Dropping a session stops it.
+        discard_in_background(&self.persistent_capture, move || {
+            tracing::debug!("released WGC session for monitor {}", monitor_id);
+        });
+        discard_in_background(&self.recorder_capture, move || {
+            tracing::info!("released persistent WGC session for monitor {}", monitor_id);
+        });
     }
 
     pub(crate) fn privacy_session(&self) -> Arc<crate::screenshot_privacy::WindowsPrivacySession> {
@@ -578,6 +569,35 @@ impl SafeMonitor {
     }
 }
 
+/// Empty `slot` and drop its value on another thread. An idle slot is emptied before
+/// returning, so a session created afterwards is never the one discarded.
+fn discard_in_background<T: Send + 'static>(
+    slot: &Arc<std::sync::Mutex<Option<T>>>,
+    on_discarded: impl FnOnce() + Send + 'static,
+) {
+    let idle_value = match slot.try_lock() {
+        Ok(mut guard) => match guard.take() {
+            Some(value) => Some(value),
+            None => return,
+        },
+        Err(_) => None,
+    };
+    let busy_slot = slot.clone();
+    let spawned = std::thread::Builder::new()
+        .name("wgc-release".to_string())
+        .spawn(move || {
+            let value =
+                idle_value.or_else(|| busy_slot.lock().ok().and_then(|mut guard| guard.take()));
+            if value.is_some() {
+                drop(value);
+                on_discarded();
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not start the WGC release thread");
+    }
+}
+
 fn recorder_error_requires_rebuild(closed: bool, error: &anyhow::Error) -> bool {
     closed || (!error.is::<StagingReadbackDeadline>() && !error.is::<NoNewObservation>())
 }
@@ -585,6 +605,27 @@ fn recorder_error_requires_rebuild(closed: bool, error: &anyhow::Error) -> bool 
 #[cfg(test)]
 mod recorder_cache_tests {
     use super::*;
+
+    #[test]
+    fn releasing_a_busy_session_neither_blocks_nor_forgets_it() {
+        let slot = Arc::new(std::sync::Mutex::new(Some(1)));
+        let (discarded, wait) = std::sync::mpsc::channel();
+        let busy = slot.lock().unwrap();
+        // Would deadlock here if releasing waited for the busy session.
+        discard_in_background(&slot, move || discarded.send(()).unwrap());
+        drop(busy);
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("session discarded once idle");
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_idle_slot_is_empty_as_soon_as_release_returns() {
+        let slot = Arc::new(std::sync::Mutex::new(Some(1)));
+        discard_in_background(&slot, || {});
+        assert!(slot.lock().unwrap().is_none());
+    }
+
     use image::{DynamicImage, RgbaImage};
 
     fn frame(sequence: u64, value: u8) -> NativeFrame {

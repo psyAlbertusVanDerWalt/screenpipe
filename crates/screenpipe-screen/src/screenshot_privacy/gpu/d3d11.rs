@@ -140,7 +140,7 @@ impl Renderer {
         }
         let output = self.outputs[slot].as_ref().unwrap();
         {
-            let _guard = d3d.lock_context();
+            let _guard = d3d.lock_context()?;
             let ctx = &d3d.context;
             unsafe {
                 ctx.CSSetShader(&self.shader, None);
@@ -237,7 +237,7 @@ pub(super) fn read_staging_texture(
     let mut rgba = RgbaImage::new(size.0, size.1);
     let mut submitted = false;
     wait_for_staging_texture(deadline, || {
-        let _guard = d3d.lock_context();
+        let _guard = d3d.lock_context()?;
         let ctx = &d3d.context;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // A display must not hold the context shared by every WGC callback
@@ -367,7 +367,7 @@ impl Synthetic {
 
     pub(crate) fn cpu(&self, source: &ID3D11Texture2D) -> Result<DynamicImage> {
         {
-            let _guard = self.d3d.lock_context();
+            let _guard = self.d3d.lock_context()?;
             unsafe { self.d3d.context.CopyResource(&self.cpu_staging, source) };
         }
         let mut rgba = read_staging_texture(

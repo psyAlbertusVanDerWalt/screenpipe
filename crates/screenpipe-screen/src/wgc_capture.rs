@@ -37,7 +37,7 @@ pub(crate) mod gpu_d3d11;
 use anyhow::{anyhow, Result};
 use image::{DynamicImage, RgbaImage};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 use windows::{
     core::{factory, Error as WindowsError, IInspectable, Interface, HSTRING},
@@ -386,6 +386,29 @@ struct D3dContext {
     /// callers). The WGC runtime's own internal use of the device is covered by
     /// `ID3D11Multithread` protection enabled in `create()`.
     context_lock: Mutex<()>,
+    /// Set once a context call is presumed hung. Sessions on this device report
+    /// themselves closed so the recorder rebuilds on a fresh device.
+    wedged: AtomicBool,
+}
+
+/// How long a lock that is only ever held for short GPU/WinRT calls may stay
+/// taken before its holder is presumed hung in the driver. Far above ordinary
+/// contention: giving up costs a session rebuild.
+const STUCK_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// `Mutex::lock` that gives up instead of queueing forever behind a hung driver
+/// call. Recovers a poisoned mutex, like the other locks in this file.
+fn lock_with_timeout<T>(mutex: &Mutex<T>, timeout: Duration) -> Option<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_POLL_INTERVAL),
+        }
+    }
 }
 
 static SHARED_D3D: Mutex<Option<Arc<D3dContext>>> = Mutex::new(None);
@@ -450,15 +473,41 @@ impl D3dContext {
             context,
             dxgi,
             context_lock: Mutex::new(()),
+            wedged: AtomicBool::new(false),
         })
     }
 
-    fn lock_context(&self) -> MutexGuard<'_, ()> {
-        // Poison recovery: the guard protects no data, only call ordering; a panic in
-        // one capture path must not permanently disable every other monitor's capture.
-        self.context_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Serialize use of the immediate context, without waiting forever.
+    ///
+    /// Every monitor's `FrameArrived` callback and every readback share this lock, so
+    /// one hung driver call would otherwise stop capture on all of them. On timeout
+    /// the device leaves the shared cache and its sessions report closed, so new
+    /// sessions get a fresh device and lock.
+    fn lock_context(self: &Arc<Self>) -> Result<MutexGuard<'_, ()>> {
+        self.lock_context_within(STUCK_LOCK_TIMEOUT)
+    }
+
+    fn lock_context_within(self: &Arc<Self>, timeout: Duration) -> Result<MutexGuard<'_, ()>> {
+        if !self.is_wedged() {
+            if let Some(guard) = lock_with_timeout(&self.context_lock, timeout) {
+                return Ok(guard);
+            }
+            if !self.wedged.swap(true, Ordering::AcqRel) {
+                tracing::error!(
+                    ?timeout,
+                    "D3D11 context lock stuck (GPU/driver call likely hung); replacing the shared device"
+                );
+            }
+            let mut cache = shared_d3d_cache();
+            if cache.as_ref().is_some_and(|c| Arc::ptr_eq(c, self)) {
+                *cache = None;
+            }
+        }
+        Err(anyhow!("D3D11 context is stuck in a GPU/driver call"))
+    }
+
+    fn is_wedged(&self) -> bool {
+        self.wedged.load(Ordering::Acquire)
     }
 
     /// If the device has been removed (GPU reset, driver update), drop it from the
@@ -749,13 +798,11 @@ impl PersistentCapture {
                     );
                     // Drop the cached frame and set the flag *under the frame mutex* so a
                     // waiter mid-predicate-check can't miss the wakeup, then notify.
-                    match closed_latest.0.lock() {
-                        Ok(mut slot) => {
-                            slot.texture = None;
-                            slot.reusable.clear();
-                            closed_flag.store(true, Ordering::Release);
-                        }
-                        Err(_) => closed_flag.store(true, Ordering::Release),
+                    let slot = lock_with_timeout(&closed_latest.0, STUCK_LOCK_TIMEOUT);
+                    closed_flag.store(true, Ordering::Release);
+                    if let Some(mut slot) = slot {
+                        slot.texture = None;
+                        slot.reusable.clear();
                     }
                     closed_latest.1.notify_all();
                     Ok(())
@@ -880,6 +927,22 @@ impl PersistentCapture {
         Ok(())
     }
 
+    /// Lock the frame slot, closing the session if its holder is hung.
+    ///
+    /// `store_frame` holds the slot across `Recreate` and texture creation. Readers run
+    /// under the monitor's session mutex, so waiting forever here would block every
+    /// later capture of that monitor; a closed session is rebuilt instead.
+    fn lock_latest<'a>(
+        latest: &'a Mutex<LatestFrame>,
+        closed: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<MutexGuard<'a, LatestFrame>> {
+        lock_with_timeout(latest, timeout).ok_or_else(|| {
+            closed.store(true, Ordering::Release);
+            anyhow!("WGC frame slot stuck in a GPU/driver call; closing the session")
+        })
+    }
+
     /// Keep only the latest GPU texture — no CPU readback, no allocation beyond the
     /// one-time "latest" texture creation. Returns whether a new frame was stored
     /// (false for stale-generation frames and pool-recreate transitions).
@@ -896,10 +959,7 @@ impl PersistentCapture {
             .map_err(|e| anyhow!("ContentSize failed: {}", e))?;
         let content_size = (content.Width, content.Height);
 
-        let mut slot = latest
-            .0
-            .lock()
-            .map_err(|_| anyhow!("latest frame mutex poisoned"))?;
+        let mut slot = Self::lock_latest(&latest.0, closed, STUCK_LOCK_TIMEOUT)?;
 
         if content_size != slot.pool_size {
             // Display mode changed (resolution/scaling): recreate the pool at the new
@@ -1026,7 +1086,7 @@ impl PersistentCapture {
             .cast()
             .map_err(|e| anyhow!("cast source texture to ID3D11Resource failed: {}", e))?;
         {
-            let _context_guard = d3d.lock_context();
+            let _context_guard = d3d.lock_context()?;
             unsafe { d3d.context.CopyResource(&dst_resource, &src_resource) };
         }
         slot.texture = Some(dst);
@@ -1327,9 +1387,7 @@ impl PersistentCapture {
     ) -> Result<Option<NativeFrame>> {
         let deadline = Instant::now() + timeout;
         let (frame_lock, frame_ready) = &*self.latest;
-        let mut slot = frame_lock
-            .lock()
-            .map_err(|e| anyhow!("frame mutex poisoned: {}", e))?;
+        let mut slot = Self::lock_latest(frame_lock, &self.closed, STUCK_LOCK_TIMEOUT)?;
 
         if self.closed.load(Ordering::Acquire) {
             return Err(anyhow!(
@@ -1397,7 +1455,7 @@ impl PersistentCapture {
             let detail = format!("{error:#}; WGC frame budget {} ms", timeout.as_millis());
             error.context(detail)
         });
-        if let Ok(mut slot) = frame_lock.lock() {
+        if let Ok(mut slot) = Self::lock_latest(frame_lock, &self.closed, STUCK_LOCK_TIMEOUT) {
             if !self.closed.load(Ordering::Acquire) && slot.pool_size == pool_size {
                 if slot.texture.is_none() && slot.sequence == sequence && reusable_frame {
                     slot.texture = Some(texture);
@@ -1440,7 +1498,9 @@ impl PersistentCapture {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.d3d.invalidate_if_removed()
+        self.closed.load(Ordering::Acquire)
+            || self.d3d.is_wedged()
+            || self.d3d.invalidate_if_removed()
     }
 
     pub fn native_interval_status(&self) -> NativeIntervalStatus {
@@ -1525,7 +1585,7 @@ impl PersistentCapture {
                 .as_ref()
                 .expect("fallback staging texture initialized");
             {
-                let _context_guard = self.d3d.lock_context();
+                let _context_guard = self.d3d.lock_context()?;
                 unsafe { self.d3d.context.CopyResource(staging, texture) };
             }
             gpu_d3d11::read_staging_texture(&self.d3d, staging, size, deadline)?
@@ -1544,40 +1604,65 @@ impl PersistentCapture {
 
     /// Stop the persistent capture session. Idempotent — `Drop` calls it again after
     /// an explicit `stop()` without double-closing.
+    ///
+    /// The WinRT teardown calls have no timeout and wait for in-flight callbacks, while
+    /// callers hold the monitor's session mutex. They run on their own thread with a
+    /// bounded wait; a hung one is left behind instead of blocking that monitor. The
+    /// objects are free-threaded, as WGC already calls back on its own threads.
     pub fn stop(&mut self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
 
-        // Unregister handlers first so their captured Arcs (and the cached GPU
-        // texture they reach) release promptly instead of riding on COM teardown.
-        if let Err(e) = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token) {
-            tracing::debug!("RemoveFrameArrived failed: {:?}", e);
-        }
-        if let Err(e) = self.item.RemoveClosed(self.closed_token) {
-            tracing::debug!("RemoveClosed failed: {:?}", e);
-        }
-        if let Err(e) = self.session.Close() {
-            tracing::warn!("failed to close WGC session: {:?}", e);
-        }
-        if let Err(e) = self.frame_pool.Close() {
-            tracing::warn!("failed to close WGC frame pool: {:?}", e);
+        let frame_pool = self.frame_pool.clone();
+        let item = self.item.clone();
+        let session = self.session.clone();
+        let frame_arrived_token = self.frame_arrived_token;
+        let closed_token = self.closed_token;
+        let finished = run_bounded("wgc-teardown", STUCK_LOCK_TIMEOUT, move || {
+            // Unregister handlers first so their captured Arcs (and the cached GPU
+            // texture they reach) release promptly instead of riding on COM teardown.
+            if let Err(e) = frame_pool.RemoveFrameArrived(frame_arrived_token) {
+                tracing::debug!("RemoveFrameArrived failed: {:?}", e);
+            }
+            if let Err(e) = item.RemoveClosed(closed_token) {
+                tracing::debug!("RemoveClosed failed: {:?}", e);
+            }
+            if let Err(e) = session.Close() {
+                tracing::warn!("failed to close WGC session: {:?}", e);
+            }
+            if let Err(e) = frame_pool.Close() {
+                tracing::warn!("failed to close WGC frame pool: {:?}", e);
+            }
+        });
+        if !finished {
+            tracing::error!("WGC teardown did not finish in time; abandoning the session");
         }
 
         // Drop the cached frame and mark closed under the frame mutex (no lost
         // wakeups), then wake any waiter so it fails fast.
-        match self.latest.0.lock() {
-            Ok(mut slot) => {
-                slot.texture = None;
-                slot.reusable.clear();
-                self.closed.store(true, Ordering::Release);
-            }
-            Err(_) => self.closed.store(true, Ordering::Release),
+        let slot = lock_with_timeout(&self.latest.0, STUCK_LOCK_TIMEOUT);
+        self.closed.store(true, Ordering::Release);
+        if let Some(mut slot) = slot {
+            slot.texture = None;
+            slot.reusable.clear();
         }
         self.latest.1.notify_all();
 
         tracing::debug!("persistent WGC capture stopped");
     }
+}
+
+/// Run `work` on its own thread and wait at most `timeout`. Returns whether it finished.
+fn run_bounded(name: &str, timeout: Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+    spawned.is_ok() && finished.recv_timeout(timeout).is_ok()
 }
 
 impl Drop for PersistentCapture {
@@ -1591,6 +1676,48 @@ mod tests {
     use super::*;
     use std::io::{self, Write};
     use xcap::Monitor as XcapMonitor;
+
+    #[test]
+    fn a_held_lock_times_out_and_a_free_or_poisoned_one_does_not() {
+        let lock = Arc::new(Mutex::new(7));
+        let held = lock.lock().unwrap();
+        let started = Instant::now();
+        assert!(lock_with_timeout(&lock, Duration::from_millis(50)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert_eq!(*lock_with_timeout(&lock, Duration::ZERO).unwrap(), 7);
+
+        let poisoner = lock.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert_eq!(*lock_with_timeout(&lock, Duration::ZERO).unwrap(), 7);
+    }
+
+    #[test]
+    fn hung_teardown_is_abandoned() {
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        assert!(!run_bounded("hung", Duration::from_millis(50), move || {
+            let _ = hang.recv();
+        }));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(release);
+        assert!(run_bounded("quick", Duration::from_secs(5), || {}));
+    }
+
+    #[test]
+    fn a_stuck_context_is_given_up_and_stays_failed() {
+        let d3d = Arc::new(D3dContext::create().expect("D3D11 or WARP device"));
+        let held = d3d.context_lock.lock().unwrap();
+        assert!(d3d.lock_context_within(Duration::from_millis(50)).is_err());
+        assert!(d3d.is_wedged());
+        drop(held);
+        // Its sessions are being replaced; do not resume half of them on it.
+        assert!(d3d.lock_context().is_err());
+    }
 
     #[derive(Clone, Default)]
     struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
