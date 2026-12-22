@@ -13,7 +13,7 @@ workstation                          server (Coolify)
 screenpipe capture
   └─ screenpipe-export (#15)
        └─ ~/.screenpipe/export/redacted-jsonl/YYYY-MM-DD.jsonl
-             └── pulled by #16 ──────▶ /data/redacted-jsonl
+             └── pushed by #15 ──────▶ /data/redacted-jsonl
                                           └─ THIS SERVICE
                                                └─ graphiti-mcp ──▶ FalkorDB
 ```
@@ -40,8 +40,9 @@ episode costs one extraction, row-level ingestion would have cost ~50x more and 
 graph full of fragments. Grouping uses screenpipe's `SemanticKind` backbone and is plain
 deterministic code, so no model is spent deciding what belongs together.
 
-**Validate before posting.** Entity and edge types are checked against `EntityType` /
-`EdgeType`, which mirror the deployed 13-entity/18-edge ontology. Models invent
+**The ontology is listed, not enforced here.** `EntityType` / `EdgeType` mirror the deployed
+13-entity/18-edge ontology, but extraction happens inside graphiti-mcp after posting, so
+nothing in this service checks against them yet (see *Still to do*). Models invent
 out-of-enum types under load; one measured run against a large cloud model produced roughly
 ten types that were never in the ontology.
 
@@ -79,6 +80,17 @@ a partly-failed batch resumes at exactly the episodes that still need work. A fi
 cursor would only answer "how far did we get", which is the wrong question when a post can be
 accepted and then silently dropped.
 
+**An outage costs no attempts.** `FAILED` is terminal, so an episode may only get there on its
+own account. Nothing is posted when `get_status` reports the graph down, and a run stops when
+the graph disappears halfway. An unavailable *extraction model* is invisible to graphiti-mcp —
+posts are accepted and simply never land — so a run also stops after 5 unconfirmed episodes in
+a row, and unconfirmed episodes are only charged an attempt when something else did land in the
+same run. New episodes go before retries, so a few that the model cannot handle never block the
+rest. A backlog drains at up to 40 episodes per run, one at a time; the run summary counts what
+was left over as `deferred`.
+
+Rows parked as `FAILED` by an outage before this existed need one `POST /api/v1/ingest/retry-failed`.
+
 ## Building
 
 **Requires JDK 21.** Lombok cannot parse a newer JDK's AST — building under JDK 26 fails
@@ -91,7 +103,7 @@ mvn test
 ```
 
 ```bash
-mvn test        # 15 tests
+mvn test
 mvn spring-boot:run
 ```
 
@@ -101,7 +113,7 @@ Every value is env-overridable; nothing is hardcoded to one machine.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `INGEST_EXPORT_DIR` | `/data/redacted-jsonl` | Where #16 drops the pulled files |
+| `INGEST_EXPORT_DIR` | `/data/redacted-jsonl` | Where the pushed files are stored |
 | `INGEST_WORK_GROUP_ID` | `screenpipe-work` | Graphiti partition for work activity |
 | `INGEST_PERSONAL_GROUP_ID` | `screenpipe-personal` | Graphiti partition for personal activity |
 | `INGEST_UNCLASSIFIED_GROUP_ID` | `screenpipe-unclassified` | Partition for anything the classifier isn't confident about — never guessed into work or personal |
@@ -109,18 +121,21 @@ Every value is env-overridable; nothing is hardcoded to one machine.
 | `INGEST_SCHEDULE_CRON` | `0 0 10,15 * * MON-FRI` | Must stay inside working hours — see below |
 | `GRAPHITI_MCP_URL` | `http://10.0.0.69:18000/mcp/` | LAN-only |
 | `GRAPHITI_REQUEST_TIMEOUT` | `5m` | Sized for the slow case, not the median |
+| `INGEST_MAX_EPISODES_PER_RUN` | `40` | Spreads a backlog over runs; normal days are 5–21 episodes |
+| `GRAPHITI_MAX_CONSECUTIVE_UNCONFIRMED` | `5` | Stops the run when the extraction model looks down |
 | `GRAPHITI_VERIFY_AFTER_POST` | `true` | Turn off only if the drop rate is ever fixed upstream |
 | `DATASOURCE_URL` | `jdbc:postgresql://localhost:5432/graphiti_ingester` | |
 
 **The schedule must land inside working hours.** Both the export files and the Ollama
 instance behind graphiti-mcp live on the workstation. A 03:00 run finds an asleep machine and
-burns its whole attempt budget on connection failures.
+achieves nothing.
 
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/api/v1/ingest/runs` | Force a run now. Synchronous and slow — maintenance only. |
+| `POST` | `/api/v1/ingest/retry-failed` | Give every `FAILED` episode a fresh attempt budget. |
 | `GET` | `/api/v1/ingest/report` | Ledger totals, including the observed drop rate. |
 | `GET` | `/actuator/health` | Liveness/readiness. |
 
@@ -320,11 +335,11 @@ The push is covered by unit tests in `export::upload`:
 
 ## Still to do
 
-- Extraction-result validation is specified and the ontology enums are in place, but the
-  ingester currently posts episode bodies for graphiti-mcp to extract from, so the
-  entity/edge check has no local extraction output to run against yet. Wire it in when
-  extraction moves client-side, or use it to audit what came back.
-- Dangling-edge rejection, same reason.
+- The ingester has no entity/edge check of its own: it posts episode bodies and graphiti-core
+  does the extraction, so there is nothing local to check. graphiti-core 0.29.3 covers most of
+  it: it maps an out-of-range entity type to `Entity` and discards edges whose source or target
+  it did not extract. It does keep relation names outside the ontology. `EntityType` and
+  `EdgeType` are unused until something audits the graph or extraction moves client-side.
 - The in-process push has not yet run end-to-end against the live ingester from a scheduled
   `screenpipe-export` run — only the endpoint side is verified.
 

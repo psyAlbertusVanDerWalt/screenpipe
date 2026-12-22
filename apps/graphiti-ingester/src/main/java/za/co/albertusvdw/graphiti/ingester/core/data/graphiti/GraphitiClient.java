@@ -21,7 +21,10 @@ public interface GraphitiClient {
     void addMemory(Episode episode, String groupId);
 
     /**
-     * The most recent episodes in a group, newest first.
+     * Up to {@code maxEpisodes} episodes of a group, newest first.
+     *
+     * <p>If the group holds more than {@code maxEpisodes}, the server picks an arbitrary subset,
+     * <strong>not</strong> the newest. Ask for more than the group holds to rely on absence.
      *
      * <p>Used to confirm a posted episode actually landed, since that cannot be inferred
      * from {@link #addMemory} returning normally. Callers must match on more than

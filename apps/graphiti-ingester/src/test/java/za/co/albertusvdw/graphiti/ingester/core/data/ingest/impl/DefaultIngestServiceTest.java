@@ -53,6 +53,7 @@ class DefaultIngestServiceTest {
         when(exportReader.listExportFiles()).thenReturn(List.of(Path.of("2026-09-01.jsonl")));
         when(exportReader.read(any())).thenReturn(List.of());
         when(ledger.findSettledKeys(any())).thenReturn(Set.of());
+        when(graphitiClient.isHealthy()).thenReturn(true);
         when(graphitiClient.recentEpisodes(anyString(), anyInt())).thenReturn(List.of());
 
         service = new DefaultIngestService(
