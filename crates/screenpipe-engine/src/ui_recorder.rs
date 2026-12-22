@@ -1962,7 +1962,11 @@ mod scroll_burst_tests {
     #[test]
     fn fires_after_delay() {
         let mut t = ScrollBurstTracker::new(Duration::from_millis(50));
-        assert_eq!(t.record(7), None, "first scroll in a burst supersedes nothing");
+        assert_eq!(
+            t.record(7),
+            None,
+            "first scroll in a burst supersedes nothing"
+        );
         assert!(t.poll_burst_end().is_none(), "should not fire immediately");
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(t.poll_burst_end(), Some(7));
