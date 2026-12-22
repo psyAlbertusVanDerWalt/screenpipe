@@ -1682,7 +1682,7 @@ pub struct SettingsStore {
     pub headless_record_only: bool,
 
     /// Quit stops capture and closes the UI while the existing process serves history.
-    #[serde(rename = "keepSearchAvailableAfterQuit", default = "default_true")]
+    #[serde(rename = "keepSearchAvailableAfterQuit", default)]
     pub keep_search_available_after_quit: bool,
 }
 
@@ -2266,7 +2266,8 @@ Rules:
             minimize_to_tray_on_close: false,
             headless: false,
             headless_record_only: false,
-            keep_search_available_after_quit: true,
+            // LOCAL FORK: quitting releases the port and the database.
+            keep_search_available_after_quit: false,
             extra: remote_control,
         }
     }
@@ -2886,13 +2887,13 @@ fn migrate_windows_timeline_to_window_mode(settings: &mut SettingsStore) -> bool
     true
 }
 
-/// Enable diagnostics once for existing installs. Later opt-outs stay off.
+/// LOCAL FORK: keep an existing opt-out. Upstream turns remote support logs on once
+/// for every install, including those that had switched them off.
 fn migrate_remote_logs_default_enabled(settings: &mut SettingsStore) -> bool {
     const MARKER: &str = "remoteLogsDefaultEnabledV1";
     if settings.extra.get(MARKER).and_then(Value::as_bool) == Some(true) {
         return false;
     }
-    settings.remote_log_collection_enabled = true;
     settings.remote_log_collection_user_id = None;
     settings.extra.insert(MARKER.to_string(), Value::Bool(true));
     true
@@ -3671,16 +3672,16 @@ mod tests {
     }
 
     #[test]
-    fn search_after_quit_defaults_on_and_preserves_explicit_opt_out() {
-        assert!(SettingsStore::default().keep_search_available_after_quit);
+    fn search_after_quit_defaults_off_and_preserves_explicit_opt_in() {
+        assert!(!SettingsStore::default().keep_search_available_after_quit);
         let missing: SettingsStore = serde_json::from_value(json!({"aiPresets": []})).unwrap();
-        assert!(missing.keep_search_available_after_quit);
-        let opted_out: SettingsStore = serde_json::from_value(json!({
-            "aiPresets": [], "keepSearchAvailableAfterQuit": false
+        assert!(!missing.keep_search_available_after_quit);
+        let opted_in: SettingsStore = serde_json::from_value(json!({
+            "aiPresets": [], "keepSearchAvailableAfterQuit": true
         })).unwrap();
-        assert!(!opted_out.keep_search_available_after_quit);
-        let round_trip: SettingsStore = serde_json::from_value(serde_json::to_value(opted_out).unwrap()).unwrap();
-        assert!(!round_trip.keep_search_available_after_quit);
+        assert!(opted_in.keep_search_available_after_quit);
+        let round_trip: SettingsStore = serde_json::from_value(serde_json::to_value(opted_in).unwrap()).unwrap();
+        assert!(round_trip.keep_search_available_after_quit);
     }
 
     #[test]
@@ -3828,14 +3829,13 @@ mod tests {
     }
 
     #[test]
-    fn remote_log_collection_migration_runs_once_and_preserves_later_opt_out() {
+    fn remote_log_collection_migration_runs_once_and_never_reenables_an_opt_out() {
         let mut settings = SettingsStore::default();
         settings.remote_log_collection_enabled = false;
         settings.remote_log_collection_user_id = Some("old-account".to_string());
         assert!(migrate_remote_logs_default_enabled(&mut settings));
-        assert!(settings.remote_log_collection_enabled);
+        assert!(!settings.remote_log_collection_enabled);
         assert!(settings.remote_log_collection_user_id.is_none());
-        settings.remote_log_collection_enabled = false;
         // Exercise persistence: the migration marker must survive reload.
         let mut reloaded: SettingsStore =
             serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();

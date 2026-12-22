@@ -173,7 +173,7 @@ pub fn keep_after_quit(app: &AppHandle) -> bool {
         .ok()
         .flatten()
         .map(|s| s.keep_search_available_after_quit)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// Called only by explicit recording controls, before publishing capture intent.

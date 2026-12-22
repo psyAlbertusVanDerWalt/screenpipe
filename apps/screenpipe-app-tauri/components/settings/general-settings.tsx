@@ -267,7 +267,7 @@ export default function GeneralSettings() {
               <ManagedSwitch
                 settingKey="keepSearchAvailableAfterQuit"
                 id="keep-search-after-quit"
-                checked={settings?.keepSearchAvailableAfterQuit ?? true}
+                checked={settings?.keepSearchAvailableAfterQuit ?? false}
                 onCheckedChange={(checked) =>
                   handleSettingsChange({
                     keepSearchAvailableAfterQuit: checked,
