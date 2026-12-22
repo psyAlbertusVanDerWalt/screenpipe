@@ -83,6 +83,16 @@ public class GraphitiProperties {
     private int verifyAttempts = 10;
 
     /**
+     * How many episodes in a row may go unconfirmed before the run stops.
+     *
+     * <p>graphiti-mcp accepts posts and reports healthy while the extraction model behind it is
+     * down; the only symptom is that nothing lands. Stopping saves five minutes and one wasted
+     * post for every episode left in the run.
+     */
+    @Min(1)
+    private int maxConsecutiveUnconfirmed = 5;
+
+    /**
      * Whether to verify at all.
      *
      * <p>Defaults on because a live 10-episode test against this deployment measured a 40%

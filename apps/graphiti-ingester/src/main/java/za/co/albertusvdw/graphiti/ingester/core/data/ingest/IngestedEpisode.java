@@ -71,6 +71,12 @@ public class IngestedEpisode extends AbstractAuditedEntity {
         this.attempts++;
     }
 
+    /** Undoes {@link #recordAttempt()} for a try that a dependency outage cut short. */
+    public void releaseAttempt(String reason) {
+        this.attempts = Math.max(0, this.attempts - 1);
+        this.lastError = truncate(reason);
+    }
+
     public void markPosted(Instant when) {
         this.status = IngestStatus.POSTED;
         this.postedAt = when;

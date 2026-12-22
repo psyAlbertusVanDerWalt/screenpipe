@@ -8,4 +8,5 @@ public record IngestSummaryResponse(
         int skippedTooThin,
         int verified,
         int dropped,
-        int failed) {}
+        int failed,
+        int deferred) {}
