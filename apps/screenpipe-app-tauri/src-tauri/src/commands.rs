@@ -1499,19 +1499,11 @@ pub async fn set_cloud_token(
     // `loadUser` writes the fresh plan before calling this command. Refresh the
     // already-running pipe manager before any fallible persistence.
     let settings = crate::store::SettingsStore::get(&app).ok().flatten();
-    // Missing/corrupt settings are Unknown, never paid. Keep the non-destructive
-    // cap until positive paid truth is available.
-    let restrict_paid_features = settings
-        .as_ref()
-        .map(|settings| settings.restricts_paid_local_features())
-        .unwrap_or(true);
     if let Some(settings) = settings.as_ref() {
         crate::recording::refresh_history_access_policy(&state.history_access, settings);
     } else {
-        // Missing/corrupt settings are unattributed on consumer builds.
-        state
-            .history_access
-            .set_last_24_hours(!crate::app_mode::is_managed(&app));
+        // LOCAL FORK: missing/corrupt settings do not hide local history either.
+        state.history_access.set_last_24_hours(false);
     }
     let pipe_manager = {
         let server = state.server.lock().await;
@@ -1519,7 +1511,7 @@ pub async fn set_cloud_token(
     };
     if let Some(pipe_manager) = pipe_manager {
         let mut pipe_manager = pipe_manager.lock().await;
-        if pipe_manager.set_max_non_template_pipes(restrict_paid_features.then_some(2)) {
+        if pipe_manager.set_max_non_template_pipes(crate::store::LOCAL_PIPE_LIMIT) {
             pipe_manager
                 .load_pipes()
                 .await

@@ -12,7 +12,7 @@ use crate::capture_session::CaptureSession;
 use crate::config;
 use crate::permissions::{do_permissions_check, OSPermissionStatus};
 use crate::server_core::ServerCore;
-use crate::store::{LocalPlanPolicy, OnboardingStore, SettingsStore};
+use crate::store::{OnboardingStore, SettingsStore};
 use screenpipe_engine::RecordingConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -124,6 +124,25 @@ fn configured_local_api_port(app: &tauri::AppHandle) -> u16 {
         .unwrap_or(DEFAULT_LOCAL_API_PORT)
 }
 
+/// LOCAL FORK: this self-hosted install has no screenpipe account, so signing in is
+/// not required to record or serve on the user's own machine. Managed (enterprise)
+/// installs keep upstream's check. The policies below are upstream's, unchanged.
+fn local_authentication_status(
+    is_enterprise_build: bool,
+    status: crate::startup_auth::AuthenticationStatus,
+) -> crate::startup_auth::AuthenticationStatus {
+    use crate::startup_auth::AuthenticationStatus;
+    if !is_enterprise_build && status == AuthenticationStatus::LoggedOut {
+        AuthenticationStatus::Authenticated
+    } else {
+        status
+    }
+}
+
+/// LOCAL FORK: a consumer install needs no verified plan for local recording and
+/// serving. Enterprise builds never consult the consumer plan.
+const LOCAL_PLAN_NOT_REQUIRED: bool = true;
+
 fn recording_access_policy(
     is_enterprise_build: bool,
     dev_bypass: bool,
@@ -189,7 +208,8 @@ pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStor
     } else {
         store.has_cloud_authentication()
     };
-    if startup_authentication == crate::startup_auth::AuthenticationStatus::LoggedOut
+    if local_authentication_status(crate::app_mode::for_settings(store), startup_authentication)
+        == crate::startup_auth::AuthenticationStatus::LoggedOut
         && !authenticated_after_startup
     {
         return false;
@@ -198,7 +218,7 @@ pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStor
     server_access_policy(
         crate::app_mode::for_settings(store),
         cfg!(debug_assertions),
-        store.local_plan_policy() != LocalPlanPolicy::Unknown,
+        LOCAL_PLAN_NOT_REQUIRED,
         crate::enterprise_policy::recording_authorized(),
         !cfg!(debug_assertions) && store.requires_enterprise_app_for_consumer(),
     )
@@ -238,11 +258,11 @@ pub(crate) fn recording_access_allowed(app: &tauri::AppHandle, store: &SettingsS
     recording_access_policy(
         crate::app_mode::for_settings(store),
         cfg!(debug_assertions),
-        store.local_plan_policy() != LocalPlanPolicy::Unknown,
+        LOCAL_PLAN_NOT_REQUIRED,
         crate::enterprise_policy::recording_authorized(),
         !cfg!(debug_assertions) && store.requires_enterprise_app_for_consumer(),
         trial_activation_paywall,
-        authentication_status,
+        local_authentication_status(crate::app_mode::for_settings(store), authentication_status),
     )
 }
 
@@ -447,8 +467,11 @@ pub(crate) fn refresh_history_access_policy(
     ));
 }
 
-fn history_access_restricted(is_enterprise_build: bool, free_or_unattributed: bool) -> bool {
-    !is_enterprise_build && free_or_unattributed
+/// LOCAL FORK: all locally captured history stays readable. Upstream limits accounts
+/// without a verified paid plan to the last 24 hours:
+/// `!is_enterprise_build && free_or_unattributed`.
+fn history_access_restricted(_is_enterprise_build: bool, _free_or_unattributed: bool) -> bool {
+    false
 }
 
 fn capture_intended_now(wants_recording: &AtomicBool) -> bool {
@@ -2569,7 +2592,10 @@ mod local_api_auth_tests {
 
 #[cfg(test)]
 mod recording_access_tests {
-    use super::{recording_access_policy, server_access_policy};
+    use super::{
+        local_authentication_status, recording_access_policy, server_access_policy,
+        LOCAL_PLAN_NOT_REQUIRED,
+    };
     use crate::startup_auth::{AuthenticationStatus, DeferredAccountStart};
     use crate::store::{LocalPlanPolicy, SettingsStore};
 
@@ -2708,6 +2734,50 @@ mod recording_access_tests {
     }
 
     #[test]
+    fn self_hosted_consumer_records_and_serves_signed_out_in_release_builds() {
+        let status = local_authentication_status(false, AuthenticationStatus::LoggedOut);
+        assert_ne!(status, AuthenticationStatus::LoggedOut);
+        assert!(recording_access_policy(
+            false,
+            false,
+            LOCAL_PLAN_NOT_REQUIRED,
+            false,
+            false,
+            false,
+            status,
+        ));
+        assert!(server_access_policy(
+            false,
+            false,
+            LOCAL_PLAN_NOT_REQUIRED,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn signed_out_managed_install_stays_blocked() {
+        let status = local_authentication_status(true, AuthenticationStatus::LoggedOut);
+        assert_eq!(status, AuthenticationStatus::LoggedOut);
+        assert!(!recording_access_policy(
+            true,
+            false,
+            LOCAL_PLAN_NOT_REQUIRED,
+            false,
+            false,
+            false,
+            status,
+        ));
+        assert!(!server_access_policy(
+            true,
+            false,
+            LOCAL_PLAN_NOT_REQUIRED,
+            false,
+            false
+        ));
+    }
+
+    #[test]
     fn enterprise_build_requires_verified_enterprise_session() {
         assert!(!recording_access_policy(
             true,
@@ -2811,8 +2881,16 @@ mod history_access_tests {
     use super::history_access_restricted;
 
     #[test]
-    fn consumer_free_and_unattributed_accounts_are_restricted() {
-        assert!(history_access_restricted(false, true));
+    fn consumer_without_a_paid_plan_reads_all_local_history() {
+        assert!(!history_access_restricted(false, true));
+    }
+
+    #[test]
+    fn signed_out_settings_leave_the_history_policy_open() {
+        let policy = screenpipe_engine::history_access::HistoryAccessPolicy::default();
+        policy.set_last_24_hours(true);
+        super::refresh_history_access_policy(&policy, &crate::store::SettingsStore::default());
+        assert!(!policy.is_restricted());
     }
 
     #[test]

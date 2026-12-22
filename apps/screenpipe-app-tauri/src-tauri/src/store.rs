@@ -1945,6 +1945,10 @@ fn entitlement_feature(entitlement: &serde_json::Value, feature: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// LOCAL FORK: no cap on custom pipes, whatever the plan. Upstream allows 2 unless a
+/// paid plan is verified and unloads the rest.
+pub(crate) const LOCAL_PIPE_LIMIT: Option<usize> = None;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalPlanPolicy {
     VerifiedFree,
@@ -2563,16 +2567,7 @@ impl SettingsStore {
         {
             config.port = p;
         }
-        match self.local_plan_policy() {
-            LocalPlanPolicy::VerifiedFree => {
-                config.max_non_template_pipes = Some(2);
-            }
-            LocalPlanPolicy::Unknown => {
-                // Unknown must never inherit paid/unlimited behavior.
-                config.max_non_template_pipes = Some(2);
-            }
-            LocalPlanPolicy::VerifiedPaid => {}
-        }
+        config.max_non_template_pipes = LOCAL_PIPE_LIMIT;
         config
     }
 
@@ -2678,6 +2673,7 @@ impl SettingsStore {
         self.local_plan_policy() != LocalPlanPolicy::VerifiedPaid
     }
 
+    #[cfg(test)]
     pub(crate) fn restricts_paid_local_features(&self) -> bool {
         self.is_free_or_unattributed_user()
     }
@@ -4107,7 +4103,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_explicit_free_plan_applies_pipe_limit() {
+    fn verified_free_plan_has_no_local_pipe_limit() {
         let mut store = SettingsStore::default();
         store.user.id = Some("user_free".to_string());
         store.user.subscription_plan = Some("none".to_string());
@@ -4122,7 +4118,7 @@ mod tests {
         assert_eq!(store.local_plan_policy(), LocalPlanPolicy::VerifiedFree);
         assert!(store.is_free_or_unattributed_user());
         let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(config.max_non_template_pipes, None);
     }
 
     #[test]
@@ -4154,7 +4150,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_plan_is_pipe_limited() {
+    fn unknown_plan_has_no_local_pipe_limit() {
         let mut store = SettingsStore::default();
         store.user.id = Some("user_unknown".to_string());
         store.user.subscription_plan = Some("standard".to_string());
@@ -4171,16 +4167,16 @@ mod tests {
         assert!(store.is_free_or_unattributed_user());
         assert!(store.restricts_paid_local_features());
         let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(config.max_non_template_pipes, None);
     }
 
     #[test]
-    fn missing_identity_is_still_pipe_limited() {
+    fn missing_identity_has_no_local_pipe_limit() {
         let store = SettingsStore::default();
         assert_eq!(store.local_plan_policy(), LocalPlanPolicy::Unknown);
         assert!(store.restricts_paid_local_features());
         let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(config.max_non_template_pipes, None);
     }
 
     #[test]
