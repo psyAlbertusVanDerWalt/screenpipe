@@ -18,6 +18,22 @@ class IngestedEpisodeTest {
     }
 
     @Test
+    @DisplayName("releaseAttempt gives back one attempt and keeps the rest of the row")
+    void releaseAttemptGivesTheAttemptBack() {
+        IngestedEpisode episode = new IngestedEpisode("key", "name", "screenpipe-work", Instant.now());
+        episode.recordAttempt();
+        episode.recordAttempt();
+        episode.markPosted(Instant.now());
+
+        episode.releaseAttempt("graph unavailable");
+
+        assertThat(episode.getAttempts()).isEqualTo(1);
+        assertThat(episode.getStatus()).isEqualTo(IngestStatus.POSTED);
+        assertThat(episode.getPostedAt()).isNotNull();
+        assertThat(episode.getLastError()).isEqualTo("graph unavailable");
+    }
+
+    @Test
     @DisplayName("resetForRetry gives a FAILED row a genuinely fresh attempt budget")
     void resetForRetryClearsExhaustedState() {
         IngestedEpisode episode = new IngestedEpisode("key", "name", "screenpipe-work", Instant.now());

@@ -44,6 +44,23 @@ public class DefaultIngestLedgerService implements IngestLedgerService {
     }
 
     @Override
+    public Set<String> findPostedKeys(List<String> episodeKeys) {
+        if (episodeKeys.isEmpty()) {
+            return Set.of();
+        }
+        return repository.findByEpisodeKeyIn(episodeKeys).stream()
+                .filter(episode -> episode.getPostedAt() != null)
+                .map(IngestedEpisode::getEpisodeKey)
+                .collect(Collectors.toUnmodifiableSet());
+    }
+
+    @Override
+    @Transactional
+    public void releaseAttempt(Long id, String reason) {
+        repository.findById(id).ifPresent(episode -> episode.releaseAttempt(reason));
+    }
+
+    @Override
     @Transactional
     public void markPosted(Long id) {
         repository.findById(id).ifPresent(episode -> episode.markPosted(Instant.now()));

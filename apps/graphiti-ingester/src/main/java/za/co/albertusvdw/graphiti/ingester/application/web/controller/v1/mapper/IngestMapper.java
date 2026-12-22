@@ -17,7 +17,8 @@ public class IngestMapper {
                 summary.skippedTooThin(),
                 summary.verified(),
                 summary.dropped(),
-                summary.failed());
+                summary.failed(),
+                summary.deferred());
     }
 
     public IngestReportResponse toResponse(IngestReport report) {

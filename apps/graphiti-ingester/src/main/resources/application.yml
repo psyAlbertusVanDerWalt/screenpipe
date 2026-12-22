@@ -41,6 +41,8 @@ ingest:
   # use graphiti.max-attempts). Unclassified content mostly draws empty or malformed model
   # responses, and each failed attempt stalls the serial run for the full confirm budget.
   unclassified-max-attempts: ${INGEST_UNCLASSIFIED_MAX_ATTEMPTS:1}
+  # Spreads the backlog after an outage over several runs. Normal days are 5-21 episodes.
+  max-episodes-per-run: ${INGEST_MAX_EPISODES_PER_RUN:40}
   batch-size: 500
   schedule:
     enabled: ${INGEST_SCHEDULE_ENABLED:true}
@@ -62,6 +64,9 @@ graphiti:
   # budget declares successful episodes dropped.
   verify-delay: 30s
   verify-attempts: 10
+  # Stop the run after this many accepted-but-never-landed episodes in a row: the extraction
+  # model is probably down, which graphiti-mcp does not report.
+  max-consecutive-unconfirmed: ${GRAPHITI_MAX_CONSECUTIVE_UNCONFIRMED:5}
 
 management:
   endpoints:

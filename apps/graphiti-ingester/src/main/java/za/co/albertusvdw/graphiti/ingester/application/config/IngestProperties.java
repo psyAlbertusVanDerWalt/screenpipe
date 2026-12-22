@@ -80,6 +80,17 @@ public class IngestProperties {
     @Min(500)
     private int maxEpisodeBodyChars = 8_000;
 
+    /**
+     * Most episodes one run will attempt; the rest wait for the next run.
+     *
+     * <p>Only bites on a backlog. 89 days of real exports gave a median of 5 episodes a day and
+     * a maximum of 21, so a normal run never gets near it. After a long outage it spreads the
+     * catch-up over several runs instead of spending the model's quota in one, and at the
+     * five-minute worst case per episode it keeps a run shorter than the gap to the next one.
+     */
+    @Min(1)
+    private int maxEpisodesPerRun = 40;
+
     /** Rows read per batch when streaming a file. */
     @Min(1)
     private int batchSize = 500;

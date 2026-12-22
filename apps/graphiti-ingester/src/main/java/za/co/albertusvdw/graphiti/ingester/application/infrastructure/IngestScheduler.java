@@ -11,8 +11,9 @@ import za.co.albertusvdw.graphiti.ingester.core.data.ingest.IngestService;
  * Runs the ingest on a schedule.
  *
  * <p>The schedule must land inside working hours. Both the extraction model and the export
- * files themselves live on the workstation, so a run at 03:00 finds an asleep machine and
- * burns its whole attempt budget on connection failures.
+ * files themselves live on the workstation, so a run at 03:00 finds an asleep machine and does
+ * nothing useful. It costs no attempts: a run that finds a dependency down leaves its episodes
+ * for the next one.
  */
 @Slf4j
 @Component

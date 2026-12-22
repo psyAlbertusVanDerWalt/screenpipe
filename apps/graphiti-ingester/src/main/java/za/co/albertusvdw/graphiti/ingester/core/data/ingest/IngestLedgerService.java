@@ -20,6 +20,15 @@ public interface IngestLedgerService {
     /** Insert or fetch the ledger row for an episode, and count this attempt against it. */
     IngestedEpisode claim(Episode episode, String groupId);
 
+    /** Of these keys, the ones already posted at least once. */
+    Set<String> findPostedKeys(List<String> episodeKeys);
+
+    /**
+     * Gives back the attempt counted by {@link #claim}, for when a dependency was down and the
+     * episode never had a fair try. The status is left as it is.
+     */
+    void releaseAttempt(Long id, String reason);
+
     void markPosted(Long id);
 
     void markVerified(Long id);
