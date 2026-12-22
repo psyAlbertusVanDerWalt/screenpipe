@@ -58,6 +58,16 @@ const AUDIO_RECONCILIATION_BACKLOG_CACHE_TTL_SECS: i64 = 30;
 /// this long with zero progress.
 const AUDIO_TRANSCRIPTION_NO_PROGRESS_SECS: u64 = 5 * 60;
 
+/// Seconds without a transcription write. Before the first write, count from
+/// pipeline start: the first sweep only runs 120s after the model has loaded.
+fn transcription_progress_age_secs(last_db_write_ts: u64, now_ts: u64, uptime_secs: f64) -> u64 {
+    if last_db_write_ts == 0 {
+        uptime_secs as u64
+    } else {
+        now_ts.saturating_sub(last_db_write_ts)
+    }
+}
+
 /// Decide whether the audio transcription backlog should be flagged as a real
 /// stall. Real stall = the reconciliation worker has fallen behind AND is not
 /// making progress. Two things are intentionally NOT flagged:
@@ -1630,14 +1640,12 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
             .map(|ts| (now.timestamp() - ts.timestamp()).max(0) as u64)
             .unwrap_or(0);
         // Seconds since the last successful transcription write (live or
-        // reconciliation — both call `record_db_insert`). `last_db_write_ts==0`
-        // means nothing has ever landed, which with a deep old backlog is a
-        // genuine stall, so treat "never" as maximally stale.
-        let transcription_progress_age_secs = if audio_snap.last_db_write_ts == 0 {
-            u64::MAX
-        } else {
-            now_ts.saturating_sub(audio_snap.last_db_write_ts)
-        };
+        // reconciliation — both call `record_db_insert`), or since start.
+        let transcription_progress_age_secs = transcription_progress_age_secs(
+            audio_snap.last_db_write_ts,
+            now_ts,
+            audio_snap.uptime_secs,
+        );
         let stalled = audio_backlog_is_stalled(
             pending_count,
             oldest_pending_age_secs,
@@ -3354,10 +3362,13 @@ mod tests {
             false
         ));
 
-        // Never-written engine (last_db_write_ts == 0 → u64::MAX age) with a
-        // deep old backlog IS a genuine stall (e.g. engine came up but writes
-        // nothing).
-        assert!(audio_backlog_is_stalled(200, way_past, u64::MAX, false));
+        // Never written: not a stall while the first sweep is still due, but a
+        // genuine one once the no-progress window has passed since start.
+        let booting = transcription_progress_age_secs(0, 1_000_000, 125.0);
+        assert_eq!(booting, 125);
+        assert!(!audio_backlog_is_stalled(21, way_past, booting, false));
+        let wedged = transcription_progress_age_secs(0, 1_000_000, 400.0);
+        assert!(audio_backlog_is_stalled(21, way_past, wedged, false));
     }
 
     /// Healthy, actively-capturing mic with no recent timeout, varying only the

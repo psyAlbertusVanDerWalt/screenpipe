@@ -49,7 +49,7 @@ async fn main() {
         .data_dir
         .unwrap_or_else(screenpipe_core::paths::default_screenpipe_data_dir);
 
-    let _guard = init_logging(&data_dir, attached);
+    let guard = init_logging(&data_dir, attached);
 
     match screenpipe_engine::export::run_once(&data_dir, args.dry_run).await {
         Ok(summary) => {
@@ -76,6 +76,7 @@ async fn main() {
                     "screenpipe-export: {} file(s) failed to upload",
                     summary.files_failed
                 );
+                drop(guard); // exit() skips destructors; flush the log first
                 std::process::exit(1);
             }
         }
@@ -85,6 +86,7 @@ async fn main() {
             // propagated as an error. Task Scheduler should treat this exit
             // code as a real failure worth alerting on.
             tracing::error!("screenpipe-export: run failed: {e:?}");
+            drop(guard);
             std::process::exit(1);
         }
     }

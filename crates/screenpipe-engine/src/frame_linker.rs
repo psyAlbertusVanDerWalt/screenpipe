@@ -141,6 +141,9 @@ pub struct FrameLinker {
     /// Stored unkeyed because a frame may have N correlation ids; we
     /// scan on event arrival. N is bounded by `capacity`.
     pending_frames: Vec<PendingFrame>,
+    /// Ids already paired. The trigger broadcast reaches every monitor, so a
+    /// second report for the same id is a duplicate, not a missing event.
+    paired: HashMap<CorrelationId, Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -163,6 +166,7 @@ impl FrameLinker {
             config,
             pending_events: HashMap::new(),
             pending_frames: Vec::new(),
+            paired: HashMap::new(),
         }
     }
 
@@ -170,16 +174,22 @@ impl FrameLinker {
     /// persisted. Returns any update that becomes possible.
     pub fn on_event_persisted(&mut self, e: EventPersisted, now: Instant) -> Option<LinkUpdate> {
         // Fast path: is there a pending frame already waiting on this corr id?
+        let mut matched = None;
         for pf in self.pending_frames.iter_mut() {
             if let Some(pos) = pf.unmatched.iter().position(|c| *c == e.correlation_id) {
+                // First report wins; clear the id from every other monitor's
+                // entry too, or it sits there until the TTL.
                 pf.unmatched.swap_remove(pos);
-                let frame_id = pf.frame_id;
-                self.compact_pending_frames();
-                return Some(LinkUpdate {
-                    row_id: e.row_id,
-                    frame_id,
-                });
+                matched.get_or_insert(pf.frame_id);
             }
+        }
+        if let Some(frame_id) = matched {
+            self.compact_pending_frames();
+            self.mark_paired(e.correlation_id, now);
+            return Some(LinkUpdate {
+                row_id: e.row_id,
+                frame_id,
+            });
         }
         // No match yet — stash and wait for the frame.
         self.evict_if_full_events(now);
@@ -204,7 +214,8 @@ impl FrameLinker {
                     row_id: pe.row_id,
                     frame_id: c.frame_id,
                 });
-            } else {
+                self.mark_paired(corr_id, now);
+            } else if !self.paired.contains_key(&corr_id) {
                 unmatched.push(corr_id);
             }
         }
@@ -232,6 +243,7 @@ impl FrameLinker {
             let before_frames = self.pending_frames.len();
             self.pending_frames.retain(|pf| pf.inserted_at >= cutoff);
             evicted += before_frames - self.pending_frames.len();
+            self.paired.retain(|_, at| *at >= cutoff);
         }
         evicted
     }
@@ -272,6 +284,20 @@ impl FrameLinker {
         }
     }
 
+    fn mark_paired(&mut self, id: CorrelationId, now: Instant) {
+        if self.paired.len() >= self.config.capacity {
+            if let Some(oldest) = self
+                .paired
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| *id)
+            {
+                self.paired.remove(&oldest);
+            }
+        }
+        self.paired.insert(id, now);
+    }
+
     fn compact_pending_frames(&mut self) {
         self.pending_frames.retain(|pf| !pf.unmatched.is_empty());
     }
@@ -286,6 +312,37 @@ mod tests {
             ttl: Duration::from_secs(60),
             capacity: 8,
         }
+    }
+
+    #[test]
+    fn duplicate_monitor_reports_do_not_expire_as_unpaired() {
+        let later = Duration::from_secs(61);
+        let event = EventPersisted {
+            correlation_id: 1,
+            row_id: 100,
+        };
+        let frame = |frame_id| FrameCaptured {
+            frame_id,
+            correlation_ids: vec![1],
+        };
+        let t0 = Instant::now();
+
+        // Event first, then both monitors report.
+        let mut linker = FrameLinker::new(cfg());
+        assert!(linker.on_event_persisted(event, t0).is_none());
+        assert_eq!(linker.on_frame_captured(frame(10), t0).len(), 1);
+        assert!(linker.on_frame_captured(frame(11), t0).is_empty());
+        assert_eq!(linker.pending_len(), (0, 0));
+        assert_eq!(linker.tick(t0 + later), 0);
+
+        // Both monitors report before the batch flush.
+        let mut linker = FrameLinker::new(cfg());
+        linker.on_frame_captured(frame(10), t0);
+        linker.on_frame_captured(frame(11), t0);
+        let update = linker.on_event_persisted(event, t0).unwrap();
+        assert_eq!(update.frame_id, 10);
+        assert_eq!(linker.pending_len(), (0, 0));
+        assert_eq!(linker.tick(t0 + later), 0);
     }
 
     #[test]
