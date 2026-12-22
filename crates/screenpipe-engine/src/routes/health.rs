@@ -58,6 +58,12 @@ const AUDIO_RECONCILIATION_BACKLOG_CACHE_TTL_SECS: i64 = 30;
 /// this long with zero progress.
 const AUDIO_TRANSCRIPTION_NO_PROGRESS_SECS: u64 = 5 * 60;
 
+/// Captured in the last 5 seconds. The recording thread can stamp a capture
+/// after the caller read `now`, which means "just now", not an underflow.
+fn audio_captured_recently(last_capture: u64, now: u64) -> bool {
+    now.saturating_sub(last_capture) < 5
+}
+
 /// Seconds without a transcription write. Before the first write, count from
 /// pipeline start: the first sweep only runs 120s after the model has loaded.
 fn transcription_progress_age_secs(last_db_write_ts: u64, now_ts: u64, uptime_secs: f64) -> u64 {
@@ -1383,7 +1389,7 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
         let device_active = if app_uptime < grace_period {
             true // Consider active during grace period
         } else {
-            now - last_capture < 5 // Consider active if captured in last 5 seconds
+            audio_captured_recently(last_capture, now)
         };
 
         // Track if any device is active
@@ -1401,7 +1407,7 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
         global_audio_active = if app_uptime < grace_period {
             true // Consider active during grace period
         } else {
-            now - last_capture < 5 // Consider active if captured in last 5 seconds
+            audio_captured_recently(last_capture, now)
         };
     }
 
@@ -3369,6 +3375,15 @@ mod tests {
         assert!(!audio_backlog_is_stalled(21, way_past, booting, false));
         let wedged = transcription_progress_age_secs(0, 1_000_000, 400.0);
         assert!(audio_backlog_is_stalled(21, way_past, wedged, false));
+    }
+
+    #[test]
+    fn audio_captured_after_the_clock_was_read_counts_as_recent() {
+        let now = 1_000_000;
+        assert!(audio_captured_recently(now + 1, now));
+        assert!(audio_captured_recently(now - 4, now));
+        assert!(!audio_captured_recently(now - 5, now));
+        assert!(!audio_captured_recently(0, now), "never captured");
     }
 
     /// Healthy, actively-capturing mic with no recent timeout, varying only the
