@@ -1145,12 +1145,18 @@ fn template_suggestions(
 
 // ─── Suggestion generation ──────────────────────────────────────────────────
 
+// These must not read every frame. datetime(timestamp) would hide the column from the
+// index, and without INDEXED BY SQLite walks all of idx_frames_app_name_timestamp to get
+// the groups in order. Stored timestamps are RFC 3339, so the cutoff needs the 'T'.
+const APP_ACTIVITY_SQL: &str = "SELECT app_name, COUNT(*) as cnt FROM frames INDEXED BY idx_frames_timestamp WHERE timestamp > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 minutes') AND app_name != '' AND app_name != 'screenpipe' AND app_name != 'screenpipe-app' GROUP BY app_name ORDER BY cnt DESC LIMIT 15";
+const WINDOW_ACTIVITY_SQL: &str = "SELECT app_name, window_name, COUNT(*) as cnt FROM frames INDEXED BY idx_frames_timestamp WHERE timestamp > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 minutes') AND app_name != '' AND app_name != 'screenpipe' AND app_name != 'screenpipe-app' AND window_name != '' GROUP BY app_name, window_name ORDER BY cnt DESC LIMIT 20";
+
 async fn fetch_app_activity(api: &LocalApiContext) -> Result<Vec<AppActivity>, String> {
     let client = reqwest::Client::new();
     let resp = api
         .apply_auth(client.post(api.url("/raw_sql")))
         .json(&serde_json::json!({
-            "query": "SELECT app_name, COUNT(*) as cnt FROM frames WHERE datetime(timestamp) > datetime('now', '-30 minutes') AND app_name != '' AND app_name != 'screenpipe' AND app_name != 'screenpipe-app' GROUP BY app_name ORDER BY cnt DESC LIMIT 15"
+            "query": APP_ACTIVITY_SQL
         }))
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -1170,7 +1176,7 @@ async fn fetch_window_activity(api: &LocalApiContext) -> Result<Vec<WindowActivi
     let resp = api
         .apply_auth(client.post(api.url("/raw_sql")))
         .json(&serde_json::json!({
-            "query": "SELECT app_name, window_name, COUNT(*) as cnt FROM frames WHERE datetime(timestamp) > datetime('now', '-30 minutes') AND app_name != '' AND app_name != 'screenpipe' AND app_name != 'screenpipe-app' AND window_name != '' GROUP BY app_name, window_name ORDER BY cnt DESC LIMIT 20"
+            "query": WINDOW_ACTIVITY_SQL
         }))
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -1731,6 +1737,53 @@ async fn store_tags(api: &LocalApiContext, tags: &[String]) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn activity_queries_use_the_timestamp_index_and_the_right_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = screenpipe_db::DatabaseManager::new(
+            dir.path().join("db.sqlite").to_str().unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        // The old frame can share today's date, which a cutoff with a space instead of
+        // 'T' would wrongly include.
+        for (minutes_ago, app) in [(5, "Recent"), (45, "Old")] {
+            db.insert_snapshot_frame(
+                "monitor",
+                chrono::Utc::now() - chrono::Duration::minutes(minutes_ago),
+                "frame.jpg",
+                Some(app),
+                Some("window"),
+                None,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        for sql in [APP_ACTIVITY_SQL, WINDOW_ACTIVITY_SQL] {
+            let rows = db.query_raw_sql(sql).await.unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+            assert_eq!(rows[0]["app_name"], "Recent");
+            let plan = db
+                .query_raw_sql(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .await
+                .unwrap()
+                .to_string();
+            assert!(
+                plan.contains("SEARCH frames USING INDEX idx_frames_timestamp (timestamp>?)"),
+                "{plan}"
+            );
+        }
+        db.close().await;
+    }
 
     #[test]
     fn test_detect_mode_coding() {
