@@ -110,6 +110,8 @@ pub async fn run_meeting_detection_loop_with_optional_db(
 ) {
     let profiles = load_detection_profiles();
     let scanner = Arc::new(MeetingUiScanner::new());
+    let discovery = BoundedScan::new("meeting app discovery");
+    let control_scan = BoundedScan::new("call control scan");
     let mut state = MeetingState::Idle;
     let base_interval = scan_interval.unwrap_or(ACTIVE_SCAN_INTERVAL);
     let mut current_interval = base_interval;
@@ -302,6 +304,7 @@ pub async fn run_meeting_detection_loop_with_optional_db(
         // process keeps being scanned even after its tab title changes.
         let tracking = get_active_tracking(&state, &profiles);
         let running_apps = discover_running_apps_with_optional_db(
+            &discovery,
             db.as_deref(),
             &profiles,
             has_browser_profiles,
@@ -331,7 +334,8 @@ pub async fn run_meeting_detection_loop_with_optional_db(
         }
 
         // 2. Scan each running app for call controls (blocking AX calls).
-        let scan_results = scan_running_apps(&scanner, &profiles, &running_apps).await;
+        let scan_results =
+            scan_running_apps(&control_scan, &scanner, &profiles, &running_apps).await;
 
         // 2b. Audio/calendar liveness keeps an Ending meeting alive when controls
         // are hidden but the call is still going. `has_output_audio` feeds

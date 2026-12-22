@@ -3300,3 +3300,44 @@ fn test_check_signal_match_role_with_name_matches_windows_button() {
         None,
     ));
 }
+
+#[tokio::test]
+async fn blocked_scan_releases_the_loop_and_is_not_started_twice() {
+    let scan = BoundedScan::new("test scan");
+    let limit = Duration::from_millis(50);
+    let (window_answers, blocked) = std::sync::mpsc::channel::<()>();
+
+    // The window never answers, yet the caller gets control back.
+    assert_eq!(scan.run(limit, move || blocked.recv().is_ok()).await, None);
+
+    // No second scan starts while the first still holds its thread.
+    let started = Arc::new(AtomicBool::new(false));
+    let flag = started.clone();
+    let second = scan.run(limit, move || flag.swap(true, Ordering::SeqCst));
+    assert_eq!(second.await, None);
+    assert!(!started.load(Ordering::SeqCst));
+
+    // Scanning resumes by itself once the blocked call returns.
+    window_answers.send(()).unwrap();
+    let resumed = async {
+        loop {
+            if let Some(result) = scan.run(limit, || 7).await {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), resumed).await,
+        Ok(7)
+    );
+}
+
+#[tokio::test]
+async fn panicking_scan_does_not_stop_later_scans() {
+    let scan = BoundedScan::new("test scan");
+    let limit = Duration::from_secs(10);
+    let panicked = scan.run(limit, || -> u8 { panic!("scan failed") });
+    assert_eq!(panicked.await, None);
+    assert_eq!(scan.run(limit, || 7).await, Some(7));
+}
