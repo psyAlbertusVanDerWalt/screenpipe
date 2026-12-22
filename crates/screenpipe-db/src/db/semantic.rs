@@ -993,18 +993,11 @@ impl SemanticHistoryReader {
         since_frame_id: i64,
         limit: u32,
     ) -> Result<Vec<SemanticFrameContext>, sqlx::Error> {
-        let frame_ids: Vec<i64> = sqlx::query_scalar(
-            r#"SELECT f.id
-                FROM frames f
-                JOIN semantic_runs sr ON sr.id = f.semantic_run_id
-                WHERE f.id > ?1 AND sr.status = 'handled'
-                ORDER BY f.id ASC
-                LIMIT ?2"#,
-        )
-        .bind(since_frame_id)
-        .bind(i64::from(limit.clamp(1, 1000)))
-        .fetch_all(&mut self.conn)
-        .await?;
+        let frame_ids: Vec<i64> = sqlx::query_scalar(HANDLED_FRAMES_SINCE_SQL)
+            .bind(since_frame_id)
+            .bind(i64::from(limit.clamp(1, 1000)))
+            .fetch_all(&mut self.conn)
+            .await?;
 
         let mut contexts = Vec::with_capacity(frame_ids.len());
         for frame_id in frame_ids {
@@ -1015,6 +1008,17 @@ impl SemanticHistoryReader {
         Ok(contexts)
     }
 }
+
+/// Stays on the small index of parsed frames. `semantic_run_id` is stored after the
+/// large text columns of a frame, so reading it from the table drags in every
+/// unparsed capture. The predicate alone is not enough: with it, SQLite still walks
+/// the table by id. The index is created together with `semantic_runs`.
+const HANDLED_FRAMES_SINCE_SQL: &str = r#"SELECT f.id
+    FROM frames f INDEXED BY idx_frames_semantic_run_id
+    JOIN semantic_runs sr ON sr.id = f.semantic_run_id
+    WHERE f.semantic_run_id IS NOT NULL AND f.id > ?1 AND sr.status = 'handled'
+    ORDER BY f.id ASC
+    LIMIT ?2"#;
 
 fn semantic_context_query_builder(
     select: &str,
@@ -1417,6 +1421,66 @@ fn duration_micros_i64(duration: Duration) -> i64 {
 #[cfg(test)]
 mod parsed_sync_index_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn export_cursor_never_scans_unparsed_capture_history() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("db.sqlite");
+        let db = DatabaseManager::new(path.to_str().unwrap(), Default::default())
+            .await
+            .unwrap();
+        // One parsed frame in twenty; the rest is raw capture.
+        db.execute_raw_sql_write(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500) \
+             INSERT INTO semantic_runs(id,input_fingerprint,parser_id,parser_version, \
+             schema_version,app_platform,input_content_hash,status) \
+             SELECT i,CAST(printf('%032d',i) AS BLOB),'p','1',1,'windows', \
+             CAST('00000000' AS BLOB),'handled' FROM n",
+        )
+        .await
+        .unwrap();
+        db.execute_raw_sql_write(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) \
+             INSERT INTO frames(id,timestamp,semantic_run_id) \
+             SELECT i,'2026-10-20T00:00:00Z',CASE WHEN i%20=0 THEN i/20 END FROM n",
+        )
+        .await
+        .unwrap();
+
+        // Installed databases have statistics (PRAGMA optimize), and those change
+        // the plan SQLite picks on its own, so check both.
+        for analyzed in [false, true] {
+            if analyzed {
+                db.execute_raw_sql_write("ANALYZE").await.unwrap();
+            }
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {HANDLED_FRAMES_SINCE_SQL}"
+            )))
+            .bind(5_i64)
+            .bind(1000_i64)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+            let frames: Vec<&str> = plan
+                .iter()
+                .map(|row| row.3.as_str())
+                .filter(|step| step.starts_with("SEARCH f ") || step.starts_with("SCAN f "))
+                .collect();
+            assert!(
+                matches!(frames[..], [step] if step
+                    .contains("USING COVERING INDEX idx_frames_semantic_run_id")),
+                "analyzed={analyzed}: {plan:?}"
+            );
+            let ids: Vec<i64> = sqlx::query_scalar(HANDLED_FRAMES_SINCE_SQL)
+                .bind(20_i64)
+                .bind(3_i64)
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(ids, [40, 60, 80]);
+        }
+        db.close().await;
+    }
 
     #[tokio::test]
     async fn parsed_sync_does_not_scan_unparsed_capture_history() {
