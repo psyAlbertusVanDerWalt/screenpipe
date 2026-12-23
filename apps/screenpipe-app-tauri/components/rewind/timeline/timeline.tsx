@@ -16,7 +16,7 @@ import { commands } from "@/lib/utils/tauri";
 import { emit } from "@tauri-apps/api/event";
 import { PipeAIIcon } from "@/components/pipe-ai-icon";
 import { type TemplatePipe } from "@/lib/hooks/use-pipes";
-import { AppContextPopover } from "./app-context-popover";
+import { AppContextPopover, uiEventsQuery } from "./app-context-popover";
 import { TimelineTagToolbar } from "./timeline-tag-toolbar";
 import { extractDomain, FaviconImg } from "./favicon-utils";
 import { localFetch } from "@/lib/api";
@@ -444,10 +444,12 @@ export const TimelineSlider = ({
 	const fetchUiEvents = useCallback((timestamp: string) => {
 		const cacheKey = timestamp;
 		if (uiEventsCacheRef.current[cacheKey] || uiEventsFetchingRef.current.has(cacheKey)) return;
+		const at = new Date(timestamp).getTime();
+		if (Number.isNaN(at)) return;
 		uiEventsFetchingRef.current.add(cacheKey);
 
 		// Always use timestamp-based query: frame_id is never populated in ui_events
-		const query = `SELECT event_type, text_content, app_name, window_title, timestamp FROM ui_events WHERE timestamp BETWEEN datetime('${timestamp}', '-15 seconds') AND datetime('${timestamp}', '+15 seconds') ORDER BY timestamp ASC LIMIT 10`;
+		const query = uiEventsQuery(new Date(at - 15_000), new Date(at + 15_000), "ASC LIMIT 10");
 
 		localFetch("/raw_sql", {
 			method: "POST",

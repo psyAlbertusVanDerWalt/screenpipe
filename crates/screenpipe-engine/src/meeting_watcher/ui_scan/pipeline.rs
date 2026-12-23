@@ -91,6 +91,12 @@ pub(crate) fn apps_present_scan_interval(
     }
 }
 
+/// Timestamps are stored with a 'T'. `datetime()` puts a space there, which sorts
+/// before it, so a cutoff made with it lets through everything since midnight UTC.
+pub(super) const RECENT_WINDOWS_SQL: &str = "SELECT DISTINCT app_name, window_name, browser_url \
+     FROM frames WHERE timestamp > strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '-30 seconds') \
+     AND app_name IS NOT NULL AND window_name IS NOT NULL";
+
 /// Query recent frames from the DB to find browser windows with meeting URLs.
 ///
 /// This is more reliable than live AX queries because some browsers (Arc) don't
@@ -100,13 +106,9 @@ pub(crate) async fn db_find_browser_meetings(
     profiles: &[MeetingDetectionProfile],
 ) -> Result<Vec<RunningMeetingApp>, sqlx::Error> {
     let mut results = Vec::new();
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT DISTINCT app_name, window_name, browser_url FROM frames \
-         WHERE timestamp > datetime('now', '-30 seconds') \
-         AND app_name IS NOT NULL AND window_name IS NOT NULL",
-    )
-    .fetch_all(&db.pool)
-    .await?;
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(RECENT_WINDOWS_SQL)
+        .fetch_all(&db.pool)
+        .await?;
 
     for (app_name, window_name, browser_url) in &rows {
         for (idx, profile) in profiles.iter().enumerate() {

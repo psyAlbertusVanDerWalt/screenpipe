@@ -559,6 +559,10 @@ struct SummaryCore {
 /// A direct `frame_id` link wins. Older databases and dropped linker messages
 /// may not have that link, so the second fallback uses the latest named UI event
 /// strictly inside the same idle window used by the activity-duration math.
+///
+/// LOCAL FORK: recorded times have a 'T' where `datetime()` puts a space. The space sorts
+/// before it, so that window reached back to midnight UTC. The replacement takes over what
+/// the frame has.
 fn resolved_frames_cte(start: &str, end: &str) -> String {
     // Point lookups keep the logical ui_events view selective on hybrid
     // storage. A LEFT JOIN can materialize that entire view, decoding archived
@@ -576,7 +580,8 @@ fn resolved_frames_cte(start: &str, end: &str) -> String {
                 ORDER BY u.timestamp DESC, u.id DESC LIMIT 1), \
                (SELECT u.id FROM main.ui_events u \
                 WHERE u.timestamp <= f.timestamp \
-                  AND u.timestamp > datetime(f.timestamp, '-{IDLE_CAP_SECS} seconds') \
+                  AND u.timestamp > replace( \
+                    datetime(f.timestamp, '-{IDLE_CAP_SECS} seconds'), ' ', substr(f.timestamp, 11, 1)) \
                   AND u.app_name IS NOT NULL AND u.app_name != '' \
                 ORDER BY u.timestamp DESC, u.id DESC LIMIT 1) \
              ) ELSE NULL END AS fallback_event_id \
@@ -2354,6 +2359,22 @@ mod db_tests {
         assert_eq!(core.app_attribution.recovered_frames, 0);
         assert_eq!(core.app_attribution.unresolved_frames, 1);
         assert!(core.apps.is_empty());
+    }
+
+    /// The tests above write a space where recorded times have a 'T'.
+    #[tokio::test]
+    async fn only_a_recent_ui_event_gives_context_to_a_recorded_frame() {
+        let (db, _d) = fresh_db().await;
+        let at = |time: &str| format!("{DAY}T{time}.250000+00:00");
+        add_ui_event(&db, &at("08:00:00"), "Arc", "Inbox", None).await;
+        add_frame(&db, &at("08:00:10"), None, None).await;
+        add_frame(&db, &at("15:00:00"), None, None).await;
+
+        let (s, e) = (format!("{DAY}T00:00:00Z"), format!("{DAY}T23:59:59Z"));
+        let core = collect_summary_core(&db, &query(None), &s, &e).await;
+
+        assert_eq!(core.app_attribution.recovered_frames, 1);
+        assert_eq!(core.app_attribution.unresolved_frames, 1);
     }
 
     #[tokio::test]

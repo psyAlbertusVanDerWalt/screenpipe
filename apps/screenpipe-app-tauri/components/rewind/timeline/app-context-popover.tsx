@@ -61,6 +61,12 @@ interface AppContextPopoverProps {
 	onSearch?: () => void;
 }
 
+/** LOCAL FORK: recorded times have a "T" between date and time, and SQLite compares them as
+ * text. With a space there, no event of the same day was ever found. */
+export function uiEventsQuery(start: Date, end: Date, order: string): string {
+	return `SELECT event_type, text_content, app_name, window_title, timestamp FROM ui_events WHERE timestamp BETWEEN '${start.toISOString()}' AND '${end.toISOString()}' ORDER BY timestamp ${order}`;
+}
+
 export function AppContextPopover({
 	appName,
 	appNames,
@@ -89,9 +95,7 @@ export function AppContextPopover({
 	const [uiEvents, setUiEvents] = useState<UiEventSummary[]>([]);
 	useEffect(() => {
 		if (!timeRange) return;
-		const start = timeRange.start.toISOString().replace("T", " ").replace("Z", "");
-		const end = timeRange.end.toISOString().replace("T", " ").replace("Z", "");
-		const query = `SELECT event_type, text_content, app_name, window_title, timestamp FROM ui_events WHERE timestamp BETWEEN '${start}' AND '${end}' ORDER BY timestamp DESC LIMIT 30`;
+		const query = uiEventsQuery(timeRange.start, timeRange.end, "DESC LIMIT 30");
 		localFetch("/raw_sql", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },

@@ -2781,6 +2781,40 @@ fn browser_title_pattern_case_insensitive() {
     ));
 }
 
+#[tokio::test]
+async fn a_meeting_page_from_earlier_today_is_not_a_recent_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseManager::new(
+        dir.path().join("db.sqlite").to_str().unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    for (seconds_ago, window) in [(5, "now"), (60, "earlier")] {
+        db.insert_snapshot_frame(
+            "monitor",
+            chrono::Utc::now() - chrono::Duration::seconds(seconds_ago),
+            "frame.jpg",
+            Some("chrome.exe"),
+            Some(window),
+            Some("https://meet.google.com/abc"),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let rows = db.query_raw_sql(RECENT_WINDOWS_SQL).await.unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["window_name"], "now");
+    db.close().await;
+}
+
 #[test]
 fn test_google_meet_browser_titles_match_on_all_browsers() {
     // End-to-end regression test for the Windows bug. Exercises the same
