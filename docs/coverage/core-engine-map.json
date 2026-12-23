@@ -639,7 +639,8 @@
       "files": [
         "src/lib.rs",
         "src/quarantine.rs",
-        "src/verification.rs"
+        "src/verification.rs",
+        "src/writer_lane.rs"
       ],
       "platforms": [
         "windows",
@@ -715,6 +716,7 @@
         "src/db/source_identity.rs",
         "src/db/tests.rs",
         "src/db/truncation_tests.rs",
+        "src/integrity_schedule.rs",
         "src/storage/bulk/tests.rs",
         "src/storage/bulk/elements/lifecycle.rs",
         "src/storage/diagnostics.rs",
