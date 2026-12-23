@@ -1149,6 +1149,15 @@ fn default_hd_recording_interval_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn reading_the_settings_measures_the_hardware_only_once() {
+        for _ in 0..3 {
+            let _: RecordingSettings = serde_json::from_str("{}").unwrap();
+        }
+        let measured = crate::defaults::MEASURED.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(measured, 1);
+    }
+
+    #[test]
     fn pii_defaults_follow_build_and_preserve_explicit_choices() {
         let enterprise = cfg!(feature = "enterprise-build");
         let defaults = RecordingSettings::default();

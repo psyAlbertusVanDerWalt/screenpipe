@@ -5,6 +5,7 @@
 //! Platform-aware and tier-aware default overrides for [`RecordingSettings`].
 
 use crate::RecordingSettings;
+use std::sync::OnceLock;
 use sysinfo::{System, SystemExt};
 
 /// Minimum macOS major version required for parakeet-mlx (Metal GPU).
@@ -91,16 +92,31 @@ fn classify_detected_tier(ram_gb: Option<u64>, cores: Option<u64>) -> DeviceTier
 ///
 /// Missing or ambiguous measurements fall back to Mid so callers never treat
 /// a telemetry failure as positive evidence that the device is low-end.
+///
+/// LOCAL FORK: measured once per run. The default settings ask for the tier, and every
+/// read of the settings builds those defaults twice, also on the thread that draws the
+/// windows. With `sysinfo`, each time opened a Windows performance counter per processor,
+/// which takes over a second on a PC where those counters are broken.
 pub fn detect_tier() -> DeviceTier {
+    static TIER: OnceLock<DeviceTier> = OnceLock::new();
+    *TIER.get_or_init(measure_tier)
+}
+
+#[cfg(test)]
+pub(crate) static MEASURED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn measure_tier() -> DeviceTier {
+    #[cfg(test)]
+    MEASURED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
     let mut sys = System::new();
     sys.refresh_memory();
-    sys.refresh_cpu();
 
     let total_memory = sys.total_memory();
     let ram_gb = (total_memory > 0).then_some(total_memory / (1024 * 1024 * 1024));
-    let cores = (!sys.cpus().is_empty())
-        .then_some(sys.cpus().len() as u64)
-        .or_else(|| sys.physical_core_count().map(|count| count as u64));
+    let cores = std::thread::available_parallelism()
+        .ok()
+        .map(|count| count.get() as u64);
 
     classify_detected_tier(ram_gb, cores)
 }
