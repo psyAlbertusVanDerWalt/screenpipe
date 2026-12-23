@@ -550,6 +550,9 @@ impl AudioStream {
 
     async fn stop_with_timeout(&self, timeout: std::time::Duration) -> Result<()> {
         self.is_disconnected.store(true, Ordering::Relaxed);
+        // LOCAL FORK: wakes the recorder. Otherwise it waits up to 8s for a buffer that will
+        // never come, and the segment it holds is lost when the app exits meanwhile.
+        let _ = self.transmitter.send(Vec::new());
         let deadline = tokio::time::Instant::now() + timeout;
 
         #[cfg(not(all(target_os = "linux", feature = "pulseaudio")))]

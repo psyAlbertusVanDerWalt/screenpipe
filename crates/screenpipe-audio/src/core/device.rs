@@ -689,12 +689,66 @@ fn device_inventory_generation() -> u64 {
 /// Cached enumeration shared by HTTP, device startup, and the recovery monitor.
 /// Hotplug/default-device notifications make a cached absence stale immediately.
 pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
-    list_audio_devices_with_cache(
-        device_cache(),
-        device_inventory_generation,
-        list_audio_devices_uncached,
-    )
+    static RUNNING: RunningQuery<Vec<AudioDevice>> = AsyncMutex::const_new(None);
+    list_audio_devices_with_cache(device_cache(), device_inventory_generation, || {
+        query_with_limit(&RUNNING, DEVICE_QUERY_LIMIT, list_audio_devices_uncached)
+    })
     .await
+}
+
+/// LOCAL FORK: the system's default input and output, for a caller that somebody waits for.
+/// Asked one by one, they block it for as long as the audio service hangs.
+pub async fn default_devices() -> Result<(Result<AudioDevice>, Result<AudioDevice>)> {
+    static RUNNING: RunningQuery<(Result<AudioDevice>, Result<AudioDevice>)> =
+        AsyncMutex::const_new(None);
+    query_with_limit(&RUNNING, DEVICE_QUERY_LIMIT, || async {
+        Ok((default_input_device(), default_output_device().await))
+    })
+    .await
+}
+
+/// LOCAL FORK: far above the time a slow driver needs.
+const DEVICE_QUERY_LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct NoAnswer;
+
+impl fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the system does not answer when asked for its audio devices")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// The query in progress and when it began.
+type RunningQuery<T> = AsyncMutex<Option<(Instant, tokio::task::JoinHandle<Result<T>>)>>;
+
+/// The query blocks its thread, and when the system's audio service hangs, it never
+/// returns. Then every caller waited, and a window that asks for the devices used up its
+/// connections to the server. A query that hangs is not repeated, so it costs one thread
+/// and not one per caller, and once it is past the limit nobody waits for it any more.
+async fn query_with_limit<T, Fut>(
+    running: &RunningQuery<T>,
+    limit: Duration,
+    query: impl FnOnce() -> Fut + Send + 'static,
+) -> Result<T>
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut running = running.lock().await;
+    let (began, task) = running.get_or_insert_with(|| {
+        let runtime = tokio::runtime::Handle::current();
+        let task = tokio::task::spawn_blocking(move || runtime.block_on(query()));
+        (Instant::now(), task)
+    });
+    let left = limit.saturating_sub(began.elapsed());
+    let Ok(finished) = tokio::time::timeout(left, task).await else {
+        return Err(NoAnswer.into());
+    };
+    *running = None;
+    finished?
 }
 
 async fn list_audio_devices_with_cache<F, Fut>(
@@ -714,7 +768,12 @@ where
             return Ok(c.devices.clone());
         }
     }
-    let mut devices = enumerate().await?;
+    let mut devices = match (enumerate().await, cache.as_ref()) {
+        // LOCAL FORK: the last list is out of date, but callers take none at all for
+        // devices that were unplugged, and end their recording.
+        (Err(error), Some(last)) if error.is::<NoAnswer>() => return Ok(last.devices.clone()),
+        (listed, _) => listed?,
+    };
     // OS enumeration can repeat a device (for example, a Bluetooth input).
     // Match the name + direction identity used by the stream manager and API,
     // preserving the first occurrence and the platform's device order.
@@ -2120,6 +2179,26 @@ mod inventory_cache_tests {
     }
 
     #[tokio::test]
+    async fn a_hanging_device_query_ends_the_wait_and_is_not_repeated() {
+        static QUERIES: AtomicUsize = AtomicUsize::new(0);
+        let running = AsyncMutex::new(None);
+        let (answer, waiting) = std::sync::mpsc::channel::<u32>();
+        let query = move || async move {
+            QUERIES.fetch_add(1, Ordering::Relaxed);
+            Ok(waiting.recv_timeout(Duration::from_secs(5))?)
+        };
+        let short = Duration::from_millis(50);
+        assert!(query_with_limit(&running, short, query).await.is_err());
+        let again = || async { unreachable!("the first query still runs") };
+        assert!(query_with_limit(&running, short, again).await.is_err());
+
+        answer.send(7).unwrap();
+        let answered = query_with_limit(&running, Duration::from_secs(10), again).await;
+        assert_eq!(answered.unwrap(), 7);
+        assert_eq!(QUERIES.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn inventory_cache_deduplicates_devices_without_reordering_or_merging_directions() {
         let cache = AsyncMutex::new(None);
         let generation = AtomicU64::new(0);
@@ -2225,6 +2304,20 @@ mod inventory_cache_tests {
             vec![microphone()]
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn inventory_cache_keeps_the_last_list_when_the_system_does_not_answer() {
+        let cache = AsyncMutex::new(None);
+        let list =
+            || list_audio_devices_with_cache(&cache, || 0, || async { Err(NoAnswer.into()) });
+        assert!(list().await.is_err());
+        *cache.lock().await = Some(CachedDevices {
+            devices: vec![microphone()],
+            fetched_at: Instant::now() - DEVICE_CACHE_TTL,
+            topology_generation: 0,
+        });
+        assert_eq!(list().await.unwrap(), [microphone()]);
     }
 
     #[tokio::test]

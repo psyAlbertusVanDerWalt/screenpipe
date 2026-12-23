@@ -129,6 +129,15 @@ pub fn start_meeting_streaming_loop(
             return;
         }
 
+        // LOCAL FORK: recording no longer waits for the engine, so this can run before it is
+        // loaded. A meeting found then would get no live notes at all; the lookup below finds
+        // it just as well afterwards.
+        while matches!(config.provider, MeetingStreamingProvider::SelectedEngine)
+            && transcription_engine.read().await.is_none()
+        {
+            sleep(Duration::from_secs(1)).await;
+        }
+
         let mut started_sub =
             screenpipe_events::subscribe_to_event::<MeetingLifecycleEvent>("meeting_started");
         let mut ended_sub =
@@ -1630,6 +1639,61 @@ mod tests {
         assert!(!session.live_transcript_seen);
         assert!(session.last_live_transcript_at.is_none());
         assert!(!audio_tap.background_suppressed());
+    }
+
+    #[tokio::test]
+    async fn a_meeting_found_while_the_engine_loads_still_gets_live_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let db = Arc::new(
+            DatabaseManager::new(db_path.to_str().unwrap(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let meeting_id = db
+            .insert_meeting("Zoom", "audio_process", None, None)
+            .await
+            .unwrap();
+        let mut sessions = screenpipe_events::subscribe_to_event::<serde_json::Value>(
+            "meeting_streaming_session_started",
+        );
+        let audio_tap = test_audio_tap();
+        let engine = Arc::new(RwLock::new(None));
+        let coordinator = start_meeting_streaming_loop(
+            MeetingStreamingConfig::from_settings(true, "selected-engine", None, None, None, None),
+            audio_tap.clone(),
+            audio_tap.subscribe(),
+            db.clone(),
+            engine.clone(),
+            None,
+            PiiRemovalScope::All,
+        );
+        sleep(Duration::from_millis(200)).await;
+        *engine.write().await = Some(
+            TranscriptionEngine::new(
+                Arc::new(AudioTranscriptionEngine::Deepgram),
+                Some(DeepgramTranscriptionConfig::direct("key".to_string())),
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let session = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let session = sessions.next().await.unwrap().data;
+                // Tests share the event bus, and another one uses no provider.
+                if session["meeting_id"] == meeting_id && session["provider"] != "disabled" {
+                    break session;
+                }
+            }
+        })
+        .await
+        .expect("the active meeting must be picked up");
+        coordinator.abort();
+        assert_eq!(session["live_transcription_enabled"], true);
     }
 
     #[tokio::test]

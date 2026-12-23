@@ -37,7 +37,7 @@ const BACKFILL_MAX_CHUNKS_PER_PASS: usize = 12;
 /// needs slack for clock jitter.
 const MEETING_SEGMENT_SPEAKER_WINDOW_SECS: f64 = 15.0;
 const RECONCILIATION_LOOKBACK_HOURS: i64 = 24 * 7;
-const RECONCILIATION_FRESHNESS_DELAY_SECS: i64 = 10 * 60;
+pub(super) const RECONCILIATION_FRESHNESS_DELAY_SECS: i64 = 10 * 60;
 const RECONCILIATION_CHUNKS_PER_SWEEP: i64 = 50;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

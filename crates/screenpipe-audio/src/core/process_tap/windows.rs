@@ -24,7 +24,7 @@
 //! available separately via `spawn_process_tap_capture`, which is explicitly
 //! system-wide by design (the Windows counterpart to the macOS global tap).
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::mem::size_of;
@@ -45,11 +45,12 @@ use windows::Win32::Media::Audio::{
     eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
@@ -71,6 +72,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const CAPTURE_WAIT_MS: u32 = 250;
 const EXCLUSION_TARGET_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const REBUILD_COOLDOWN_SECS: u64 = 60;
+/// LOCAL FORK: for Windows to settle on the next default output.
+const DEVICE_SWITCH_PAUSE: Duration = Duration::from_secs(2);
 const REBUILD_BACKOFF_CAP: u32 = 4;
 const MAX_CONSECUTIVE_REBUILD_FAILURES: u32 = 3;
 const SAMPLE_RATE: u32 = 48_000;
@@ -379,7 +382,9 @@ fn spawn_wasapi_loopback(
             thread_label = target.label();
 
             drop(capture);
-            let mut cooldown = if step == SupervisorStep::RebuildNow {
+            let mut cooldown = if exit == CaptureExit::DeviceLost {
+                DEVICE_SWITCH_PAUSE
+            } else if step == SupervisorStep::RebuildNow {
                 Duration::ZERO
             } else {
                 let delay = rebuild_cooldown(rebuild_streak);
@@ -418,7 +423,11 @@ fn spawn_wasapi_loopback(
                             debug!("Windows WASAPI loopback supervisor exited ({thread_label})");
                             return;
                         }
-                        let delay = rebuild_cooldown(rebuild_streak);
+                        let delay = if step == SupervisorStep::RebuildNow {
+                            DEVICE_SWITCH_PAUSE
+                        } else {
+                            rebuild_cooldown(rebuild_streak)
+                        };
                         rebuild_streak = rebuild_streak.saturating_add(1);
                         warn!(
                             "Windows loopback rebuild failed ({thread_label}): {error}; retrying in {}s",
@@ -551,6 +560,7 @@ enum CaptureExit {
     TargetExited,
     TargetChanged,
     EndpointChanged,
+    DeviceLost,
     WaitFailed,
     DrainFailed,
 }
@@ -565,8 +575,19 @@ enum SupervisorStep {
 fn supervisor_policy(exit: CaptureExit) -> SupervisorStep {
     match exit {
         CaptureExit::Disconnected | CaptureExit::TargetExited => SupervisorStep::Stop,
-        CaptureExit::EndpointChanged | CaptureExit::TargetChanged => SupervisorStep::RebuildNow,
+        CaptureExit::EndpointChanged | CaptureExit::TargetChanged | CaptureExit::DeviceLost => {
+            SupervisorStep::RebuildNow
+        }
         CaptureExit::WaitFailed | CaptureExit::DrainFailed => SupervisorStep::RebuildAfterCooldown,
+    }
+}
+
+/// LOCAL FORK: a headset that is switched on or off takes the old output away. That is no
+/// failure to back off from for a minute, in which the other side of a call is missing.
+fn drain_exit(error: &anyhow::Error) -> CaptureExit {
+    match error.downcast_ref::<windows::core::Error>() {
+        Some(error) if error.code() == AUDCLNT_E_DEVICE_INVALIDATED => CaptureExit::DeviceLost,
+        _ => CaptureExit::DrainFailed,
     }
 }
 
@@ -636,8 +657,8 @@ fn run_capture_loop(
         }
         if wait == WAIT_OBJECT_0 {
             if let Err(error) = unsafe { drain_capture_packets(capture, tx) } {
-                warn!("Windows WASAPI loopback packet drain failed ({label}): {error}");
-                return CaptureExit::DrainFailed;
+                warn!("Windows WASAPI loopback packet drain failed ({label}): {error:#}");
+                return drain_exit(&error);
             }
         }
     }
@@ -654,7 +675,7 @@ unsafe fn drain_capture_packets(
             .capture_client
             .0
             .GetNextPacketSize()
-            .map_err(|e| anyhow!("GetNextPacketSize failed: {e}"))?;
+            .context("GetNextPacketSize failed")?;
         if frames == 0 {
             return Ok(());
         }
@@ -666,7 +687,7 @@ unsafe fn drain_capture_packets(
             .capture_client
             .0
             .GetBuffer(&mut data, &mut frames_available, &mut flags, None, None)
-            .map_err(|e| anyhow!("GetBuffer failed: {e}"))?;
+            .context("GetBuffer failed")?;
 
         let sample_count = frames_available as usize * capture.channels as usize;
         let interleaved = if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
@@ -681,7 +702,7 @@ unsafe fn drain_capture_packets(
             .capture_client
             .0
             .ReleaseBuffer(frames_available)
-            .map_err(|e| anyhow!("ReleaseBuffer failed: {e}"))?;
+            .context("ReleaseBuffer failed")?;
 
         let mono = audio_to_mono(&interleaved, capture.channels);
         let _ = tx.send(mono);
@@ -1257,6 +1278,22 @@ mod tests {
         );
         assert_eq!(
             supervisor_policy(CaptureExit::DrainFailed),
+            SupervisorStep::RebuildAfterCooldown
+        );
+    }
+
+    #[test]
+    fn a_switched_headset_does_not_cost_a_minute_of_system_sound() {
+        let failed = |code| {
+            Err::<(), _>(windows::core::Error::from_hresult(code))
+                .context("GetBuffer failed")
+                .unwrap_err()
+        };
+        let lost = drain_exit(&failed(AUDCLNT_E_DEVICE_INVALIDATED));
+        assert_eq!(supervisor_policy(lost), SupervisorStep::RebuildNow);
+        let other = drain_exit(&failed(HRESULT(0x80004005_u32 as i32)));
+        assert_eq!(
+            supervisor_policy(other),
             SupervisorStep::RebuildAfterCooldown
         );
     }
