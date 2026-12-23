@@ -20,8 +20,12 @@ const TAG_AUTOCOMPLETE_LIMIT = 100;
 const cache: Record<string, { data: AutocompleteItem[]; timestamp: number }> =
   {};
 
+// LOCAL FORK: a function around the column hides it from its index, and the query reads
+// every frame there is. Frames are stored in this format.
+export const LAST_WEEK = `timestamp > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days')`;
+
 const APP_LOOKBACK_FILTER = `
-  datetime(timestamp) > datetime('now', '-7 days')
+  ${LAST_WEEK}
   AND app_name IS NOT NULL
   AND app_name != ''
   AND app_name NOT IN ('screenpipe', 'screenpipe-app')
@@ -65,7 +69,7 @@ export function useSqlAutocomplete(type: "app" | "window" | "url") {
               FROM frames
               WHERE browser_url IS NOT NULL
               AND browser_url != ''
-              AND datetime(timestamp) > datetime('now', '-7 days')
+              AND ${LAST_WEEK}
             )
             WHERE domain != '' AND domain IS NOT NULL
             GROUP BY domain
@@ -235,7 +239,7 @@ export function useAppWindowTree() {
             COUNT(*) as count,
             ROW_NUMBER() OVER (PARTITION BY app_name ORDER BY COUNT(*) DESC) as rn
           FROM frames
-          WHERE datetime(timestamp) > datetime('now','-7 days')
+          WHERE ${LAST_WEEK}
             AND app_name IS NOT NULL AND app_name != ''
             AND app_name NOT IN ('screenpipe', 'screenpipe-app')
           GROUP BY app_name, COALESCE(window_name, '')

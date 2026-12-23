@@ -34,6 +34,7 @@ import {
   skillKey,
   sourceLabel,
 } from "@/lib/skills-registry";
+import { LAST_WEEK } from "@/lib/hooks/use-sql-autocomplete";
 import { useGT } from "gt-react";
 
 
@@ -50,7 +51,7 @@ async function fetchTopApps(): Promise<UsageApp[]> {
     const query = `
       SELECT app_name as name, COUNT(*) as count
       FROM frames
-      WHERE datetime(timestamp) > datetime('now', '-7 days')
+      WHERE ${LAST_WEEK}
         AND app_name IS NOT NULL AND app_name != ''
         AND app_name NOT IN ('screenpipe', 'screenpipe-app')
       GROUP BY app_name
