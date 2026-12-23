@@ -193,6 +193,9 @@ commits: `28e5c247`
 - [ ] **Mic disconnect false-positives on sleep/wake** — Put the computer to sleep and wake it up. Verify that no false-positive mic disconnect notifications or logs are generated. (`796baa619`)
 
 
+- [ ] **recording does not wait for the speech model** (fork) — start the app with a large Whisper model: `starting continuous recording` must come within seconds of `Starting capture session`, before `whisper model loaded`. Speech from that time is transcribed later. Stop recording, and stop and start it again, during the load: neither may hang.
+- [ ] **headset on and off** (fork) — during a call, switch a Bluetooth headset on and off. The other side is recorded again within about 3 s.
+
 #### Audio device recovery (monitor unplug / device switch)
 
 commits: device_monitor.rs atomic swap, tiered backoff, empty device list guard
@@ -329,6 +332,10 @@ commits: `94531265`, `d794176a`, `9070639c`, `0378cab1`, `4a3313d3`, `7ffdd4f1`,
 - [ ] **DB write stall detection** — if DB writes stall, verify a notification appears with a "Restart" button. (`1b4bf7918`)
 - [ ] **clean startup after unclean shutdown on Windows** — On Windows, verify that an unhealthy owner of port 3030 is reclaimed with non-forced `taskkill` first and `/F` only after the grace period; verify that a healthy Screenpipe owner is preserved and reported instead. (`a8413fe2`)
 - [ ] **sleep/wake detection on Windows and Linux** — Verify that recording resumes correctly after sleep/wake on Windows and Linux. (`f519281b5`)
+- [ ] **every end of the app leaves a trace** (fork) — `~/.screenpipe/app-runs.log` names each start, and for each end who asked for it. Check the tray's Quit, a sign-out, and ending the process in Task Manager: the last one is reported by the next start. A crash leaves a `crashed: code …` line with module and offset.
+- [ ] **a freeze leaves a trace** (fork) — when the UI thread does not answer for 5 s, or one database write lasts 10 s, `app-runs.log` says where it hangs and, afterwards, how long it lasted. The recorder only writes: it must never end or restart anything.
+- [ ] **quit takes at most 7 s** (fork) — also while the speech model loads and while the database is busy. The app log names the part that used up the time.
+- [ ] **a failed relaunch keeps the app** (fork) — rename the program file while the app runs, then make the app restart itself, for example at the end of a database repair: after five attempts a notification says so, and the app stays open.
 
 ### 9. database & storage
 
@@ -342,6 +349,7 @@ commits: `eea0c865`, `cc09de61`, `e61501da`, `d25191d7`, `60096fb9`
 - [ ] **low disk space** — with <1GB free, app should warn user. no crash from failed writes.
 - [ ] **opt-in low-disk recording guard** — the Storage toggle defaults off and persists across restart. With it off, a low-disk event leaves capture running. With it on, crossing the engine threshold stops the real capture session, leaves `/health` and authenticated search available, and persists the critical in-app notification even when ordinary notifications are disabled. Verify the data volume is selected correctly when `SCREENPIPE_DATA_DIR` is a symlink, junction, or nested mount.
 - [ ] **large database (>10GB)** — search still returns results within 2 seconds. app doesn't freeze on startup.
+- [ ] **no long check at every start** (fork) — the start-up check of a large database runs once a week, and one that did not finish is tried again the next day. The log says `startup integrity check: ok` or `skipped`, and never reports possible damage only because the time was up.
 - [ ] **Snapshot compaction integrity** — Verify compaction doesn't result in NULL offset_index or pool exhaustion. (`09245af5f`)
 - [ ] **Audio chunk timestamps** — `start_time` and `end_time` are correctly set for reconciled and retranscribed audio chunks in the database.
 - [ ] **SCREENPIPE_DATA_DIR usage** — Set the `SCREENPIPE_DATA_DIR` environment variable. Verify the app uses this directory for all its data storage. (`d5f30db71`)
@@ -533,6 +541,10 @@ commits: `b3628788`, `738178da`
 
 commits: `eea0c865`, `fe9060db`, `c99c3967`, `aeaa446b`, `5a219688`, `caae1ebc`, `67caf1d1`, `ff4af7b5`
 
+- [ ] **Quit asks while recording** (fork) — Windows opens the tray menu next to the pointer, with Quit closest. While recording, Quit must open a question whose default is Cancel. Enter, Esc and closing it keep recording.
+- [ ] **port 3030 in use by another program** (fork) — start `python -m http.server 3030 --bind 127.0.0.1` first. The app must say that the port is in use and by which program, not "access forbidden".
+- [ ] **a frozen app can be replaced** (fork) — suspend the app's process (Resource Monitor), then start the app again: after 60 s without an answer the frozen one is replaced. An app that answers is only brought to the front, and a start with `--autostart` never replaces anything.
+- [ ] **start by a scheduled task** (fork) — a task gives its programs a low priority. After such a start `(Get-Process screenpipe-app).PriorityClass` must be `Normal`.
 - [ ] **pre-AVX / non-AVX2 CPU launch (compatibility mode)** — (#3125) On x86-64 CPUs without AVX (Atom-line Celeron/Pentium such as the N5095 = Jasper Lake/Tremont, pre-2011 Intel, QEMU `-cpu qemu64`), the app and CLI must LAUNCH and RECORD instead of dying with `0xC000001D STATUS_ILLEGAL_INSTRUCTION`. **Test on a NO-AVX CPU, not merely a no-AVX2 one**: measured on real Windows guests, the pre-fix build ran `record` for 420s under an emulated Sandy Bridge (which has AVX) and died in 1.4s under Westmere (no AVX) with `Exception code: 0xc000001d`, faulting module `screenpipe.exe`. `/arch:AVX2` codegen emits VEX-encoded AVX instructions, so a Sandy-Bridge-class probe passes builds that crash in the field. Local whisper/qwen3 STT is disabled at runtime (AVX2-compiled kernels); parakeet + cloud engines keep working; onboarding shows a "compatibility mode" notice. Guards: never set global `CFLAGS/CXXFLAGS=/arch:AVX2` in Windows release workflows (it poisons every cc/cmake dep incl. bundled SQLite → crash in static initializers before main); ONNX Runtime must stay on the MS DirectML DLL (import-table link, runtime CPUID dispatch) — pyke's `download-binaries` static libs are AVX2-only. CI: `release-cli.yml`'s `smoke-windows` job (runs-on windows-latest — SDE's Pin injector is broken on windows-2022, and every SDE 10.x kit fails injection on current hosted images; 9.58 works) runs the packaged exe AND an ONNX-init probe (`.github/ci/ort-smoke`, real `Session::builder()` against the shipped DirectML DLL) under Intel SDE `-wsm -chip_check_exe_only` on every Windows CLI build, and `release`/`publish-npm` require it; `release-app.yml` probes the app exe natively via the hidden `--cpu-smoke` flag (static init + import table). `-chip_check_exe_only` is what makes pre-AVX emulation usable — it scopes the chip check to the main image so the host's own AVX-executing system DLLs can't cause false failures. Reproduce locally with `sde -wsm -chip_check_exe_only -- screenpipe.exe --version` (pre-fix build faults on `vpxor`; fixed build prints its version), or QEMU `-cpu Westmere`/`-cpu qemu64` for a full guest. Pipes/AI chat on such CPUs use bun's official `windows-x64-baseline` build (runtime-downloaded, mandatory SHA-256; verified 2026-07-31 to run under `sde -snb` while stock bun faults).
 - [ ] **COM thread conflict** — audio and vision threads don't conflict on COM initialization (`eea0c865`).
 - [ ] **high-DPI display (150%, 200%)** — OCR captures at correct resolution.
@@ -886,6 +898,8 @@ run section 32, and run `bun run test:e2e:packaged-updater:macos` (macOS).
 macOS:   ~/.screenpipe/screenpipe-app.YYYY-MM-DD.log
 Windows: %USERPROFILE%\.screenpipe\screenpipe-app.YYYY-MM-DD.log
 Linux:   ~/.screenpipe/screenpipe-app.YYYY-MM-DD.log
+
+How each run began and ended, kept for longer: app-runs.log in the same folder
 ```
 
 ### what to grep for
@@ -930,6 +944,7 @@ commits: `cf2dcd5f8`, `ad1d00d8f`, `6f623b30a`, `aaf031169`
 ### 23. Notifications
 
 - [ ] **Restart notifications toggle** — Toggle "restart notifications" in settings. Verify notifications only appear when enabled. (`f82b4f350`)
+- [ ] **no invisible notification window** (fork) — on a cold start, trigger a notification. Its window may only appear with its text; until then clicks at the top right of the screen must reach the window below.
 - [ ] **Notification text selection** — Verify that text can be selected in notification inbox messages. (`3449197c3`)
 - [ ] **macOS notification "Open" click** — Click "Open" on a macOS system notification. Verify it correctly brings the Screenpipe window to the front. (`3e86cebb0`)
 
