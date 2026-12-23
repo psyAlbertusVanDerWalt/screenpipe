@@ -164,6 +164,7 @@ impl HardFaultReporter {
 pub struct ImmediateTx {
     conn: Option<PoolConnection<Sqlite>>,
     committed: bool,
+    _note: Option<screenpipe_sqlite_coordinator::WriterNote>,
     _write_permit: Option<OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
     hard_fault_reporter: HardFaultReporter,
@@ -180,6 +181,7 @@ impl ImmediateTx {
         Self {
             conn: Some(conn),
             committed: false,
+            _note: None,
             _write_permit: Some(write_permit),
             _admission: None,
             hard_fault_reporter: HardFaultReporter {
@@ -250,6 +252,7 @@ impl Drop for ImmediateTx {
                 // slot than poison the pool with a stuck transaction).
                 warn!("ImmediateTx dropped without commit — rolling back");
                 let permit = self._write_permit.take(); // Hold permit until rollback completes
+                let note = self._note.take();
                 let admission = self._admission.take();
                 let reporter = self.hard_fault_reporter.clone();
                 tokio::spawn(async move {
@@ -287,6 +290,7 @@ impl Drop for ImmediateTx {
                             let _raw = conn.detach();
                         }
                     }
+                    drop(note);
                     drop(permit); // Release the write permit so other writers can proceed
                     drop(admission);
                 });

@@ -135,6 +135,7 @@ pub(crate) async fn slice(
     let Some(mut conn) = pool.try_acquire() else {
         return Ok(None);
     };
+    let note = screenpipe_sqlite_coordinator::note_writer(semaphore);
     let health = health.clone();
     let shutdown = shutdown.clone();
     let analyze = analyze.map(str::to_owned);
@@ -142,6 +143,7 @@ pub(crate) async fn slice(
     // cleanup has finished, even if the caller drops/aborts its async future.
     tokio::spawn(async move {
         let _permit = permit;
+        let _note = note;
         let result = on_connection(&mut conn, &health, &shutdown, analyze.as_deref()).await;
         if let Err(error) = &result {
             if crate::sqlite_error::is_sqlite_hard_fault(error) {
@@ -298,6 +300,21 @@ async fn work(
         let candidates: Vec<String> = sqlx::query_scalar("PRAGMA main.optimize=0x10003")
             .fetch_all(&mut *conn)
             .await?;
+        let has_statistics: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='sqlite_stat1')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        // LOCAL FORK: all that ANALYZE finds out about a table without an index is its number
+        // of rows. It reads the whole table for that, and nobody else can write meanwhile: 44 s
+        // for a full-text index over 78 million elements. That is only worth it where an old
+        // number misleads the planner.
+        let worth_it = if has_statistics {
+            "EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE partial=0) \
+             OR EXISTS(SELECT 1 FROM main.sqlite_stat1 WHERE tbl=?1)"
+        } else {
+            "EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE partial=0)"
+        };
         let mut needed = Vec::new();
         for statement in candidates {
             // Empty indexless tables have no stat1 row even after ANALYZE,
@@ -306,9 +323,14 @@ async fn work(
             let quoted_table = statement
                 .strip_prefix("ANALYZE ")
                 .ok_or_else(|| sqlx::Error::Protocol("unexpected optimize operation".into()))?;
+            let table = quoted_table
+                .trim_start_matches("\"main\".\"")
+                .trim_end_matches('"')
+                .replace("\"\"", "\"");
             let populated: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM {quoted_table} LIMIT 1)"
+                "SELECT EXISTS(SELECT 1 FROM {quoted_table} LIMIT 1) AND ({worth_it})"
             )))
+            .bind(table)
             .fetch_one(&mut *conn)
             .await?;
             if populated {

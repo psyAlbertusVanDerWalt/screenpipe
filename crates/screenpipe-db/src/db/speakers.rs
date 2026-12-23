@@ -1029,6 +1029,53 @@ impl DatabaseManager {
         .await
     }
 
+    /// LOCAL FORK: `get_similar_speakers` for callers that need no `metadata`. That one
+    /// first collects the recordings of all speakers, which took 14 seconds for each named
+    /// speaker at every start.
+    pub async fn get_similar_speakers_without_audio(
+        &self,
+        speaker_id: i64,
+        limit: u32,
+    ) -> Result<Vec<Speaker>, sqlx::Error> {
+        sqlx::query_as(
+            r#"
+            SELECT s.id, COALESCE(s.name, '') AS name, '' AS metadata
+            FROM (
+                SELECT
+                    speaker_id,
+                    MIN(vec_distance_cosine(
+                        embedding,
+                        (SELECT embedding FROM speaker_embeddings WHERE speaker_id = ?1)
+                    )) AS distance
+                FROM speaker_embeddings
+                WHERE speaker_id != ?1
+                GROUP BY speaker_id
+            ) similar
+            JOIN speakers s ON s.id = similar.speaker_id
+            WHERE similar.distance < 0.8
+              AND s.hallucination = 0
+              AND EXISTS (
+                  SELECT 1
+                  FROM (
+                      SELECT audio_chunk_id
+                      FROM audio_transcriptions
+                      WHERE speaker_id = s.id
+                      ORDER BY timestamp DESC
+                      LIMIT 3
+                  ) recent
+                  JOIN audio_chunks ac ON ac.id = recent.audio_chunk_id
+                  WHERE ac.file_path NOT LIKE 'cloud://%'
+                    AND TRIM(COALESCE(ac.file_path, '')) NOT IN ('', '.')
+              )
+            ORDER BY similar.distance
+            LIMIT ?2"#,
+        )
+        .bind(speaker_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub async fn mark_speaker_as_hallucination(&self, id: i64) -> Result<(), sqlx::Error> {
         let mut tx = self.begin_immediate_with_retry().await?;
         sqlx::query("UPDATE speakers SET hallucination = TRUE WHERE id = ?")

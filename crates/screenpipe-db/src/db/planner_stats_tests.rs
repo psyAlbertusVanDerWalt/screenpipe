@@ -580,6 +580,45 @@ async fn dropped_maintenance_keeps_writer_until_sqlite_cleanup_finishes() {
     db.close().await;
 }
 
+/// LOCAL FORK: nobody can write while a table is analyzed, and one without an index is read
+/// from end to end for that.
+#[tokio::test]
+async fn a_table_without_an_index_is_only_read_where_its_old_size_misleads() {
+    let (_root, db) = fixture().await;
+    db.execute_raw_sql_write(
+        "CREATE TABLE planner_indexed(id INTEGER PRIMARY KEY, name TEXT);
+        CREATE INDEX planner_indexed_name ON planner_indexed(name);
+        INSERT INTO planner_indexed VALUES(1,'a');
+        CREATE TABLE planner_unindexed(id INTEGER PRIMARY KEY, block BLOB);
+        INSERT INTO planner_unindexed VALUES(1,x'00');
+        CREATE TABLE planner_outgrown(id INTEGER PRIMARY KEY);
+        INSERT INTO planner_outgrown VALUES(1);
+        ANALYZE planner_outgrown;
+        WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<5000)
+        INSERT INTO planner_outgrown SELECT x FROM n;",
+    )
+    .await
+    .unwrap();
+    // The connection of the statement above is still on its way back to the pool.
+    let mut ready = db.write_pool.acquire().await.unwrap();
+    ready.return_to_pool().await;
+    let needed = planner_stats::slice(
+        &db.write_pool,
+        &db.write_semaphore,
+        &db.write_queue_health,
+        &db.close_token,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("the writer is free");
+    let is_needed = |table: &str| needed.iter().any(|statement| statement.contains(table));
+    assert!(is_needed("planner_indexed"), "{needed:?}");
+    assert!(!is_needed("planner_unindexed"), "{needed:?}");
+    assert!(is_needed("planner_outgrown"), "{needed:?}");
+    db.close().await;
+}
+
 #[tokio::test]
 async fn slow_analysis_finishes_and_waiting_recording_is_preserved() {
     let (root, db) = fixture().await;

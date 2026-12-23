@@ -362,6 +362,7 @@ impl DatabaseManager {
                 .acquire_owned()
                 .await
                 .map_err(|_| SqlxError::PoolClosed)?;
+            let _note = screenpipe_sqlite_coordinator::note_writer(&write_semaphore);
             // A legacy WAL file on SMB needs a private WAL index while the
             // sole bootstrap connection checkpoints it into rollback mode.
             // Close that exclusive owner before admitting the normal pools.
@@ -504,6 +505,8 @@ impl DatabaseManager {
             .acquire_owned()
             .await
             .map_err(|_| SqlxError::PoolClosed)?;
+        let checkpoint_note =
+            screenpipe_sqlite_coordinator::note_writer(&db_manager.write_semaphore);
         match sqlx::query("PRAGMA wal_checkpoint(RESTART)")
             .fetch_one(&db_manager.write_pool)
             .await
@@ -670,6 +673,7 @@ impl DatabaseManager {
             db_manager.close().await;
             return Err(error);
         }
+        drop(checkpoint_note);
         drop(_checkpoint_guard);
 
         // Surface persistent-file corruption proactively at boot with a recovery
@@ -678,7 +682,14 @@ impl DatabaseManager {
         // quick_check on SQLite's shared in-memory cache takes table read locks
         // that can make concurrent writes fail immediately with SQLITE_LOCKED.
         if background && !database_path.contains("mode=memory") && database_path != ":memory:" {
-            db_manager.spawn_startup_integrity_check(Arc::from(database_path));
+            db_manager.spawn_startup_integrity_check(
+                Arc::from(database_path),
+                Duration::from_secs(10),
+                Duration::from_secs(db_manager.storage.as_ref().map_or_else(
+                    || crate::storage::StorageBudget::default().lifecycle_timeout_secs,
+                    |storage| storage.descriptor.budget.lifecycle_timeout_secs,
+                )),
+            );
         }
 
         // Every recorder owns periodic PASSIVE checkpointing. Active readers
@@ -805,6 +816,15 @@ impl DatabaseManager {
         // speaker_embeddings".
         Self::ensure_speaker_tables(pool).await?;
 
+        // LOCAL FORK: each transcript looks its recording up by path, which read the whole
+        // table and took 1 to 19 seconds on a busy disk. Not a numbered migration, so that
+        // it cannot collide with a later one from upstream.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_audio_chunks_file_path ON audio_chunks(file_path)",
+        )
+        .execute(pool)
+        .await?;
+
         Ok(())
     }
 
@@ -821,6 +841,11 @@ impl DatabaseManager {
             (
                 OCR_TEXT_RETIREMENT_MIGRATION_VERSION,
                 "retiring the ocr_text table (moving OCR text and boxes onto frames), this may take a few minutes on very large databases...",
+            ),
+            // LOCAL FORK: idx_frames_parsed_timestamp
+            (
+                20261021170000,
+                "building an index over all frames, this may take a few minutes on large databases...",
             ),
         ];
 
@@ -1066,7 +1091,18 @@ impl DatabaseManager {
     ///
     /// Returns an `ImmediateTx` that automatically rolls back on drop
     /// if not committed.
-    pub async fn begin_immediate_with_retry(&self) -> Result<ImmediateTx, sqlx::Error> {
+    // LOCAL FORK: not an `async fn`, because only a plain function can see its caller.
+    #[track_caller]
+    pub fn begin_immediate_with_retry(
+        &self,
+    ) -> impl std::future::Future<Output = Result<ImmediateTx, sqlx::Error>> + '_ {
+        self.begin_immediate_for(std::panic::Location::caller())
+    }
+
+    async fn begin_immediate_for(
+        &self,
+        caller: &'static std::panic::Location<'static>,
+    ) -> Result<ImmediateTx, sqlx::Error> {
         // Acquire the write semaphore — this is where serialization happens.
         // Writers queue here in Rust (zero overhead) instead of each holding
         // a pool connection during SQLite's busy_timeout.
@@ -1078,8 +1114,15 @@ impl DatabaseManager {
         {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => return Err(sqlx::Error::PoolClosed),
-            Err(_) => return Err(sqlx::Error::PoolTimedOut),
+            Err(_) => {
+                warn!(
+                    "{caller} gave up on writing to the database: blocked {}",
+                    screenpipe_sqlite_coordinator::describe_writer(&self.write_semaphore)
+                );
+                return Err(sqlx::Error::PoolTimedOut);
+            }
         };
+        let note = screenpipe_sqlite_coordinator::note_writer_at(&self.write_semaphore, caller);
 
         let admission = match &self.storage {
             Some(storage) => Some(Arc::clone(&storage.gate).lock_owned().await),
@@ -1117,6 +1160,7 @@ impl DatabaseManager {
                     return Ok(ImmediateTx {
                         conn: Some(conn),
                         committed: false,
+                        _note: Some(note),
                         _write_permit: Some(permit),
                         _admission: admission,
                         hard_fault_reporter: self.hard_fault_reporter(),
@@ -1294,6 +1338,23 @@ mod shutdown_tests {
         assert!(probe.contains(
             "recovery=restore access to the storage drive or data folder, then retry startup"
         ));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_writer_can_say_who_is_in_the_way() {
+        let db = DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap();
+        let holder = || screenpipe_sqlite_coordinator::describe_writer(&db.write_semaphore);
+        let (transaction, line) = (db.begin_immediate_with_retry(), line!());
+        let transaction = transaction.await.unwrap();
+        assert!(
+            holder().ends_with(&format!("setup.rs:{line}")),
+            "{}",
+            holder()
+        );
+        transaction.commit().await.unwrap();
+        assert!(holder().ends_with("without a name"));
     }
 
     #[tokio::test]

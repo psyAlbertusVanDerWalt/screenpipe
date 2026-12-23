@@ -31,6 +31,7 @@ mod cancellable_query;
 mod db;
 #[cfg(test)]
 mod failpoint_vfs;
+mod integrity_schedule;
 pub mod planner_stats;
 mod recovery;
 mod sqlite_error;
@@ -66,13 +67,13 @@ pub const SQLITE_ACCESS_RETRY_DELAY: std::time::Duration = std::time::Duration::
 
 pub use screenpipe_sqlite_coordinator::{
     admit_verified_sqlite_generation, archive_resolved_sqlite_quarantine,
-    begin_sqlite_verification, persist_sqlite_quarantine, persist_verified_sqlite_quarantine,
-    prepare_sqlite_quarantine_reserve, quarantine_verified_sqlite_generation,
-    read_sqlite_quarantine, resolve_verified_sqlite_quarantine, sqlite_confirmed_corruption_exists,
-    sqlite_file_identity, sqlite_hard_fault_latched, sqlite_quarantine_exists,
-    sqlite_quarantine_marker_path, sqlite_quarantine_self_heal_prerequisite,
-    sqlite_verification_pending_exists, SqliteFileIdentity, SqliteQuarantineMarker,
-    SqliteQuarantineSelfHealPrerequisite,
+    begin_sqlite_verification, longest_write, persist_sqlite_quarantine,
+    persist_verified_sqlite_quarantine, prepare_sqlite_quarantine_reserve,
+    quarantine_verified_sqlite_generation, read_sqlite_quarantine,
+    resolve_verified_sqlite_quarantine, sqlite_confirmed_corruption_exists, sqlite_file_identity,
+    sqlite_hard_fault_latched, sqlite_quarantine_exists, sqlite_quarantine_marker_path,
+    sqlite_quarantine_self_heal_prerequisite, sqlite_verification_pending_exists,
+    SqliteFileIdentity, SqliteQuarantineMarker, SqliteQuarantineSelfHealPrerequisite,
 };
 pub use text_normalizer::{expand_search_query, sanitize_fts5_query};
 pub use types::*;

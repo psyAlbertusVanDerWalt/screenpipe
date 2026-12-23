@@ -2116,6 +2116,18 @@ mod tests {
         let similar_speakers = db.get_similar_speakers(speaker.id, 10).await.unwrap();
         assert_eq!(similar_speakers.len(), 1);
         assert_eq!(similar_speakers[0].id, speaker2.id);
+
+        // Without the recordings the same speakers are found, so none that has none.
+        db.insert_speaker(&vec![0.3; 512]).await.unwrap();
+        let similar = db
+            .get_similar_speakers_without_audio(speaker.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(similar.len(), 1);
+        assert_eq!(
+            (similar[0].id, similar[0].name.as_str()),
+            (speaker2.id, "name")
+        );
     }
 
     #[tokio::test]
