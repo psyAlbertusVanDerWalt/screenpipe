@@ -36,7 +36,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
 };
 
 /// Excluded apps — password managers and security tools (matches macOS list).
@@ -388,11 +388,7 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
         }
 
         // Get window title
-        let window_name = unsafe {
-            let mut buf = [0u16; 512];
-            let len = GetWindowTextW(hwnd, &mut buf);
-            String::from_utf16_lossy(&buf[..len as usize])
-        };
+        let window_name = crate::platform::windows::window_title(hwnd);
 
         debug!(
             app = %app_name,

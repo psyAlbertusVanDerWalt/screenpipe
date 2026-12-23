@@ -19,8 +19,8 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetClientRect, GetShellWindow, GetWindowLongW,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+        GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
+        GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
     },
 };
 use xcap::Window;
@@ -40,6 +40,16 @@ fn wide_text(mut read: impl FnMut(&mut [u16]) -> i32, capacity: usize) -> Result
     Ok(String::from_utf16_lossy(
         &buffer[..(length.max(0) as usize).min(buffer.len())],
     ))
+}
+
+/// LOCAL FORK: `GetWindowTextW` asks a window of this process itself. While the app's UI thread
+/// was blocked, this check waited with it and no screenshot was taken.
+fn window_title(hwnd: HWND) -> Result<String> {
+    // Longer than any real title, so none is cut before the filters see it.
+    wide_text(
+        |buffer| unsafe { InternalGetWindowText(hwnd, buffer) },
+        1 << 15,
+    )
 }
 
 unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -245,16 +255,7 @@ fn snapshot_masks(
             if class_name.is_empty() {
                 bail!("native window class is unavailable");
             }
-            unsafe { SetLastError(ERROR_SUCCESS) };
-            let title_length = unsafe { GetWindowTextLengthW(hwnd) };
-            if title_length == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
-                bail!("native window title length is unavailable");
-            }
-            let title = wide_text(
-                |buffer| unsafe { GetWindowTextW(hwnd, buffer) },
-                title_length.max(0) as usize + 1,
-            )?;
-            Ok((class_name, title))
+            Ok((class_name, window_title(hwnd)?))
         })();
         let (class_name, title) = match identity {
             Ok(identity) => identity,
@@ -662,6 +663,41 @@ fn pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_window_of_our_own_does_not_hold_up_the_check() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        let (opened, open) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        // Like a busy UI thread: it owns a window and handles no messages.
+        let ui_thread = std::thread::spawn(move || unsafe {
+            let class = w!("STATIC");
+            let title = w!("screenpipe test");
+            let style = (WINDOW_EX_STYLE(0), WS_POPUP);
+            let window = CreateWindowExW(
+                style.0, class, title, style.1, 0, 0, 0, 0, None, None, None, None,
+            )
+            .unwrap();
+            opened.send(window.0 as isize).unwrap();
+            let _ = blocked.recv();
+            let _ = DestroyWindow(window);
+        });
+        let window = open.recv().unwrap();
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(window_title(HWND(window as *mut _))));
+        let title = read.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        ui_thread.join().unwrap();
+        assert_eq!(title.unwrap().unwrap(), "screenpipe test");
+        let closed = window_title(HWND(window as *mut _));
+        assert!(
+            closed.is_err(),
+            "a title that cannot be read is no empty title"
+        );
+    }
 
     #[test]
     fn display_pixels_survive_outside_detected_exclusion() {

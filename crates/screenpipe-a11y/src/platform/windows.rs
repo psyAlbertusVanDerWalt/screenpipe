@@ -38,13 +38,41 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EnumChildWindows, GetClassNameW, GetForegroundWindow,
-    GetMessageW, GetWindowTextW, GetWindowThreadProcessId, KillTimer, PostThreadMessageW, SetTimer,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, HC_ACTION,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    GetMessageW, GetWindowThreadProcessId, InternalGetWindowText, KillTimer, PostThreadMessageW,
+    SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND,
+    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
 };
+
+/// LOCAL FORK: the last left click any hook saw, so that a quit can be traced to a
+/// person or to a program that sent the click. Bit 33 marks a stored click, bit 32 one
+/// sent by a program, and the rest is its time in `GetTickCount` milliseconds.
+static LAST_CLICK: AtomicU64 = AtomicU64::new(0);
+
+/// Hook callback path: one atomic store, nothing else.
+fn note_click(click: &MSLLHOOKSTRUCT) {
+    let by_program = u64::from(click.flags & LLMHF_INJECTED != 0);
+    LAST_CLICK.store(
+        1 << 33 | by_program << 32 | u64::from(click.time),
+        Ordering::Relaxed,
+    );
+}
+
+/// How long ago the last left click was, and whether a program sent it.
+pub fn last_click() -> Option<(Duration, bool)> {
+    click_at(LAST_CLICK.load(Ordering::Relaxed), unsafe {
+        GetTickCount()
+    })
+}
+
+fn click_at(stored: u64, now: u32) -> Option<(Duration, bool)> {
+    (stored != 0).then(|| {
+        let ago = now.wrapping_sub(stored as u32);
+        (Duration::from_millis(ago.into()), stored & 1 << 32 != 0)
+    })
+}
 
 /// Lower the current thread's OS priority so user input threads (mouse/keyboard hook,
 /// foreground app) get scheduled preferentially. Called from a11y extraction threads
@@ -852,6 +880,9 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     }
 
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                        if msg == WM_LBUTTONDOWN {
+                            note_click(mouse_struct);
+                        }
                         if let Some(ref feed) = s.activity_feed {
                             feed.record(ActivityKind::MouseClick);
                         }
@@ -1517,6 +1548,9 @@ unsafe extern "system" fn activity_mouse_hook(
             if let Some(ref feed) = *f.borrow() {
                 match wparam.0 as u32 {
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                        if wparam.0 as u32 == WM_LBUTTONDOWN {
+                            note_click(&*(lparam.0 as *const MSLLHOOKSTRUCT));
+                        }
                         feed.record(ActivityKind::MouseClick);
                     }
                     WM_MOUSEMOVE => {
@@ -1795,13 +1829,7 @@ fn process_foreground_change(state: &mut AppObserverState) {
         }
 
         // Get window title
-        let mut title_buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut title_buf);
-        let title = if len > 0 {
-            Some(String::from_utf16_lossy(&title_buf[..len as usize]))
-        } else {
-            None
-        };
+        let title = Some(window_title(hwnd)).filter(|title| !title.is_empty());
 
         let (app_changed, window_changed) = foreground_change_flags(
             hwnd_val,
@@ -2102,14 +2130,22 @@ pub fn get_foreground_window_identity_fresh() -> Option<ForegroundWindowIdentity
         if pid == 0 {
             return None;
         }
-        let mut title = [0u16; 1024];
-        let copied = GetWindowTextW(hwnd, &mut title).max(0) as usize;
         Some(ForegroundWindowIdentity {
             hwnd: hwnd.0 as isize,
             pid: pid as i32,
-            title: String::from_utf16_lossy(&title[..copied]),
+            title: window_title(hwnd),
         })
     }
+}
+
+/// A window's title as Windows has it stored, empty when it has none.
+///
+/// LOCAL FORK: `GetWindowTextW` asks the window itself when it belongs to this process. The
+/// desktop app's windows answer on its UI thread, so capture stood still while that was blocked.
+pub fn window_title(hwnd: HWND) -> String {
+    let mut title = [0u16; 1024];
+    let length = unsafe { InternalGetWindowText(hwnd, &mut title) };
+    String::from_utf16_lossy(&title[..length.max(0) as usize])
 }
 
 /// Resolve a process name for screenshot attribution after focus has moved.
@@ -2293,7 +2329,7 @@ pub(crate) fn get_effective_app_name(hwnd: HWND, pid: u32) -> String {
 
 /// Cheaply resolve the focused window's (app name, window title) without any
 /// UIA/COM calls: `GetForegroundWindow` + cached process-name lookup +
-/// `GetWindowTextW`. Used by the engine's capture throttles (walk budget,
+/// [`window_title`]. Used by the engine's capture throttles (walk budget,
 /// terminal-OCR rate limit) to identify the focused app on non-AppSwitch
 /// triggers. The app name goes through [`get_effective_app_name`] so it matches
 /// the names produced by the tree walker and app-switch events.
@@ -2319,13 +2355,7 @@ pub fn get_focused_app_window_lightweight() -> Option<(String, Option<String>)> 
         }
         let app_name = get_effective_app_name(hwnd, pid);
 
-        let mut title_buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut title_buf);
-        let window_title = if len > 0 {
-            Some(String::from_utf16_lossy(&title_buf[..len as usize]))
-        } else {
-            None
-        };
+        let window_title = Some(window_title(hwnd)).filter(|title| !title.is_empty());
 
         Some((app_name, window_title))
     }
@@ -2371,6 +2401,53 @@ fn get_process_name_uncached(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_keeps_its_age_and_who_sent_it() {
+        assert_eq!(click_at(0, 5), None);
+        for flags in [0, LLMHF_INJECTED] {
+            note_click(&MSLLHOOKSTRUCT {
+                // Just before the 49-day tick counter starts again at zero.
+                time: u32::MAX - 99,
+                flags,
+                ..Default::default()
+            });
+            assert_eq!(
+                click_at(LAST_CLICK.load(Ordering::Relaxed), 150),
+                Some((Duration::from_millis(250), flags != 0))
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocked_window_of_our_own_does_not_hold_up_its_title() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        let (opened, open) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        // Like a busy UI thread: it owns a window and handles no messages.
+        let ui_thread = std::thread::spawn(move || unsafe {
+            let class = w!("STATIC");
+            let title = w!("screenpipe test");
+            let style = (WINDOW_EX_STYLE(0), WS_POPUP);
+            let window = CreateWindowExW(
+                style.0, class, title, style.1, 0, 0, 0, 0, None, None, None, None,
+            )
+            .unwrap();
+            opened.send(window.0 as isize).unwrap();
+            let _ = blocked.recv();
+            let _ = DestroyWindow(window);
+        });
+        let window = open.recv().unwrap();
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(window_title(HWND(window as *mut _))));
+        let title = read.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        ui_thread.join().unwrap();
+        assert_eq!(title.as_deref(), Ok("screenpipe test"));
+    }
 
     #[test]
     fn test_permission_check() {

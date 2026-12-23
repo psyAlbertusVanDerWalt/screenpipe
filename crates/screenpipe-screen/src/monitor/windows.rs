@@ -4,16 +4,27 @@
 
 use super::{update_monitor_cache, MonitorData, MonitorListError, SafeMonitor, XcapMonitor};
 use crate::wgc_capture::{
-    gpu_d3d11::StagingReadbackDeadline, NativeFrame, NoNewObservation, PersistentCapture,
-    RECORDER_FRAME_TIMEOUT,
+    gpu_d3d11::StagingReadbackDeadline, lock_with_timeout, NativeFrame, NoNewObservation,
+    PersistentCapture, RECORDER_FRAME_TIMEOUT,
 };
 use anyhow::{Error, Result};
 use image::DynamicImage;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::time::Duration;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
 static RDP_CAPTURE_LOG_ONCE: Once = Once::new();
+
+/// LOCAL FORK: longer than a capture that holds a session may wait itself.
+const SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// The WGC session of a monitor. A capture that hangs in the driver keeps this lock, and
+/// each later one would leave one more thread waiting for it for ever.
+fn lock_session<T>(session: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    lock_with_timeout(session, SESSION_LOCK_TIMEOUT)
+        .ok_or_else(|| anyhow::anyhow!("an earlier capture of this monitor is still stuck"))
+}
 
 pub(super) struct RecorderCapture {
     capture: PersistentCapture,
@@ -179,9 +190,7 @@ impl SafeMonitor {
         let monitor_id = self.monitor_id;
         let persistent = self.recorder_capture.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = persistent
-                .lock()
-                .map_err(|e| anyhow::anyhow!("persistent capture mutex poisoned: {}", e))?;
+            let mut guard = lock_session(&persistent)?;
             // A Streaming CPU fallback can stage the current shader-source texture
             // while its session is live and the display layout is unchanged.
             if guard.as_ref().is_some_and(|recorder| {
@@ -254,9 +263,7 @@ impl SafeMonitor {
         let persistent = self.recorder_capture.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut guard = persistent
-                .lock()
-                .map_err(|_| anyhow::anyhow!("WGC recorder lock poisoned"))?;
+            let mut guard = lock_session(&persistent)?;
             if !guard.as_ref().is_some_and(|recorder| {
                 recorder.gpu_source
                     && !recorder.capture.is_closed()
@@ -303,9 +310,7 @@ impl SafeMonitor {
             // preventing parallel transient sessions, taking and draining the
             // slot closes a persistent session if this process was moved from a
             // console desktop into RDP after capture had already started.
-            let mut guard = persistent
-                .lock()
-                .map_err(|e| anyhow::anyhow!("WGC capture mutex poisoned: {}", e))?;
+            let mut guard = lock_session(&persistent)?;
             if let Some(mut capture) = guard.take() {
                 capture.stop();
             }
@@ -332,9 +337,10 @@ impl SafeMonitor {
 
         // Try existing persistent session
         {
-            let guard = persistent
-                .lock()
-                .map_err(|e| anyhow::anyhow!("persistent capture mutex poisoned: {}", e))?;
+            let Ok(guard) = lock_session(&persistent) else {
+                // Its session is broken, like one that cannot be created.
+                return Self::per_frame_capture(monitor_id);
+            };
             if let Some(ref capture) = *guard {
                 let image = if streaming {
                     capture.get_latest_image_streaming(std::time::Duration::from_millis(200))
@@ -359,9 +365,7 @@ impl SafeMonitor {
 
         // Drop broken session and try to create a new one
         {
-            let mut guard = persistent
-                .lock()
-                .map_err(|e| anyhow::anyhow!("persistent capture mutex poisoned: {}", e))?;
+            let mut guard = lock_session(&persistent)?;
             if let Some(mut old) = guard.take() {
                 old.stop();
             }
@@ -377,9 +381,7 @@ impl SafeMonitor {
                 };
                 match image {
                     Ok(img) => {
-                        let mut guard = persistent.lock().map_err(|e| {
-                            anyhow::anyhow!("persistent capture mutex poisoned: {}", e)
-                        })?;
+                        let mut guard = lock_session(&persistent)?;
                         // Re-check under the mutex: a concurrent capture on the same
                         // Arcs may have tripped the disable flag since the check at
                         // the top. Storing now would strand a live WGC session that
@@ -549,7 +551,7 @@ impl SafeMonitor {
             // stored (or be about to store) a live session. Its store path
             // re-checks the flag under this same mutex, so between the two
             // no live WGC session can survive behind disabled == true.
-            if let Ok(mut guard) = persistent.lock() {
+            if let Ok(mut guard) = lock_session(persistent) {
                 if let Some(mut capture) = guard.take() {
                     capture.stop();
                     tracing::warn!(
@@ -779,6 +781,31 @@ mod tests {
         SafeMonitor::record_persistent_init_failure(1, &persistent, &disabled, &failures, "err 4");
         assert!(disabled.load(Ordering::Relaxed));
         assert!(persistent.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_capture_gives_up_when_an_earlier_one_hangs() {
+        let Some(monitor) = get_default_monitor().await else {
+            return; // no display
+        };
+        let hung = monitor.recorder_capture.clone();
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _session = hung.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = hang.recv();
+        });
+        is_locked.recv().unwrap();
+        let next = tokio::time::timeout(
+            SESSION_LOCK_TIMEOUT * 5,
+            monitor.capture_native_frame_at_geometry(None),
+        )
+        .await;
+        // Before asserting: a runtime does not end while one of its threads still waits.
+        drop(release);
+        holder.join().unwrap();
+        assert!(next.expect("no limit").is_err());
     }
 
     #[test]

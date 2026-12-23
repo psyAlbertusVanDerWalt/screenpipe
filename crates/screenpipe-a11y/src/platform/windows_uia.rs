@@ -49,8 +49,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValueValuePropertyId, UIA_EVENT_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT,
+    DispatchMessageW, GetForegroundWindow, GetWindowThreadProcessId, MsgWaitForMultipleObjects,
+    PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT,
 };
 
 const LOCKED_SCREEN_UIA_BACKOFF: Duration = Duration::from_millis(1000);
@@ -2034,13 +2034,7 @@ fn hash_node(node: &AccessibilityNode, hasher: &mut DefaultHasher) {
 /// Get window info (app name, title, pid) from HWND
 fn get_window_info(hwnd: HWND) -> (String, Option<String>, u32) {
     unsafe {
-        let mut title_buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut title_buf);
-        let title = if len > 0 {
-            Some(String::from_utf16_lossy(&title_buf[..len as usize]))
-        } else {
-            None
-        };
+        let title = Some(super::windows::window_title(hwnd)).filter(|title| !title.is_empty());
 
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -2552,7 +2546,7 @@ mod tests {
         use std::sync::Mutex as StdMutex;
         use windows::Win32::Foundation::{BOOL, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextLengthW, IsWindowVisible, WNDENUMPROC,
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, WNDENUMPROC,
         };
 
         unsafe {
@@ -3238,7 +3232,7 @@ mod tests {
         use std::sync::Mutex as StdMutex;
         use windows::Win32::Foundation::{BOOL, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextLengthW, IsWindowVisible,
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
         };
 
         unsafe {
