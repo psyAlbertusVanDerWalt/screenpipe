@@ -1817,7 +1817,7 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
 
         device_details.extend(failed_capture_devices.iter().map(|device| {
             format!(
-                "{}: capture failed (native teardown did not finish)",
+                "{}: capture failed (it cannot be opened, or its native teardown did not finish)",
                 device
             )
         }));

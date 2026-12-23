@@ -383,7 +383,10 @@ async fn deduplicate_speaker_by_name(
     name: &str,
 ) {
     // Get voice-similar speakers first — this is the strong signal
-    let similar = match db.get_similar_speakers(newly_named_id, 10).await {
+    let similar = match db
+        .get_similar_speakers_without_audio(newly_named_id, 10)
+        .await
+    {
         Ok(v) => v,
         Err(e) => {
             debug!("speaker dedup: get_similar_speakers failed: {}", e);
@@ -449,7 +452,7 @@ async fn deduplicate_existing_speaker_aliases(db: &screenpipe_db::DatabaseManage
             continue;
         }
 
-        let similar = match db.get_similar_speakers(speaker_id, 10).await {
+        let similar = match db.get_similar_speakers_without_audio(speaker_id, 10).await {
             Ok(similar) => similar,
             Err(e) => {
                 debug!(
@@ -539,9 +542,11 @@ pub fn start_speaker_identification(
     db: Arc<screenpipe_db::DatabaseManager>,
     user_name: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
+    // LOCAL FORK: in a set that the returned task owns, so that all of it can be stopped.
+    let mut parts = tokio::task::JoinSet::new();
     {
         let db2 = db.clone();
-        tokio::spawn(async move {
+        parts.spawn(async move {
             screenpipe_core::background_work::wait_until_resumed().await;
             deduplicate_existing_speaker_aliases(&db2).await;
         });
@@ -551,13 +556,14 @@ pub fn start_speaker_identification(
     if let Some(name) = user_name.clone() {
         if !name.trim().is_empty() {
             let db2 = db.clone();
-            tokio::spawn(async move {
+            parts.spawn(async move {
                 auto_name_input_speaker(db2, &name).await;
             });
         }
     }
 
     tokio::spawn(async move {
+        let _parts = parts;
         run_speaker_identification_loop(db, user_name).await;
     })
 }
@@ -763,6 +769,29 @@ mod tests {
             user_name: user.map(|s| s.to_string()),
             meeting_title: title.map(|s| s.to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_returned_task_stops_all_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Arc::new(
+            screenpipe_db::DatabaseManager::new(path.to_str().unwrap(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let owners = Arc::strong_count(&db);
+        let task = start_speaker_identification(db.clone(), Some("Sam Example".into()));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(Arc::strong_count(&db) > owners);
+
+        task.abort();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&db) > owners {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert!(stopped.await.is_ok(), "a part still uses the database");
     }
 
     // ── names_match tests ─────────────────────────────────────────────
@@ -1345,6 +1374,14 @@ mod tests {
         let embedding: Vec<f32> = vec![0.1; 512];
         let id_a = seed_speaker(&db, &embedding, Some("louis@screenpi.pe")).await;
         let id_b = seed_speaker(&db, &embedding, Some("louis+teams1234@screenpi.pe")).await;
+
+        // LOCAL FORK: voices and names are enough. Collecting everybody's recordings too
+        // needs this column, and took 14 seconds for each named speaker at every start.
+        db.execute_raw_sql_write(
+            "ALTER TABLE audio_transcriptions RENAME COLUMN start_time TO not_needed",
+        )
+        .await
+        .unwrap();
 
         deduplicate_existing_speaker_aliases(&db).await;
 
