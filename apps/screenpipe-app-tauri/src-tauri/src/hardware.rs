@@ -19,12 +19,12 @@ pub struct HardwareCapability {
 pub fn detect_hardware_capability() -> HardwareCapability {
     let has_gpu = cfg!(feature = "metal") || cfg!(feature = "vulkan");
 
-    // Only refresh CPU + memory — avoid new_all() which enumerates all
+    // Only refresh memory — avoid new_all() which enumerates all
     // processes/disks/networks and can take hundreds of ms.
     let mut sys = sysinfo::System::new();
-    sys.refresh_cpu();
     sys.refresh_memory();
-    let cpu_cores = sys.cpus().len();
+    // LOCAL FORK: refresh_cpu() can take over a second, and this runs on the UI thread.
+    let cpu_cores = std::thread::available_parallelism().map_or(1, |count| count.get());
     let total_memory_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
 
     // Parakeet is the default for all — lightweight ONNX, no GPU needed

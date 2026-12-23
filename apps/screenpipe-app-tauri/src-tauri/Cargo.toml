@@ -265,8 +265,14 @@ rusqlite = { version = "=0.39.0", features = ["bundled"] }
 raw-window-handle = "0.6"
 webview2-com = "=0.38.2"
 windows-core = "0.61.2"
+# LOCAL FORK: names for the stack of a frozen main thread (freeze_recorder.rs)
+backtrace = "0.3"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
@@ -278,6 +284,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_RemoteDesktop",
+    # A desktop of its own for the test of the quit question
+    "Win32_System_StationsAndDesktops",
+    "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
     # GetLastInputInfo/GetTickCount for the recording-health user-presence tier
     "Win32_UI_Input_KeyboardAndMouse",

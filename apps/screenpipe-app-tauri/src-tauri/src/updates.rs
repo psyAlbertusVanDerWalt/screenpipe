@@ -873,7 +873,7 @@ pub async fn restart_for_update(
     // Keep the reservation until process exit, including that IPC delay.
     std::mem::forget(restart);
     if staged_service_version.is_some() {
-        crate::process_exit::request_full_app_quit(app.clone());
+        crate::process_exit::request_full_app_quit(app.clone(), "update from the banner");
     } else {
         crate::process_exit::request_prepared_app_relaunch(
             app.clone(),
@@ -2034,7 +2034,7 @@ impl UpdatesManager {
                 }
                 std::mem::forget(restart);
                 if persistent_update || machine_service_update {
-                    crate::process_exit::request_full_app_quit(self.app.clone());
+                    crate::process_exit::request_full_app_quit(self.app.clone(), "automatic update");
                 } else {
                     crate::process_exit::request_prepared_app_relaunch(
                         self.app.clone(),

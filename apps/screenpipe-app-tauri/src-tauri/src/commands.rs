@@ -20,6 +20,7 @@ use crate::{
     updates::is_enterprise_build,
     window::{RewindWindowId, ShowRewindWindow},
 };
+use crate::notifications::panel_handshake::{self, PanelNotification};
 #[cfg(target_os = "macos")]
 use crate::window::GatedPanelPlacement;
 use crate::window::GatedWindowPlacement;
@@ -4750,6 +4751,11 @@ pub(crate) async fn deliver_notification_panel(
         .and_then(|v| v.get("autoDismissMs")?.as_u64())
         .unwrap_or(20000);
 
+    let notification = PanelNotification {
+        payload: panel_payload,
+        auto_dismiss_ms,
+    };
+
     // If window exists, reposition to current screen and show
     if let Some(window) = app_handle.get_webview_window(label) {
         info!("notification-panel window exists, repositioning and showing");
@@ -4757,61 +4763,30 @@ pub(crate) async fn deliver_notification_panel(
             .set_size(tauri::LogicalSize::new(window_width, window_height))
             .map_err(|e| e.to_string())?;
         let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
-        let _ = app_handle.emit_to(label, "notification-panel-update", &panel_payload);
-
-        // On macOS, skip window.show() — it calls makeKeyAndOrderFront which
-        // steals focus from the user's current app. Use orderFront: on the
-        // NSPanel instead which respects NSNonactivatingPanelMask.
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = window.show();
+        let ready = panel_handshake::panel().offer(notification);
+        if let Some(notification) = ready {
+            present_notification_panel(&app_handle, notification);
         }
-
-        #[cfg(target_os = "macos")]
-        {
-            use tauri_nspanel::ManagerExt;
-            let app_clone = app_handle.clone();
-            let _ = app_handle.run_on_main_thread(move || {
-                if let Ok(panel) = app_clone.get_webview_panel("notification-panel") {
-                    use tauri_nspanel::cocoa::appkit::NSWindowCollectionBehavior;
-                    use objc::{msg_send, sel, sel_impl};
-                    panel.set_level_gated(1001);
-                    panel.set_style_mask(128); // NSNonactivatingPanelMask
-                    panel.set_hides_on_deactivate(false);
-                    panel.set_collection_behaviour_gated(
-                        NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces
-                            | NSWindowCollectionBehavior::NSWindowCollectionBehaviorIgnoresCycle
-                            | NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary,
-                    );
-                    // orderFront: (not orderFrontRegardless) respects
-                    // NSNonactivatingPanelMask — shows the panel without
-                    // stealing focus from the user's current app.
-                    let _: () = unsafe { msg_send![&*panel, orderFront: std::ptr::null::<objc::runtime::Object>()] };
-                }
-            });
-        }
-
-        // Server-side safety timeout: force-hide the notification if the JS
-        // auto-dismiss timer fails (e.g. webview timer throttled on Windows).
-        // Adds 5s buffer so JS normally handles it first.
-        // Skip when autoDismissMs == 0 (persistent notification, user must act).
-        if auto_dismiss_ms > 0 {
-            let app_safety = app_handle.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(auto_dismiss_ms + 5000)).await;
-                if let Some(w) = app_safety.get_webview_window("notification-panel") {
-                    if w.is_visible().unwrap_or(false) {
-                        info!("Safety timeout: force-hiding notification panel");
-                        let _ = w.hide();
-                    }
-                }
-            });
-        }
-
         return Ok(NotificationDelivery::ShownOnPanel);
     }
 
     info!("Creating new notification-panel window");
+    {
+        let mut panel = panel_handshake::panel();
+        panel.page_loads();
+        panel.offer(notification);
+    }
+    static PAGE_READY: std::sync::Once = std::sync::Once::new();
+    PAGE_READY.call_once(|| {
+        use tauri::Listener;
+        let app = app_handle.clone();
+        app_handle.listen("notification-panel-ready", move |_| {
+            let waiting = panel_handshake::panel().page_listens();
+            if let Some(notification) = waiting {
+                present_notification_panel(&app, notification);
+            }
+        });
+    });
     #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(
         &app_handle,
@@ -4829,8 +4804,15 @@ pub(crate) async fn deliver_notification_panel(
     .transparent(true)
     .visible(false)
     .shadow(false)
-    .resizable(false);
+    .resizable(false)
+    .on_page_load(|window, load| {
+        if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
+            panel_handshake::panel().page_loads();
+            let _ = window.hide();
+        }
+    });
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let window = builder
         .build()
         .map(crate::window::finalize_webview_window)
@@ -4893,41 +4875,75 @@ pub(crate) async fn deliver_notification_panel(
         }
     }
 
+    tauri::async_runtime::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        if panel_handshake::panel().is_waiting() {
+            warn!("a notification still waits for its page to load");
+        }
+    });
+
+    Ok(NotificationDelivery::ShownOnPanel)
+}
+
+/// LOCAL FORK: puts a notification on the screen. Only for a page that listens.
+fn present_notification_panel(
+    app_handle: &tauri::AppHandle,
+    PanelNotification {
+        payload,
+        auto_dismiss_ms,
+    }: PanelNotification,
+) {
+    let label = "notification-panel";
+    let _ = app_handle.emit_to(label, "notification-panel-update", &payload);
+
+    // On macOS, skip window.show() — it calls makeKeyAndOrderFront which
+    // steals focus from the user's current app. Use orderFront: on the
+    // NSPanel instead which respects NSNonactivatingPanelMask.
     #[cfg(not(target_os = "macos"))]
-    {
+    if let Some(window) = app_handle.get_webview_window(label) {
         let _ = window.show();
     }
 
-    // Wait for webview to mount React and register event listeners before emitting
-    let app_clone = app_handle.clone();
-    let payload_clone = panel_payload;
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        info!("Emitting notification-panel-update event");
-        let _ = app_clone.emit_to(
-            "notification-panel",
-            "notification-panel-update",
-            &payload_clone,
-        );
-    });
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_nspanel::ManagerExt;
+        let app_clone = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if let Ok(panel) = app_clone.get_webview_panel("notification-panel") {
+                use tauri_nspanel::cocoa::appkit::NSWindowCollectionBehavior;
+                use objc::{msg_send, sel, sel_impl};
+                panel.set_level_gated(1001);
+                panel.set_style_mask(128); // NSNonactivatingPanelMask
+                panel.set_hides_on_deactivate(false);
+                panel.set_collection_behaviour_gated(
+                    NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces
+                        | NSWindowCollectionBehavior::NSWindowCollectionBehaviorIgnoresCycle
+                        | NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary,
+                );
+                // orderFront: (not orderFrontRegardless) respects
+                // NSNonactivatingPanelMask — shows the panel without
+                // stealing focus from the user's current app.
+                let _: () = unsafe { msg_send![&*panel, orderFront: std::ptr::null::<objc::runtime::Object>()] };
+            }
+        });
+    }
 
-    // Server-side safety timeout for newly created windows too
+    // Server-side safety timeout: force-hide the notification if the JS
+    // auto-dismiss timer fails (e.g. webview timer throttled on Windows).
+    // Adds 5s buffer so JS normally handles it first.
     // Skip when autoDismissMs == 0 (persistent notification, user must act).
     if auto_dismiss_ms > 0 {
         let app_safety = app_handle.clone();
-        tokio::spawn(async move {
-            // 2s wait for mount + autoDismissMs + 5s buffer
-            tokio::time::sleep(std::time::Duration::from_millis(auto_dismiss_ms + 7000)).await;
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(auto_dismiss_ms + 5000)).await;
             if let Some(w) = app_safety.get_webview_window("notification-panel") {
                 if w.is_visible().unwrap_or(false) {
-                    info!("Safety timeout: force-hiding notification panel (new window)");
+                    info!("Safety timeout: force-hiding notification panel");
                     let _ = w.hide();
                 }
             }
         });
     }
-
-    Ok(NotificationDelivery::ShownOnPanel)
 }
 
 #[tauri::command]

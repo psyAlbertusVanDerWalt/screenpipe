@@ -124,6 +124,22 @@ fn focus_handoff_matches_current_exe(launch_exe: Option<&str>, current_exe: &Pat
     same_exe_path(Path::new(launch_exe), current_exe)
 }
 
+/// LOCAL FORK: whether the app can still show a window. This server answers from its own
+/// threads, also while the app is quitting or the thread that owns the windows is stuck.
+#[cfg(target_os = "windows")]
+async fn can_show_a_window(
+    quitting: bool,
+    run: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
+    limit: std::time::Duration,
+) -> bool {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    !quitting
+        && run(Box::new(move || {
+            let _ = answer.send(());
+        }))
+        && matches!(tokio::time::timeout(limit, answered).await, Ok(Ok(())))
+}
+
 async fn handle_focus(
     State(state): State<ServerState>,
     Json(payload): Json<FocusPayload>,
@@ -167,6 +183,23 @@ async fn handle_focus(
                 "deep link does not belong to this app build".to_string(),
             ));
         }
+    }
+
+    // LOCAL FORK: with "success" the second start would end, and the person who started the
+    // app again because it was frozen or closing would see nothing happen. Below the caller's
+    // 2 s. Only here does that start then wait for a minute before it ends this instance.
+    #[cfg(target_os = "windows")]
+    if !can_show_a_window(
+        crate::process_exit::QUIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst),
+        |job| state.app_handle.run_on_main_thread(job).is_ok(),
+        std::time::Duration::from_millis(1500),
+    )
+    .await
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the app does not respond".to_string(),
+        ));
     }
 
     let startup_handoff = crate::should_suppress_startup_handoff(&payload.args)
@@ -696,7 +729,7 @@ async fn e2e_search_only_state(State(state): State<ServerState>) -> impl IntoRes
 #[cfg(feature = "e2e")]
 async fn e2e_search_only_quit(State(state): State<ServerState>) -> impl IntoResponse {
     // The same action chosen by the native Quit confirmation's first button.
-    crate::process_exit::request_app_quit(state.app_handle);
+    crate::process_exit::request_app_quit(state.app_handle, "e2e test");
     Json(serde_json::json!({"accepted": true}))
 }
 
@@ -1072,6 +1105,19 @@ mod tests {
             assert!(misses.len() <= APP_ICON_MISS_CAP);
             assert!(misses.contains_key(&name), "forgot {name} right away");
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_frozen_or_quitting_app_does_not_claim_that_it_opened_a_window() {
+        use super::can_show_a_window;
+        let limit = std::time::Duration::from_millis(200);
+        assert!(can_show_a_window(false, |job| { job(); true }, limit).await);
+        assert!(!can_show_a_window(true, |job| { job(); true }, limit).await, "quitting");
+        // Accepted but never run, as while the thread is stuck.
+        let mut queue = Vec::new();
+        assert!(!can_show_a_window(false, |job| { queue.push(job); true }, limit).await);
+        assert!(!can_show_a_window(false, |_| false, limit).await, "the event loop is gone");
     }
 
     /// Drives the real `/app-icon` route and the real macOS icon lookup.

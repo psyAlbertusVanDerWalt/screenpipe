@@ -7,6 +7,7 @@
 pub mod client;
 pub mod gate;
 pub(crate) mod meeting_join;
+pub(crate) mod panel_handshake;
 pub mod rewrite;
 pub mod routes;
 pub mod store;

@@ -388,6 +388,12 @@ fn take_pi_install_error() -> Option<String> {
     PI_INSTALL_ERROR.lock().ok().and_then(|mut g| g.take())
 }
 
+/// LOCAL FORK: the start of a line for the log, cut where a character ends. Cutting at a
+/// fixed byte panics inside "é", and then nobody reads the assistant's errors any more.
+fn stderr_preview(line: &str) -> &str {
+    &line[..line.floor_char_boundary(500)]
+}
+
 /// Trim bun stderr to the last ~800 bytes for inclusion in a UI toast.
 /// The full output stays in the log file.
 fn truncate_stderr(stderr: &str) -> String {
@@ -4302,7 +4308,7 @@ pub async fn pi_start_inner(
                     }
                 } else {
                     // Not JSON — log as warn so Pi startup errors are visible
-                    warn!("Pi stderr: {}", &line[..line.len().min(500)]);
+                    warn!("Pi stderr: {}", stderr_preview(&line));
                 }
                 let _ = app_handle.emit("pi_log", &line);
             }
@@ -6281,6 +6287,13 @@ mod tests {
 
     const REPLAYED_HISTORY: &str =
         "<conversation_history>\nuser: hello\nassistant: hi\n</conversation_history>\n\nwhat next?";
+
+    #[test]
+    fn a_long_error_line_is_cut_where_a_character_ends() {
+        let line = format!("{}é and more", "x".repeat(499));
+        assert_eq!(super::stderr_preview(&line), "x".repeat(499));
+        assert_eq!(super::stderr_preview("short"), "short");
+    }
 
     #[test]
     fn managed_pi_installs_disable_dependency_lifecycle_scripts() {

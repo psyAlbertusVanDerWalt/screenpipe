@@ -41,11 +41,143 @@ pub fn install() {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    match crate::run_record::open_log() {
+        Ok(log) => crash_line::install(log),
+        Err(error) => eprintln!("screenpipe: crashes will not be recorded: {error}"),
+    }
+
     // Harvesting touches disk only; it is diagnostic cleanup and never a
     // reason to delay app startup.
     let _ = std::thread::Builder::new()
         .name("screenpipe-wer-dump-harvest".to_string())
         .spawn(harvest_dumps);
+}
+
+/// LOCAL FORK: one line about a crash, written by the crashing process itself.
+///
+/// The dump above depends on Windows' error reporting. When that is broken, a crash
+/// leaves no trace at all, and the app is simply gone. Fail-fast exceptions skip this
+/// handler too.
+#[cfg(target_arch = "x86_64")]
+mod crash_line {
+    use crate::freeze_recorder::thread_stack::{walk, Registers};
+    use std::fs::File;
+    use std::io::{Cursor, Write};
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::Diagnostics::Debug::{
+        RtlPcToFileHeader, SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
+        LPTOP_LEVEL_EXCEPTION_FILTER,
+    };
+    use windows::Win32::System::ProcessStatus::K32GetModuleBaseNameW;
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
+
+    static LOG: OnceLock<File> = OnceLock::new();
+    static PREVIOUS: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
+
+    pub fn install(log: File) {
+        if LOG.set(log).is_ok() {
+            let _ = PREVIOUS.set(unsafe { SetUnhandledExceptionFilter(Some(record)) });
+        }
+    }
+
+    /// Runs inside the crash, where memory and locks can be in any state. It therefore
+    /// uses only its own stack and one write to a file that is already open.
+    unsafe extern "system" fn record(crash: *const EXCEPTION_POINTERS) -> i32 {
+        let mut line = [0u8; 1024];
+        let mut line = Cursor::new(&mut line[..]);
+        let now = GetLocalTime();
+        let _ = write!(
+            line,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02} crashed: code {:#x} in",
+            now.wYear,
+            now.wMonth,
+            now.wDay,
+            now.wHour,
+            now.wMinute,
+            now.wSecond,
+            (*(*crash).ExceptionRecord).ExceptionCode.0
+        );
+        let mut registers = Registers(*(*crash).ContextRecord);
+        let registers = &mut registers.0;
+        if registers.Rip == 0 {
+            // A call to nowhere: its return address says who made it.
+            registers.Rip = *(registers.Rsp as *const u64);
+            registers.Rsp += 8;
+        }
+        let (mut bottom, mut top) = (0, 0);
+        GetCurrentThreadStackLimits(&mut bottom, &mut top);
+        let mut frames = [0; 16];
+        let found = walk(registers, bottom as u64..top as u64, &mut frames);
+        for address in &frames[..found] {
+            let mut module = std::ptr::null_mut();
+            RtlPcToFileHeader(*address as *const _, &mut module);
+            let mut name = [0u16; 64];
+            let length = match module.is_null() {
+                true => 0,
+                false => K32GetModuleBaseNameW(GetCurrentProcess(), HMODULE(module), &mut name),
+            };
+            let _ = write!(line, " ");
+            for letter in char::decode_utf16(name[..length as usize].iter().copied()) {
+                let _ = write!(line, "{}", letter.unwrap_or('?'));
+            }
+            let _ = write!(line, "+{:#x}", address - module as u64);
+        }
+        let _ = writeln!(line);
+        let length = line.position() as usize;
+        if let Some(mut log) = LOG.get() {
+            let _ = log.write(&line.into_inner()[..length]);
+        }
+        match PREVIOUS.get() {
+            Some(Some(previous)) => previous(crash),
+            // Go on to Windows' own error reporting.
+            _ => 0,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        const LOG_PATH: &str = "SCREENPIPE_TEST_CRASH_LOG";
+
+        /// Runs in a process of its own, started by the test below.
+        #[test]
+        fn crashing_child() {
+            use windows::Win32::System::Diagnostics::Debug::{
+                SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
+            };
+            let Some(path) = std::env::var_os(LOG_PATH) else {
+                return;
+            };
+            super::install(std::fs::File::create(path).unwrap());
+            unsafe {
+                SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+                std::ptr::read_volatile(std::hint::black_box(16 as *const u8));
+            }
+        }
+
+        #[test]
+        fn a_crash_leaves_a_line_that_says_where() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("log");
+            let test = concat!(module_path!(), "::crashing_child");
+            let test = test.split_once("::").unwrap().1;
+            let program = std::env::current_exe().unwrap();
+            let output = std::process::Command::new(&program)
+                .args(["--exact", test])
+                .env(LOG_PATH, &path)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0xc0000005_u32 as i32));
+
+            let line = std::fs::read_to_string(&path).unwrap();
+            let program = program.file_name().unwrap().to_string_lossy();
+            assert!(line.contains(" crashed: code 0xc0000005 in "), "{line}");
+            assert!(line.contains(&format!(" {program}+0x")), "{line}");
+            assert!(line.ends_with('\n'), "{line}");
+        }
+    }
 }
 
 /// WerFault.exe only loads helper modules that are both listed under the
