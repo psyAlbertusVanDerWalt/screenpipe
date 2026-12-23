@@ -10,7 +10,7 @@ use std::env;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::{CpuExt, System, SystemExt};
 use tracing::debug;
@@ -180,14 +180,16 @@ struct HardwareInfo {
     cpu_brand: String,
     cpu_arch: String,
     cpu_count: usize,
-    gpu_names: Vec<String>,
+    /// LOCAL FORK: empty until the search has an answer. On Windows it runs PowerShell for
+    /// 2 to 5 seconds, and the start of the server and of recording waited for it.
+    gpu_names: Arc<OnceLock<Vec<String>>>,
     os_name: String,
     os_version: String,
     kernel_version: String,
 }
 
 impl HardwareInfo {
-    fn collect() -> Self {
+    fn collect(detect_gpus: impl FnOnce() -> Vec<String> + Send + 'static) -> Self {
         let mut sys = System::new();
         sys.refresh_cpu();
 
@@ -210,7 +212,13 @@ impl HardwareInfo {
         let os_version = sys.os_version().unwrap_or_default();
         let kernel_version = sys.kernel_version().unwrap_or_default();
 
-        let gpu_names = detect_gpus();
+        let gpu_names = Arc::new(OnceLock::new());
+        let found = gpu_names.clone();
+        std::thread::spawn(move || {
+            let names = detect_gpus();
+            debug!("host: gpus={names:?}");
+            let _ = found.set(names);
+        });
 
         Self {
             cpu_brand,
@@ -221,6 +229,10 @@ impl HardwareInfo {
             os_version,
             kernel_version,
         }
+    }
+
+    fn gpu_names(&self) -> &[String] {
+        self.gpu_names.get().map_or(&[], Vec::as_slice)
     }
 }
 
@@ -438,16 +450,15 @@ impl ResourceTelemetryReporter {
         let distinct_id = TelemetryContext::distinct_id();
 
         // Collect host info once (OS, CPU, GPU names) — never panics
-        let hw_info = HardwareInfo::collect();
+        let hw_info = HardwareInfo::collect(detect_gpus);
         debug!(
-            "host: os={:?} {:?} kernel={:?} cpu={:?} arch={} cores={} gpus={:?}",
+            "host: os={:?} {:?} kernel={:?} cpu={:?} arch={} cores={}",
             hw_info.os_name,
             hw_info.os_version,
             hw_info.kernel_version,
             hw_info.cpu_brand,
             hw_info.cpu_arch,
-            hw_info.cpu_count,
-            hw_info.gpu_names
+            hw_info.cpu_count
         );
 
         Arc::new(Self {
@@ -621,8 +632,11 @@ impl ResourceTelemetryReporter {
         properties.insert("cpu_count".to_string(), json!(self.hw_info.cpu_count));
         properties.insert("cpu_brand".to_string(), json!(&self.hw_info.cpu_brand));
         properties.insert("cpu_arch".to_string(), json!(&self.hw_info.cpu_arch));
-        properties.insert("gpu_count".to_string(), json!(self.hw_info.gpu_names.len()));
-        properties.insert("gpu_names".to_string(), json!(&self.hw_info.gpu_names));
+        properties.insert(
+            "gpu_count".to_string(),
+            json!(self.hw_info.gpu_names().len()),
+        );
+        properties.insert("gpu_names".to_string(), json!(self.hw_info.gpu_names()));
         properties.insert("release".to_string(), json!(env!("CARGO_PKG_VERSION")));
         // Memory-trend fit from the leak sentinel — lets PostHog chart fleet
         // leak-slope per release (p90 of mem_slope_mb_per_h regressing =
@@ -898,9 +912,28 @@ impl ResourceTelemetryReporter {
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_memory_trend, insert_process_breakdown_properties, LEAK_WARMUP_SECS};
+    use super::{
+        analyze_memory_trend, insert_process_breakdown_properties, HardwareInfo, LEAK_WARMUP_SECS,
+    };
     use screenpipe_resource::{ProcessBreakdown, ProcessGroupUsage};
     use serde_json::Map;
+
+    #[test]
+    fn the_start_does_not_wait_for_the_graphics_card() {
+        let (answer, search) = std::sync::mpsc::channel();
+        let info = HardwareInfo::collect(move || {
+            search
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_default()
+        });
+        assert!(info.gpu_names().is_empty());
+        answer.send(vec!["a card".to_string()]).unwrap();
+        let since = std::time::Instant::now();
+        while info.gpu_names().is_empty() && since.elapsed().as_secs() < 10 {
+            std::thread::yield_now();
+        }
+        assert_eq!(info.gpu_names(), ["a card"]);
+    }
 
     /// (runtime_secs, mem_gb) samples at 30s cadence starting after warmup.
     fn samples_over(hours: f64, mem_at: impl Fn(f64) -> f64) -> Vec<(f64, f64)> {

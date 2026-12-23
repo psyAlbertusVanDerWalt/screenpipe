@@ -17,9 +17,10 @@ use crate::crypto;
 use crate::telemetry::ReportSecretStoreSqliteIntegrity;
 use screenpipe_sqlite_coordinator::{
     admit_verified_sqlite_generation, begin_sqlite_verification, inspect_database_health,
-    latch_sqlite_error, prepare_sqlite_quarantine_reserve, quarantine_verified_sqlite_generation,
-    registered_sqlite_hard_fault, sqlite_confirmed_corruption_exists, sqlite_write_lock,
-    verify_sqlite_runtime, DatabaseHealthError,
+    latch_sqlite_error, note_writer, prepare_sqlite_quarantine_reserve,
+    quarantine_verified_sqlite_generation, registered_sqlite_hard_fault,
+    sqlite_confirmed_corruption_exists, sqlite_write_lock, verify_sqlite_runtime,
+    DatabaseHealthError, WriterNote,
 };
 
 pub const SECRETS_DATABASE_FILENAME: &str = "secrets.sqlite";
@@ -846,12 +847,14 @@ async fn write_lock_for_pool(pool: &SqlitePool) -> Result<Option<Arc<Semaphore>>
 
 async fn acquire_write_permit(
     write_lock: &Option<Arc<Semaphore>>,
-) -> Result<Option<OwnedSemaphorePermit>> {
+) -> Result<Option<(WriterNote, OwnedSemaphorePermit)>> {
     match write_lock {
         Some(write_lock) => {
-            Ok(Some(Arc::clone(write_lock).acquire_owned().await.map_err(
-                |_| anyhow::anyhow!("SQLite write coordinator closed"),
-            )?))
+            let permit = Arc::clone(write_lock)
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("SQLite write coordinator closed"))?;
+            Ok(Some((note_writer(write_lock), permit)))
         }
         None => Ok(None),
     }

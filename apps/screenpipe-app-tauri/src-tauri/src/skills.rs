@@ -1500,7 +1500,7 @@ pub async fn fetch_skills_registry() -> Result<Vec<RegistrySkill>, String> {
 fn validate_repo(repo: &str) -> Result<(), String> {
     let parts: Vec<&str> = repo.split('/').collect();
     let ok = |s: &str| {
-        !s.is_empty()
+        !matches!(s, "" | "." | "..")
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };

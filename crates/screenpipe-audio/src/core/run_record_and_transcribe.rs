@@ -466,7 +466,7 @@ pub async fn run_record_and_transcribe(
                 };
                 match received {
                     Some(chunk) => {
-                        source_buffer.push(chunk);
+                        source_buffer.push_from_queue(chunk, receiver.len());
                         let drained = source_buffer.drain_all();
                         if let Some(tap) = live_audio_tap.as_ref() {
                             if tap.is_active() && !drained.is_empty() {

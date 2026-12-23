@@ -362,6 +362,7 @@ export default function NotificationPanelPage() {
 
   // Listen for notification payloads from Rust
   useEffect(() => {
+    let mounted = true;
     const unlisten = listen<string>("notification-panel-update", (event) => {
       try {
         const data: NotificationPayload = JSON.parse(event.payload);
@@ -399,8 +400,13 @@ export default function NotificationPanelPage() {
         console.error("failed to parse notification payload:", e);
       }
     });
+    // LOCAL FORK: Rust holds notifications back until this page can show them.
+    unlisten
+      .then(() => (mounted ? emit("notification-panel-ready") : undefined))
+      .catch((e) => console.error("notification panel is not ready:", e));
 
     return () => {
+      mounted = false;
       unlisten.then((fn) => fn());
     };
   }, []);

@@ -121,6 +121,9 @@ mod port_conflict;
 #[cfg(target_os = "windows")]
 mod single_instance_gate;
 mod process_exit;
+mod run_record;
+mod freeze_recorder;
+mod stop_steps;
 mod provider_automations;
 mod recording;
 mod remote_support_logs;
@@ -585,16 +588,13 @@ async fn main() {
             }
         }
     } else {
-        match windows_enterprise_takeover::enterprise_is_present(focus_port, api_port).await {
-            Ok(true) => {
-                eprintln!("screenpipe: Enterprise is running; Consumer startup is blocked.");
-                std::process::exit(0);
-            }
-            Ok(false) => {}
-            Err(error) => {
-                eprintln!("screenpipe: Enterprise presence check failed: {error}");
-                std::process::exit(1);
-            }
+        // LOCAL FORK: a failed check does not end the start.
+        if single_instance_gate::is_blocked_by_other_edition(
+            windows_enterprise_takeover::enterprise_is_present(focus_port, api_port).await,
+        ) {
+            eprintln!("screenpipe: Enterprise is running; Consumer startup is blocked.");
+            run_record::note_before_start("start given up", "the Enterprise edition is running");
+            std::process::exit(0);
         }
         None
     };
@@ -612,6 +612,9 @@ async fn main() {
     // desync the WAL-index into "database disk image is malformed" (code 11).
     // Shared single source of truth with the CLI; see engine `fd_limit` module.
     screenpipe_engine::fd_limit::set_fd_limit();
+
+    // LOCAL FORK: before anything is started that would inherit a low priority.
+    let priority_raised = screenpipe_engine::process_priority::restore_interactive_priority();
 
     let _ = fix_path_env::fix();
 
@@ -758,26 +761,52 @@ async fn main() {
             std::process::exit(0);
         }
 
+        #[cfg(target_os = "windows")]
+        let hung = !owns_gate
+            && matches!(&focus_response, Some(answer)
+                if single_instance_gate::is_hung(answer.as_ref().ok().map(|a| a.status().as_u16())));
+
         if !windows_enterprise {
             if let Some(Ok(resp)) = focus_response {
                 if resp.status().is_success() {
                     eprintln!("screenpipe: another instance is already running — focused existing window, exiting.");
+                    run_record::note_before_start("start given up", "another instance runs and was asked for its window");
                     std::process::exit(0);
                 }
                 if resp.status() == reqwest::StatusCode::CONFLICT {
                     // Preserve the healthy instance after an explicit
                     // cross-install rejection from Screenpipe's control endpoint.
                     crate::port_conflict::mark_healthy_control_server_present();
+                    run_record::note_before_start("another installation runs", "it keeps the ports");
                     break;
                 }
             }
         }
 
         if owns_gate || std::time::Instant::now() >= gate_deadline {
+            // Stop it here. The single-instance plugin below asks its window, without a
+            // time limit, so this start would hang as well.
+            #[cfg(target_os = "windows")]
+            if hung {
+                if !single_instance_gate::may_replace(&args) {
+                    run_record::note_before_start("start given up", "it was automatic, and the instance that runs does not answer");
+                    std::process::exit(0);
+                }
+                crate::port_conflict::replace_hung_instance(focus_port).await;
+            }
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
+    }
+
+    // LOCAL FORK: while another instance has the data folder, the record is about that one.
+    #[cfg(target_os = "windows")]
+    let alone = windows_enterprise || single_instance_gate::claim();
+    #[cfg(not(target_os = "windows"))]
+    let alone = true;
+    if alone {
+        run_record::start();
     }
 
     // Register the WER helper DLL that writes a local minidump for fail-fast
@@ -960,6 +989,9 @@ async fn main() {
         }
 
         let thread_name = crate::process_exit::panic_thread_label();
+        // LOCAL FORK: without the message, which may quote private text. The full report
+        // below is replaced by the next one.
+        run_record::note("panic", &format!("thread '{thread_name}' at {location}"));
 
         // Force-capture a backtrace before abort() kills us
         let backtrace = std::backtrace::Backtrace::force_capture();
@@ -1314,6 +1346,7 @@ async fn main() {
         .invoke_handler(tauri_helper::tauri_collect_commands!())
         .setup(move |app| {
             app_panic::mark_setup_started();
+            freeze_recorder::start(app.handle().clone());
             // Capture before setup does any other work: this callback runs
             // synchronously inside applicationDidFinishLaunching, while the
             // kAEOpenApplication event (including Apple's `lgit` login-item
@@ -1443,7 +1476,7 @@ async fn main() {
                             });
                         }
                         "quit_app" => {
-                            process_exit::confirm_and_request_app_quit(app_handle.clone());
+                            process_exit::confirm_and_request_app_quit(app_handle.clone(), "app menu");
                         }
                         "close_window" => {
                             let app = app_handle.clone();
@@ -1509,6 +1542,10 @@ async fn main() {
                     .init();
             } else {
                 registry.init();
+            }
+
+            if priority_raised {
+                info!("started with low priority, as by the Task Scheduler; raised to normal");
             }
 
             // Repeat the pre-logging compatibility-mode eprintln! now that the
@@ -2270,7 +2307,7 @@ async fn main() {
                                     }
                                     crate::db_relaunch::note_respawn_failure(&app_for_db_wedge, &e).await;
                                     if crate::port_conflict::is_error(&e, config.port) {
-                                        crate::port_conflict::show_reclaim_failed(&app_for_server, config.port);
+                                        crate::port_conflict::show_reclaim_failed(&app_for_server, config.port, &e);
                                     }
                                     is_starting_clone.store(false, std::sync::atomic::Ordering::SeqCst);
                                     return;
@@ -2722,6 +2759,9 @@ async fn main() {
 
                 tauri::RunEvent::Exit => {
                     info!("App exiting — running cleanup");
+                    if !process_exit::QUIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+                        run_record::note("event loop ended", process_exit::unrequested_end());
+                    }
 
                     // Best-effort analytics; do not block _exit on network.
                     let app_handle_v2 = app_handle.app_handle().clone();

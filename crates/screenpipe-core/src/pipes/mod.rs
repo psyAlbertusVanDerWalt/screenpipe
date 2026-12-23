@@ -1148,7 +1148,10 @@ fn cleanup_orphaned_pid_files(pipes_dir: &Path) {
                 remove_pid_file(pipes_dir, &pipe_name);
                 continue;
             }
-            if is_process_alive(pid) {
+            // LOCAL FORK: on Windows a pipe cannot outlive the app, because it runs in a job
+            // that ends with it (`KillOnDropJob`). A process with this number is therefore
+            // another program by now, and must not be killed.
+            if !cfg!(windows) && is_process_alive(pid) {
                 info!(
                     "startup: killing orphaned pipe '{}' process {}",
                     pipe_name, pid
@@ -11940,6 +11943,27 @@ mod tests {
 
         let status = pm.stop_pipe("done").await.unwrap();
         assert_eq!(status, PipeStopStatus::NotRunning);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_old_process_number_does_not_end_another_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("digest")).unwrap();
+        let mut stranger = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        write_pid_file(tmp.path(), "digest", stranger.id());
+
+        cleanup_orphaned_pid_files(tmp.path());
+
+        let survived = stranger.try_wait().unwrap().is_none();
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+        assert!(survived);
+        assert_eq!(read_pid_file(tmp.path(), "digest"), None);
     }
 
     #[test]

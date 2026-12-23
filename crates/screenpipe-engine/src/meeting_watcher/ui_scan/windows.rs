@@ -74,7 +74,7 @@ pub(crate) fn windows_get_process_name(pid: i32) -> Option<String> {
 pub(crate) fn windows_enumerate_window_titles() -> Vec<(i32, String)> {
     use ::windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use ::windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
     };
     use std::sync::Mutex;
 
@@ -89,10 +89,8 @@ pub(crate) fn windows_enumerate_window_titles() -> Vec<(i32, String)> {
         let results = &*(lparam.0 as *const Mutex<Vec<(i32, String)>>);
 
         if IsWindowVisible(hwnd).as_bool() {
-            let mut text = [0u16; 512];
-            let len = GetWindowTextW(hwnd, &mut text);
-            if len > 0 {
-                let title = String::from_utf16_lossy(&text[..len as usize]);
+            let title = screenpipe_a11y::platform::windows::window_title(hwnd);
+            if !title.is_empty() {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if let Ok(mut r) = results.lock() {
@@ -701,6 +699,43 @@ mod windows_live_tests {
     // `use super::*` already re-exports the shared helpers this test needs.
     #[allow(unused_imports)]
     use crate::meeting_watcher::shared::*;
+
+    #[test]
+    fn a_blocked_window_of_our_own_does_not_block_the_scan() {
+        use ::windows::core::w;
+        use ::windows::Win32::UI::WindowsAndMessaging::*;
+        let (opened, open) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        // Like the hidden window of the UI thread: visible, without a size, and here its
+        // thread does not handle messages.
+        let ui_thread = std::thread::spawn(move || unsafe {
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("screenpipe test"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            opened.send(()).unwrap();
+            let _ = blocked.recv();
+            let _ = DestroyWindow(window);
+        });
+        open.recv().unwrap();
+        let (done, scan) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(windows_enumerate_window_titles()));
+        let titles = scan.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        ui_thread.join().unwrap();
+        assert!(titles.is_ok(), "the scan waits for our own UI thread");
+    }
 
     /// Run with: cargo test -p screenpipe-engine --no-default-features --lib -- windows_live_tests::test_live_zoom_detection --nocapture --ignored
     #[test]

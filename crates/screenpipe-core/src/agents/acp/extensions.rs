@@ -344,11 +344,15 @@ fn portable_child_env() -> Vec<(String, String)> {
 }
 
 fn portable_env_name_allowed(name: &str) -> bool {
+    // LOCAL FORK: Windows ignores the case and writes "Path" and "SystemRoot". Without the
+    // second one Bun crashes at its start and says nothing.
+    let upper = name.to_ascii_uppercase();
     matches!(
-        name,
+        if cfg!(windows) { upper.as_str() } else { name },
         "HOME"
             | "USERPROFILE"
             | "PATH"
+            | "SYSTEMROOT"
             | "SHELL"
             | "TMPDIR"
             | "TEMP"
@@ -557,6 +561,19 @@ mod tests {
         assert!(!portable_env_name_allowed("ANTHROPIC_API_KEY"));
         assert!(!portable_env_name_allowed("NODE_OPTIONS"));
         assert!(!portable_env_name_allowed("BUN_CONFIG_PRELOAD"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_server_gets_the_windows_folder_and_the_search_path() {
+        let env = portable_child_env();
+        for needed in ["SystemRoot", "Path"] {
+            assert!(
+                env.iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(needed)),
+                "{needed}"
+            );
+        }
     }
 
     #[test]

@@ -104,6 +104,13 @@ impl SourceBuffer {
     /// detected, silence samples are prepended before the real audio. This converts
     /// Bluetooth packet-drop crackle into clean silence that Whisper's VAD filters out.
     pub fn push(&mut self, samples: Vec<f32>) {
+        self.push_from_queue(samples, 0)
+    }
+
+    /// LOCAL FORK: `waiting` is the number of chunks still queued behind this one. When a
+    /// busy PC runs the recorder late, it finds them all at once. The time that passed is
+    /// in those chunks and not missing, so silence would be put into real speech.
+    pub fn push_from_queue(&mut self, samples: Vec<f32>, waiting: usize) {
         if samples.is_empty() {
             return;
         }
@@ -122,7 +129,8 @@ impl SourceBuffer {
         if let (Some(last_time), Some(expected_ms)) =
             (self.last_chunk_time, self.expected_chunk_duration_ms)
         {
-            let elapsed_ms = last_time.elapsed().as_secs_f64() * 1000.0;
+            let elapsed_ms =
+                last_time.elapsed().as_secs_f64() * 1000.0 - waiting as f64 * expected_ms;
             let mult = if self.device_kind.is_bluetooth() {
                 GAP_THRESHOLD_MULTIPLIER_BLUETOOTH
             } else {
@@ -252,6 +260,22 @@ mod tests {
             "expected silence + real chunk, got {}",
             out.len()
         );
+    }
+
+    #[test]
+    fn a_late_recorder_does_not_cut_silence_into_waiting_speech() {
+        let mut buf = SourceBuffer::new("Microphone Array", 16_000);
+        let chunk = || make_chunk(160); // 10 ms
+        buf.push(chunk());
+        let late = Duration::from_millis(1_700);
+        buf.last_chunk_time = Some(Instant::now() - late);
+        buf.push_from_queue(chunk(), 170);
+        assert_eq!(buf.silence_inserted_samples, 0);
+
+        // Sound that never arrived is still filled in, even with a few chunks waiting.
+        buf.last_chunk_time = Some(Instant::now() - late);
+        buf.push_from_queue(chunk(), 3);
+        assert_eq!(buf.silence_inserted_samples, 8_000);
     }
 
     #[test]

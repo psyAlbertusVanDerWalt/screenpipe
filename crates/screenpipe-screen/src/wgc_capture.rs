@@ -399,7 +399,10 @@ const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// `Mutex::lock` that gives up instead of queueing forever behind a hung driver
 /// call. Recovers a poisoned mutex, like the other locks in this file.
-fn lock_with_timeout<T>(mutex: &Mutex<T>, timeout: Duration) -> Option<MutexGuard<'_, T>> {
+pub(crate) fn lock_with_timeout<T>(
+    mutex: &Mutex<T>,
+    timeout: Duration,
+) -> Option<MutexGuard<'_, T>> {
     let deadline = Instant::now() + timeout;
     loop {
         match mutex.try_lock() {
@@ -943,6 +946,23 @@ impl PersistentCapture {
         })
     }
 
+    /// LOCAL FORK: gives the slot up for `pause`, so that a new frame can be stored.
+    ///
+    /// Waiting on the condition variable has a time limit, but taking the slot back after
+    /// it has none. A frame handler that hangs in the driver kept the reader for ever, and
+    /// the reader keeps the monitor's session lock.
+    fn let_a_frame_in<'a>(
+        slot: MutexGuard<'_, LatestFrame>,
+        latest: &'a Mutex<LatestFrame>,
+        closed: &AtomicBool,
+        pause: Duration,
+        stuck_after: Duration,
+    ) -> Result<MutexGuard<'a, LatestFrame>> {
+        drop(slot);
+        std::thread::sleep(pause);
+        Self::lock_latest(latest, closed, stuck_after)
+    }
+
     /// Keep only the latest GPU texture — no CPU readback, no allocation beyond the
     /// one-time "latest" texture creation. Returns whether a new frame was stored
     /// (false for stale-generation frames and pool-recreate transitions).
@@ -1426,11 +1446,8 @@ impl PersistentCapture {
                 }
                 return Err(anyhow!("no frame received within {:?}", timeout));
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let (next_slot, _wait_result) = frame_ready
-                .wait_timeout(slot, remaining)
-                .map_err(|e| anyhow!("frame mutex poisoned while waiting: {}", e))?;
-            slot = next_slot;
+            let pause = LOCK_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+            slot = Self::let_a_frame_in(slot, frame_lock, &self.closed, pause, STUCK_LOCK_TIMEOUT)?;
         }
 
         let texture = slot.texture.take().expect("checked Some above");
@@ -1706,6 +1723,37 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(release);
         assert!(run_bounded("quick", Duration::from_secs(5), || {}));
+    }
+
+    #[test]
+    fn a_reader_does_not_wait_for_ever_behind_a_hung_frame_handler() {
+        let latest = Arc::new(Mutex::new(LatestFrame {
+            texture: None,
+            reusable: Vec::new(),
+            width: 0,
+            height: 0,
+            system_relative_time: 0,
+            sequence: 0,
+            captured_at: chrono::Utc::now(),
+            pool_size: (0, 0),
+            shader_source: false,
+            demand: CopyDemand::default(),
+        }));
+        let closed = AtomicBool::new(false);
+        let slot = latest.lock().unwrap();
+        let handler_slot = latest.clone();
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        // Takes the slot as soon as the reader gives it up, and keeps it far too long.
+        let handler = std::thread::spawn(move || {
+            let _slot = handler_slot.lock().unwrap();
+            let _ = hang.recv_timeout(Duration::from_secs(20));
+        });
+        let (pause, limit) = (Duration::from_secs(2), Duration::from_millis(100));
+        let slot = PersistentCapture::let_a_frame_in(slot, &latest, &closed, pause, limit);
+        assert!(slot.is_err());
+        assert!(closed.load(Ordering::Acquire), "its session is replaced");
+        drop(release);
+        handler.join().unwrap();
     }
 
     #[test]

@@ -133,6 +133,17 @@ pub async fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     }
 }
 
+/// Whether a failed bind means "something else has this port", for callers that wait
+/// for the port or tell the user about it.
+///
+/// Windows answers `WSAEACCES` ("access forbidden by its access permissions") instead
+/// of "address in use" when the owner did not allow address reuse, which is the
+/// default for most programs, and when Windows itself reserved the port.
+pub fn is_port_unavailable(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 // Re-export types from route modules for backward compatibility
 pub use crate::routes::content::{ContentItem, PaginatedResponse};
 pub use crate::routes::health::{HealthCheckResponse, MonitorInfo};

@@ -8,6 +8,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { emit, listen } from "@tauri-apps/api/event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import NotificationPanelPage from "./page";
 
@@ -82,6 +83,18 @@ afterEach(() => {
 });
 
 describe("compact notification panel", () => {
+  it("asks for its notification once it can show it, and not before", async () => {
+    let startListening = (_unlisten: () => void) => {};
+    vi.mocked(listen).mockImplementationOnce(
+      () => new Promise((resolve) => (startListening = resolve)),
+    );
+    render(<NotificationPanelPage />);
+    await act(async () => {});
+    expect(emit).not.toHaveBeenCalled();
+    await act(async () => startListening(() => {}));
+    expect(emit).toHaveBeenCalledWith("notification-panel-ready");
+  });
+
   it("keeps a single dismissal and reveals utilities and feedback only on request", async () => {
     render(<NotificationPanelPage />);
     await deliver();

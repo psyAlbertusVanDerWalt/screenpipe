@@ -386,6 +386,11 @@ impl FocusAwareController {
 
     // ── Test helpers ──────────────────────────────────────────────────
     #[cfg(test)]
+    pub(crate) fn is_shut_down_for_test(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_focus_for_test(&self, id: u32) {
         self.apply_focus(MonitorIdentity::runtime_id(id));
     }

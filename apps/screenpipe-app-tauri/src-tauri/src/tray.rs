@@ -1406,6 +1406,7 @@ fn recreate_tray_on_main_thread(app: &AppHandle) {
         match builder.build(app) {
             Ok(new_tray) => {
                 debug!("recreate_tray: build succeeded, setting menu");
+                *LAST_TOOLTIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 // Setup menu
                 let data = prefetch_tray_menu_data(app);
                 if let Ok(menu) = create_dynamic_menu(
@@ -2437,7 +2438,7 @@ fn handle_menu_event(app_handle: &AppHandle, event: tauri::menu::MenuEvent) {
         }
         "quit" => {
             debug!("Quit requested");
-            process_exit::confirm_and_request_app_quit(app_handle.clone());
+            process_exit::confirm_and_request_app_quit(app_handle.clone(), "tray menu");
         }
         _ => debug!("Unhandled menu event: {:?}", event.id()),
     }
@@ -2457,6 +2458,19 @@ fn replace_menu_state_if_changed(last_state: &mut MenuState, new_state: MenuStat
 
 fn menu_state_needs_update(last_state: &MenuState, new_state: &MenuState) -> bool {
     last_state != new_state
+}
+
+/// LOCAL FORK: the text the tray icon has. Windows passes a new one on to Explorer, and the
+/// UI thread waits up to 7 seconds for a hanging Explorer. That was risked every 5 seconds
+/// for a text that hardly ever changes.
+static LAST_TOOLTIP: Mutex<Option<String>> = Mutex::new(None);
+
+/// `set` says whether it worked. If not, the next call tries again.
+fn update_tooltip(last: &Mutex<Option<String>>, tooltip: &str, set: impl FnOnce(&str) -> bool) {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() != Some(tooltip) {
+        *last = set(tooltip).then(|| tooltip.to_string());
+    }
 }
 
 async fn update_menu_if_needed(
@@ -2510,9 +2524,11 @@ async fn update_menu_if_needed(
     };
     let app_for_tooltip = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(tray) = app_for_tooltip.tray_by_id("screenpipe_main") {
-            let _ = tray.set_tooltip(Some(&tooltip));
-        }
+        update_tooltip(&LAST_TOOLTIP, &tooltip, |tooltip| {
+            app_for_tooltip
+                .tray_by_id("screenpipe_main")
+                .is_some_and(|tray| tray.set_tooltip(Some(tooltip)).is_ok())
+        });
     });
 
     // Keep the visible HD timer current without replacing the native menu.
@@ -2628,9 +2644,10 @@ pub fn setup_tray_menu_updater(app: AppHandle, update_item: Option<&tauri::menu:
                 _ = interval.tick() => {},
                 _ = MENU_REFRESH_REQUESTED.notified() => {},
             }
+            // LOCAL FORK: this used to end the loop. A restart that fails takes the quit back,
+            // and the menu then stayed as it was.
             if QUIT_REQUESTED.load(Ordering::SeqCst) {
-                info!("Tray menu updater received quit request, shutting down.");
-                break;
+                continue;
             }
             if let Err(e) = update_menu_if_needed(&app, update_item.as_ref()).await {
                 let msg = format!("{:#}", e);
@@ -2656,6 +2673,26 @@ fn to_accelerator(shortcut: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_only_gets_a_tooltip_that_changed() {
+        let last = Mutex::new(None);
+        let is_sent = |tooltip, works| {
+            let mut sent = false;
+            update_tooltip(&last, tooltip, |_| {
+                sent = true;
+                works
+            });
+            sent
+        };
+        assert!(is_sent("recording", true));
+        assert!(!is_sent("recording", true));
+        assert!(is_sent("paused", false), "Explorer did not take it");
+        assert!(is_sent("paused", true));
+        // A new icon has no text yet.
+        *last.lock().unwrap() = None;
+        assert!(is_sent("paused", true));
+    }
 
     #[test]
     fn stopped_capture_session_toggles_to_start() {

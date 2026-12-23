@@ -10,9 +10,7 @@ use axum::{
 };
 use oasgen::{oasgen, OaSchema};
 
-use screenpipe_audio::core::device::{
-    default_input_device, default_output_device, list_audio_devices,
-};
+use screenpipe_audio::core::device::{default_devices, list_audio_devices};
 use screenpipe_events::{send_event, AudioDeviceStatusChangedEvent};
 
 use serde::{Deserialize, Serialize};
@@ -44,14 +42,20 @@ pub(crate) struct AudioDeviceControlRequest {
 pub(crate) async fn api_list_audio_devices(
     State(_state): State<Arc<AppState>>,
 ) -> Result<JsonResponse<Vec<ListDeviceResponse>>, (StatusCode, JsonResponse<serde_json::Value>)> {
-    let default_input_device = default_input_device().map_err(|e| {
+    let (input, output) = default_devices().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            JsonResponse(json!({"error": format!("Failed to get default devices: {}", e)})),
+        )
+    })?;
+    let default_input_device = input.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             JsonResponse(json!({"error": format!("Failed to get default input device: {}", e)})),
         )
     })?;
 
-    let default_output_device = default_output_device().await.map_err(|e| {
+    let default_output_device = output.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             JsonResponse(json!({"error": format!("Failed to get default output device: {}", e)})),

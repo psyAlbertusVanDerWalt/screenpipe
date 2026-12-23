@@ -2080,7 +2080,7 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
         .await
         .map_err(|error| {
             screenpipe_core::health_diagnostics::startup_failure(
-                if error.kind() == std::io::ErrorKind::AddrInUse {
+                if screenpipe_engine::server::is_port_unavailable(&error) {
                     "port_in_use"
                 } else {
                     "unknown"

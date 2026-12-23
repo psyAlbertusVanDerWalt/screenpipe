@@ -567,9 +567,6 @@ impl VisionManager {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
 
-        // Shut down the focus controller.
-        self.focus_controller.shutdown();
-
         let mut status = self.status.write().await;
         *status = VisionManagerStatus::Stopped;
 
@@ -1116,7 +1113,12 @@ impl VisionManager {
         // channel; either path exits the actor cleanly.
         self.linker_stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.stop().await
+        let stopped = self.stop().await;
+        // LOCAL FORK: not in stop(). The watchdog, the schedule and protected content stop
+        // and start the same manager, and nothing starts the controller again: from then
+        // on every screen was captured at full rate.
+        self.focus_controller.shutdown();
+        stopped
     }
 }
 
@@ -1197,6 +1199,16 @@ mod tests {
 
         let enabled = make_vm_with_options(vec![], true).await;
         assert!(enabled.semantic_tx.is_some());
+    }
+
+    #[tokio::test]
+    async fn only_the_final_shutdown_stops_following_the_focus() {
+        let vm = make_vm_with_monitor_ids(vec![]).await;
+        *vm.status.write().await = VisionManagerStatus::Running;
+        vm.stop().await.unwrap();
+        assert!(!vm.focus_controller.is_shut_down_for_test());
+        vm.shutdown().await.unwrap();
+        assert!(vm.focus_controller.is_shut_down_for_test());
     }
 
     /// When the allowlist is stale but physical monitors exist, fall back to

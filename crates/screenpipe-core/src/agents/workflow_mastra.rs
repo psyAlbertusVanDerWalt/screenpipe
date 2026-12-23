@@ -118,6 +118,11 @@ impl WorkflowMastraExecutor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // LOCAL FORK: without it Bun crashes at its start and says nothing.
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
         #[cfg(unix)]
         command.process_group(0);
 
@@ -129,6 +134,11 @@ impl WorkflowMastraExecutor {
         let mut child = command
             .spawn()
             .context("Starting the local Mastra workflow runner")?;
+        // LOCAL FORK: like a Pi run. Without this the runner outlives an app that crashes,
+        // and the next start runs the same task beside it.
+        #[cfg(windows)]
+        let _job = pi::KillOnDropJob::assign(&child)
+            .inspect_err(|error| tracing::warn!(%error, "the workflow runner is in no job"));
         let pid = child.id().context("Mastra runner did not report a PID")?;
         if shared_pid
             .as_ref()
@@ -319,5 +329,65 @@ if (request.prompt === "wait") await Bun.sleep(30_000);
             assert_eq!(output.success, prompt == "finish");
             assert!(output.stdout.contains("test_ready"));
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the Bun runtime installed where Screenpipe can discover it"]
+    async fn nothing_that_the_runner_started_outlives_its_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("workflow-review");
+        std::fs::create_dir(&cwd).unwrap();
+        let runner = directory.path().join("fixture.ts");
+        std::fs::write(
+            &runner,
+            r#"
+await Bun.stdin.text();
+const child = Bun.spawn({ cmd: ["C:/Windows/System32/ping.exe", "-n", "60", "127.0.0.1"], stdio: ["ignore", "ignore", "ignore"], detached: true });
+child.unref();
+console.log(child.pid);
+"#,
+        )
+        .unwrap();
+        let executor = WorkflowMastraExecutor {
+            runner,
+            pi: Arc::new(pi::PiExecutor::new(None)),
+        };
+        let output = executor
+            .execute(
+                WorkflowPrompt {
+                    prompt: "finish",
+                    model: "fixture-model",
+                    provider: "ollama",
+                    provider_url: None,
+                    instructions: "",
+                    thinking_level: None,
+                },
+                None,
+                &cwd,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(output.success, "{}", output.stderr);
+        let started: u32 = output.stdout.trim().parse().unwrap();
+        let filter = format!("PID eq {started}");
+        let runs = || {
+            let list = std::process::Command::new("tasklist")
+                .args(["/NH", "/FI", &filter])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&list.stdout)
+                .to_lowercase()
+                .contains("ping.exe")
+        };
+        for _ in 0..50 {
+            if !runs() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{filter} is still there");
     }
 }

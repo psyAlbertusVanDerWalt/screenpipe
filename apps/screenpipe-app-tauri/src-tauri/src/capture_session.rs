@@ -33,6 +33,7 @@ use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
 use crate::server_core::ServerCore;
+use crate::stop_steps::step;
 
 /// Handle for a running capture session.
 ///
@@ -485,10 +486,17 @@ impl CaptureSession {
 
         if let Some(server) = server {
             // --- Speaker identification ---
-            let _speaker_id_handle = screenpipe_engine::start_speaker_identification(
+            let speaker_id = screenpipe_engine::start_speaker_identification(
                 server.db.clone(),
                 config.user_name.clone(),
             );
+            // LOCAL FORK: it never ends by itself, so each restart of the recording used to
+            // add another one that queries the same database.
+            let mut stopped = shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let _ = stopped.recv().await;
+                speaker_id.abort();
+            });
 
             // --- Snapshot compaction ---
             if config.disable_snapshot_compaction {
@@ -578,13 +586,14 @@ impl CaptureSession {
         // Join before allowing a replacement session to initialize the shared
         // schedule flag; an old monitor must never re-pause the new session.
         if let Some(schedule_task) = self.schedule_task.take() {
-            if let Err(error) = schedule_task.await {
+            if let Err(error) = step("schedule", schedule_task).await {
                 failures.push(format!("schedule_stop: {error}"));
             }
         }
 
         if let Some(mut audio_pause_task) = self.audio_pause_task.take() {
-            match tokio::time::timeout(Duration::from_secs(5), &mut audio_pause_task).await {
+            let ended = tokio::time::timeout(Duration::from_secs(5), &mut audio_pause_task);
+            match step("audio start", ended).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => failures.push(format!("audio_pause_stop: {error}")),
                 Err(_) => {
@@ -596,7 +605,8 @@ impl CaptureSession {
         }
 
         if let Some(mut meeting_watcher_task) = self.meeting_watcher_task.take() {
-            match tokio::time::timeout(Duration::from_secs(5), &mut meeting_watcher_task).await {
+            let ended = tokio::time::timeout(Duration::from_secs(5), &mut meeting_watcher_task);
+            match step("meeting watcher", ended).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => failures.push(format!("meeting_watcher_stop: {error}")),
                 Err(_) => {
@@ -610,7 +620,7 @@ impl CaptureSession {
 
         // Stop audio recording (but don't shutdown — keep the Arc valid for queries)
         if !self.audio_disabled {
-            if let Err(e) = self.audio_manager.stop().await {
+            if let Err(e) = step("audio", self.audio_manager.stop()).await {
                 warn!("Error stopping audio manager: {:?}", e);
                 failures.push(format!("audio_stop: {e}"));
             }
@@ -622,7 +632,8 @@ impl CaptureSession {
         // producing OS-level "stream output NOT found" frame drops.
         if let Some(mut vision_task) = self.vision_task.take() {
             info!("Waiting for VisionManager shutdown...");
-            match tokio::time::timeout(Duration::from_secs(10), &mut vision_task).await {
+            let ended = tokio::time::timeout(Duration::from_secs(10), &mut vision_task);
+            match step("screen capture", ended).await {
                 Ok(Ok(())) => info!("VisionManager shutdown finished cleanly"),
                 Ok(Err(e)) => failures.push(format!("vision_stop: {e}")),
                 Err(_) => {
@@ -645,7 +656,8 @@ impl CaptureSession {
         // Wait for UI recorder tasks to finish
         if let Some(ui_handle) = self.ui_recorder_handle.take() {
             info!("Waiting for UI recorder tasks to finish...");
-            match tokio::time::timeout(Duration::from_secs(5), ui_handle.join()).await {
+            let ended = tokio::time::timeout(Duration::from_secs(5), ui_handle.join());
+            match step("clicks and keys", ended).await {
                 Ok(()) => info!("UI recorder tasks finished cleanly"),
                 Err(_) => failures.push("ui_recorder_stop_timeout".into()),
             }

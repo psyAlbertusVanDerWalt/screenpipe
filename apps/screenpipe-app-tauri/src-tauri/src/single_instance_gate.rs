@@ -71,9 +71,50 @@ pub fn claim() -> bool {
     }
 }
 
+/// Whether the answer to a `/focus` request (`None`: no answer) comes from an instance
+/// that hangs. Any other answer, a refusal included, comes from a healthy one.
+pub fn is_hung(answer: Option<u16>) -> bool {
+    matches!(answer, None | Some(503))
+}
+
+/// Whether this start may end an instance that hangs. Only a person's start may: two starts
+/// at sign-in can meet while the first one is merely slow.
+pub fn may_replace<S: AsRef<str>>(args: &[S]) -> bool {
+    !crate::should_suppress_startup_handoff(args)
+}
+
+/// Whether another edition keeps this one from starting. The check also fails when
+/// Windows does not let it look at a process, which says nothing about other editions.
+/// Ending the start over that would leave the person without Screenpipe and without a
+/// message.
+pub fn is_blocked_by_other_edition(check: Result<bool, String>) -> bool {
+    check.unwrap_or_else(|error| {
+        eprintln!("screenpipe: Enterprise presence check failed: {error}; starting anyway");
+        false
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_instance_without_an_answer_is_replaced() {
+        assert!(is_hung(None));
+        assert!(is_hung(Some(503)));
+        for healthy in [200, 204, 400, 409, 500] {
+            assert!(!is_hung(Some(healthy)), "{healthy}");
+        }
+        assert!(may_replace(&["screenpipe-app.exe"]));
+        assert!(!may_replace(&["screenpipe-app.exe", "--autostart"]));
+    }
+
+    #[test]
+    fn a_failed_check_for_another_edition_does_not_end_the_start() {
+        assert!(is_blocked_by_other_edition(Ok(true)));
+        assert!(!is_blocked_by_other_edition(Ok(false)));
+        assert!(!is_blocked_by_other_edition(Err("netstat failed".into())));
+    }
 
     #[test]
     fn second_claim_fails_until_the_first_owner_is_gone() {

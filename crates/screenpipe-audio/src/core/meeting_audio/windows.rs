@@ -148,7 +148,9 @@ unsafe fn endpoint_friendly_name(device: &IMMDevice) -> windows::core::Result<St
 }
 
 fn root_pid(pid: u32) -> u32 {
-    let mut sys = System::new_all();
+    // LOCAL FORK: new_all() also opens a performance counter per processor, which can take
+    // over a second.
+    let mut sys = System::new();
     sys.refresh_processes();
 
     let mut current = Pid::from_u32(pid);

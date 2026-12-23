@@ -15,10 +15,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 mod quarantine;
 mod verification;
+mod writer_lane;
 pub use verification::{
     classify_verification_error, inspect_database_health, DatabaseHealthError,
     QuarantineHealthProbe,
 };
+pub use writer_lane::{describe_writer, longest_write, note_writer, note_writer_at, WriterNote};
 
 pub use quarantine::{
     archive_resolved_sqlite_quarantine, persist_sqlite_quarantine,
@@ -75,7 +77,18 @@ impl SqliteWritePool {
         Self::new(pool, Arc::new(Semaphore::new(1)))
     }
 
-    pub async fn lock(&self) -> Result<SqliteWritePermit, sqlx::Error> {
+    // LOCAL FORK: not an `async fn`, because only a plain function can see its caller.
+    #[track_caller]
+    pub fn lock(
+        &self,
+    ) -> impl std::future::Future<Output = Result<SqliteWritePermit, sqlx::Error>> + '_ {
+        self.lock_for(std::panic::Location::caller())
+    }
+
+    async fn lock_for(
+        &self,
+        caller: &'static std::panic::Location<'static>,
+    ) -> Result<SqliteWritePermit, sqlx::Error> {
         let permit = match tokio::time::timeout(
             Duration::from_secs(10),
             Arc::clone(&self.coordinator).acquire_owned(),
@@ -84,10 +97,17 @@ impl SqliteWritePool {
         {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => return Err(sqlx::Error::PoolClosed),
-            Err(_) => return Err(sqlx::Error::PoolTimedOut),
+            Err(_) => {
+                tracing::warn!(
+                    "{caller} gave up on writing to the database: blocked {}",
+                    describe_writer(&self.coordinator)
+                );
+                return Err(sqlx::Error::PoolTimedOut);
+            }
         };
         Ok(SqliteWritePermit {
             pool: self.pool.clone(),
+            _note: note_writer_at(&self.coordinator, caller),
             _permit: permit,
             _admission: match &self.admission_gate {
                 Some(gate) => Some(Arc::clone(gate).lock_owned().await),
@@ -100,6 +120,7 @@ impl SqliteWritePool {
 /// Proof that a caller currently owns the coordinated writer lane.
 pub struct SqliteWritePermit {
     pool: SqlitePool,
+    _note: WriterNote,
     _permit: OwnedSemaphorePermit,
     _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 }

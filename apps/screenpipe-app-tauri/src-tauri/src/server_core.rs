@@ -22,13 +22,16 @@ use screenpipe_audio::transcription::stt::{
 };
 use screenpipe_db::DatabaseManager;
 use screenpipe_engine::{
-    analytics, hot_frame_cache::HotFrameCache, power::PowerManagerHandle, server::bind_listener,
+    analytics, hot_frame_cache::HotFrameCache, power::PowerManagerHandle,
+    server::{bind_listener, is_port_unavailable},
     start_power_manager_with_pref, start_sleep_monitor, RecordingConfig, ResourceTelemetryReporter,
     SCServer,
 };
 use tauri::Manager;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
+
+use crate::stop_steps::step;
 
 /// Shared references that survive capture start/stop cycles.
 /// The HTTP server, pipes, and DB live here.
@@ -289,9 +292,9 @@ async fn identify_port_holder(port: u16) -> Option<String> {
     }
 }
 
-/// [`bind_listener`] with retry on `AddrInUse`. Only that error kind is
-/// retried — anything else (permission denied, bad address) fails fast on
-/// the first attempt.
+/// [`bind_listener`] with retry while another process has the port. Anything
+/// else (a privileged port, a bad address) fails fast on the first attempt.
+/// A port that stays taken is reported as `AddrInUse` on every platform.
 async fn bind_listener_with_retry(
     addr: SocketAddr,
     attempts: u32,
@@ -306,8 +309,8 @@ async fn bind_listener_with_retry(
                 }
                 return Ok(listener);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < attempts => {
-                if attempt == 1 || attempt % 4 == 0 {
+            Err(e) if is_port_unavailable(&e) => {
+                if attempt < attempts && (attempt == 1 || attempt % 4 == 0) {
                     warn!(
                         "port {} in use (attempt {}/{}), retrying in {:?} — \
                          previous server may still be releasing it",
@@ -318,13 +321,46 @@ async fn bind_listener_with_retry(
                     );
                 }
                 last_err = Some(e);
-                tokio::time::sleep(delay).await;
+                if attempt < attempts {
+                    tokio::time::sleep(delay).await;
+                }
             }
             Err(e) => return Err(e),
         }
     }
-    Err(last_err
-        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "bind retry loop")))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        last_err.map_or_else(|| "bind retry loop".to_string(), |e| e.to_string()),
+    ))
+}
+
+/// Explain a port that stayed taken, naming its owner when it can be found.
+pub(crate) async fn port_taken_message(port: u16) -> String {
+    bind_failure_message(
+        port,
+        &std::io::Error::from(std::io::ErrorKind::AddrInUse),
+        identify_port_holder(port).await,
+    )
+}
+
+/// What the user reads when the engine could not get its port.
+fn bind_failure_message(port: u16, error: &std::io::Error, holder: Option<String>) -> String {
+    if error.kind() != std::io::ErrorKind::AddrInUse {
+        return format!("failed to bind port {port}: {error}");
+    }
+    match holder {
+        Some(holder) => format!(
+            "port {port} is already in use by {holder}. close that process or set SCREENPIPE_PORT to a different value"
+        ),
+        // Hyper-V, WSL and Docker reserve ranges of ports when Windows starts. No
+        // process listens on those, so there is nothing the user could close.
+        None if cfg!(windows) => format!(
+            "port {port} is already in use, or Windows reserved it (Hyper-V, WSL and Docker do that). restart the PC or set SCREENPIPE_PORT to a different value"
+        ),
+        None => format!(
+            "port {port} is already in use by another process. close that process or set SCREENPIPE_PORT to a different value"
+        ),
+    }
 }
 
 impl ServerCore {
@@ -397,9 +433,16 @@ impl ServerCore {
 
         // Recovery and fresh hybrid initialization happen before the database
         // opens, and fresh initialization can take minutes on slower devices.
+        // LOCAL FORK: after a disk error every page is read first, and nothing said so.
+        let after_disk_error =
+            screenpipe_db::sqlite_verification_pending_exists(local_data_dir.join("db.sqlite"));
         crate::health::set_boot_phase(
             "migrating_database",
-            Some("updating database — this may take several minutes on large installs"),
+            Some(if after_disk_error {
+                "checking the database after a disk error — this can take an hour on a large one"
+            } else {
+                "updating database — this may take several minutes on large installs"
+            }),
         );
 
         screenpipe_db::storage::recover_interrupted_compaction(
@@ -1099,20 +1142,12 @@ impl ServerCore {
         let listener = match listener_result {
             Ok(listener) => listener,
             Err(e) => {
-                let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
-                    match identify_port_holder(config.port).await {
-                        Some(proc) => format!(
-                            "port {} is already in use by {}. close that process or set SCREENPIPE_PORT to a different value",
-                            config.port, proc
-                        ),
-                        None => format!(
-                            "port {} is already in use by another process. close that process or set SCREENPIPE_PORT to a different value",
-                            config.port
-                        ),
-                    }
+                let holder = if e.kind() == std::io::ErrorKind::AddrInUse {
+                    identify_port_holder(config.port).await
                 } else {
-                    format!("failed to bind port {}: {}", config.port, e)
+                    None
                 };
+                let msg = bind_failure_message(config.port, &e, holder);
                 crate::health::set_boot_error(&msg);
                 db.close().await;
                 screenpipe_secrets::close_all_secret_pools().await;
@@ -1567,9 +1602,11 @@ impl ServerCore {
         // Stop pipe scheduler
         {
             info!("Stopping pipe scheduler...");
-            let mut pm_guard = self.pipe_manager.lock().await;
-            pm_guard.stop_scheduler().await;
-            drop(pm_guard);
+            step("pipes", async {
+                let mut pm_guard = self.pipe_manager.lock().await;
+                pm_guard.stop_scheduler().await;
+            })
+            .await;
             info!("Pipe scheduler stopped");
         }
 
@@ -1597,7 +1634,8 @@ impl ServerCore {
         let _ = self.http_shutdown.send(true);
         if let Some(http_task) = self.http_task.take() {
             let abort_handle = http_task.abort_handle();
-            match tokio::time::timeout(Duration::from_secs(3), http_task).await {
+            let drained = tokio::time::timeout(Duration::from_secs(3), http_task);
+            match step("web server", drained).await {
                 Ok(_) => info!("HTTP server drained: no connection task outlives the pools"),
                 Err(_) => {
                     warn!("HTTP server drain timed out after 3s; aborting serve task");
@@ -1614,7 +1652,8 @@ impl ServerCore {
 
         // Shut down audio manager (releases ggml Metal resources)
         info!("Shutting down audio manager...");
-        match tokio::time::timeout(Duration::from_secs(15), self.audio_manager.shutdown()).await {
+        let ended = tokio::time::timeout(Duration::from_secs(15), self.audio_manager.shutdown());
+        match step("audio engine", ended).await {
             Ok(Ok(())) => info!("Audio manager shut down cleanly"),
             Ok(Err(e)) => warn!("Audio manager shutdown error: {:?}", e),
             Err(_) => warn!("Audio manager shutdown timed out after 15s"),
@@ -1626,8 +1665,8 @@ impl ServerCore {
         // fast with PoolClosed) instead of pinning the poisoned WAL-index.
         // The secret-store pools are process-global (lazily recreated on next
         // access), so close them here too rather than only in the wedge path.
-        self.db.close().await;
-        screenpipe_secrets::close_all_secret_pools().await;
+        step("database", self.db.close()).await;
+        step("secrets", screenpipe_secrets::close_all_secret_pools()).await;
         info!("Closed all SQLite pools");
     }
 }
@@ -1928,6 +1967,21 @@ mod tests {
             .expect_err("bind must fail when a foreign process keeps the port");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(holder);
+    }
+
+    #[test]
+    fn a_taken_port_is_explained_without_the_os_error() {
+        let taken = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let by_dev_server = bind_failure_message(3030, &taken, Some("node.exe (PID 42)".into()));
+        assert!(crate::port_conflict::is_error(&by_dev_server, 3030));
+        assert!(by_dev_server.contains("node.exe (PID 42)"));
+        // A port Windows reserved has no owner that could be named or closed.
+        let without_owner = bind_failure_message(3030, &taken, None);
+        assert!(crate::port_conflict::is_error(&without_owner, 3030));
+        assert!(without_owner.contains("SCREENPIPE_PORT"));
+
+        let other = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+        assert!(bind_failure_message(3030, &other, None).starts_with("failed to bind port 3030"));
     }
 
     #[tokio::test]

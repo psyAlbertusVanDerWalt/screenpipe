@@ -106,6 +106,13 @@ mod query_plan_tests {
     // ──────────────────────────────────────────────────────────
 
     #[tokio::test]
+    async fn a_recording_is_found_by_its_path_without_reading_the_whole_table() {
+        let db = setup_test_db().await;
+        let plan = explain(&db, "SELECT id FROM audio_chunks WHERE file_path = 'a.mp4'").await;
+        assert_uses_index(&plan, "audio chunk by path");
+    }
+
+    #[tokio::test]
     async fn test_video_chunk_lookup_uses_index() {
         let db = setup_test_db().await;
         seed_data(&db, 50).await;

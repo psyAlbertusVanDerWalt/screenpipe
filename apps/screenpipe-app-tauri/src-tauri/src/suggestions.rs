@@ -246,6 +246,42 @@ pub async fn auto_start_scheduler(app: AppHandle, state: &SuggestionsState) {
 
 // ─── CPU idle check ─────────────────────────────────────────────────────────
 
+/// LOCAL FORK: not from sysinfo, which opens a performance counter per processor. That can
+/// take over a second and has crashed the app once, and where these counters are switched
+/// off it finds every PC idle, however busy it is.
+#[cfg(target_os = "windows")]
+async fn is_cpu_idle() -> bool {
+    let before = cpu_times();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let avg_cpu = busy_percent(before, cpu_times());
+    debug!("suggestions: CPU usage = {:.1}%", avg_cpu);
+    avg_cpu < 30.0
+}
+
+/// The time of all processors since the start of the PC: idle, and in total.
+#[cfg(target_os = "windows")]
+fn cpu_times() -> (u64, u64) {
+    use windows::Win32::{Foundation::FILETIME, System::Threading::GetSystemTimes};
+
+    let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+    // Without an answer all of them stay zero.
+    let _ = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) };
+    let ticks = |time: FILETIME| (time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64;
+    // The kernel's share contains the idle time.
+    (ticks(idle), ticks(kernel) + ticks(user))
+}
+
+#[cfg(target_os = "windows")]
+fn busy_percent(before: (u64, u64), after: (u64, u64)) -> f32 {
+    let idle = after.0.saturating_sub(before.0);
+    let total = after.1.saturating_sub(before.1);
+    if total == 0 {
+        return 0.0;
+    }
+    100.0 * (1.0 - idle as f32 / total as f32)
+}
+
+#[cfg(not(target_os = "windows"))]
 async fn is_cpu_idle() -> bool {
     use sysinfo::{CpuExt, SystemExt};
 
@@ -1259,13 +1295,14 @@ async fn fetch_accessibility_snippets(api: &LocalApiContext) -> Vec<Accessibilit
         .collect()
 }
 
+const AUDIO_SNIPPETS_SQL: &str = "SELECT SUBSTR(at.transcription, 1, 200) as transcription, at.device, s.name as speaker_name FROM audio_transcriptions at LEFT JOIN speakers s ON at.speaker_id = s.id WHERE at.timestamp > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 minutes') AND LENGTH(at.transcription) > 10 ORDER BY at.timestamp DESC LIMIT 6";
+const TAGGED_FRAMES_SQL: &str = "SELECT id FROM frames WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes') ORDER BY timestamp DESC LIMIT 10";
+
 async fn fetch_audio_snippets(api: &LocalApiContext) -> Vec<AudioSnippet> {
     let client = reqwest::Client::new();
     let resp = api
         .apply_auth(client.post(api.url("/raw_sql")))
-        .json(&serde_json::json!({
-            "query": "SELECT SUBSTR(at.transcription, 1, 200) as transcription, at.device, s.name as speaker_name FROM audio_transcriptions at LEFT JOIN speakers s ON at.speaker_id = s.id WHERE datetime(at.timestamp) > datetime('now', '-30 minutes') AND LENGTH(at.transcription) > 10 ORDER BY at.timestamp DESC LIMIT 6"
-        }))
+        .json(&serde_json::json!({ "query": AUDIO_SNIPPETS_SQL }))
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .await;
@@ -1680,9 +1717,7 @@ async fn store_tags(api: &LocalApiContext, tags: &[String]) -> Result<(), String
     // Get recent frame IDs (last 10 minutes, sample up to 10)
     let resp = api
         .apply_auth(client.post(api.url("/raw_sql")))
-        .json(&serde_json::json!({
-            "query": "SELECT id FROM frames WHERE timestamp >= datetime('now', '-10 minutes') ORDER BY timestamp DESC LIMIT 10"
-        }))
+        .json(&serde_json::json!({ "query": TAGGED_FRAMES_SQL }))
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
@@ -1738,6 +1773,20 @@ async fn store_tags(api: &LocalApiContext, tags: &[String]) -> Result<(), String
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_busy_processor_is_noticed() {
+        let before = cpu_times();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(300) {
+            std::hint::spin_loop();
+        }
+        let after = cpu_times();
+        let one_processor = 100.0 / std::thread::available_parallelism().unwrap().get() as f32;
+        assert!(busy_percent(before, after) > one_processor / 2.0);
+        assert_eq!(busy_percent(after, after), 0.0, "no answer counts as idle");
+    }
+
     #[tokio::test]
     async fn activity_queries_use_the_timestamp_index_and_the_right_window() {
         let dir = tempfile::tempdir().unwrap();
@@ -1781,6 +1830,42 @@ mod tests {
                 plan.contains("SEARCH frames USING INDEX idx_frames_timestamp (timestamp>?)"),
                 "{plan}"
             );
+        }
+
+        let device = screenpipe_db::AudioDevice {
+            name: "microphone".into(),
+            device_type: screenpipe_db::DeviceType::Input,
+        };
+        for (minutes_ago, text) in [(5, "said just now"), (45, "said long ago")] {
+            let at = Some(chrono::Utc::now() - chrono::Duration::minutes(minutes_ago));
+            let chunk = db.insert_audio_chunk(text, at).await.unwrap();
+            db.insert_audio_transcription(chunk, text, 0, "test", &device, None, None, None, at)
+                .await
+                .unwrap();
+        }
+        for (sql, column, newest, index) in [
+            (
+                AUDIO_SNIPPETS_SQL,
+                "transcription",
+                serde_json::json!("said just now"),
+                "SEARCH at USING INDEX idx_audio_transcriptions_timestamp (timestamp>?)",
+            ),
+            (
+                TAGGED_FRAMES_SQL,
+                "id",
+                serde_json::json!(1),
+                "SEARCH frames USING COVERING INDEX idx_frames_timestamp (timestamp>?)",
+            ),
+        ] {
+            let rows = db.query_raw_sql(sql).await.unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+            assert_eq!(rows[0][column], newest);
+            let plan = db
+                .query_raw_sql(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .await
+                .unwrap()
+                .to_string();
+            assert!(plan.contains(index), "{plan}");
         }
         db.close().await;
     }

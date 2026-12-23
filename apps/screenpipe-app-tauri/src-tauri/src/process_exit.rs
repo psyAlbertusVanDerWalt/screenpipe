@@ -14,14 +14,14 @@
 //! [`request_app_quit`] / [`run_blocking_pre_exit_teardown`] + [`force_process_exit`].
 
 use crate::pi;
-use crate::recording::{
-    bounded_teardown, RecordingState, TeardownOutcome, PRE_EXIT_TEARDOWN_TIMEOUT,
-};
+use crate::recording::{shutdown_server, RecordingState, PRE_EXIT_TEARDOWN_TIMEOUT};
+use crate::stop_steps::{self, step};
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tracing::{info, warn};
@@ -181,6 +181,34 @@ pub static QUIT_TEARDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 /// reaches `std::process::exit`.
 pub static PENDING_RESTART: AtomicBool = AtomicBool::new(false);
 
+/// Why the event loop can end although nothing here asked for it. Windows ends it on a
+/// sign-out or shutdown.
+pub(crate) fn unrequested_end() -> &'static str {
+    #[cfg(target_os = "windows")]
+    if unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        GetSystemMetrics(SM_SHUTTINGDOWN) != 0
+    } {
+        OS_SESSION_ENDING.store(true, Ordering::SeqCst);
+        return "Windows is shutting down or signing out";
+    }
+    if PENDING_RESTART.load(Ordering::SeqCst) {
+        "restart"
+    } else {
+        "nobody asked for it"
+    }
+}
+
+/// LOCAL FORK: Windows says that a program holds up the shutdown after 5 seconds, and may
+/// end it then. Being cut off by our own limit still closes the database in order.
+fn teardown_limit(session_ending: bool) -> Duration {
+    if session_ending {
+        Duration::from_secs(3)
+    } else {
+        PRE_EXIT_TEARDOWN_TIMEOUT
+    }
+}
+
 /// Stop capture, shut down the embedded server (ort sessions, ggml Metal, redact
 /// workers), and stop Pi sidecars. Best-effort; callers bound with a timeout.
 pub async fn run_pre_exit_teardown(app: &AppHandle) {
@@ -205,38 +233,115 @@ async fn run_pre_exit_teardown_with_reason(app: &AppHandle, reason: &'static str
         if let Some(session) = recording_state.capture.lock().await.take() {
             session.stop_with_reason(reason).await;
         }
-        if let Some(server) = recording_state.server.lock().await.take() {
-            server.shutdown().await;
+        // LOCAL FORK: this used to keep the slot locked until the database was closed. The
+        // close waits for its readers, and one of those may be waiting for the slot.
+        let stopped = shutdown_server(
+            &recording_state.server,
+            &recording_state.server_shutdown,
+            &crate::db_relaunch::active_data_dir(),
+            crate::server_core::ServerCore::shutdown,
+        )
+        .await;
+        if let Err(error) = stopped {
+            warn!("Pre-exit: {error}");
         }
         info!("Pre-exit: recording + server stopped");
     }
 
     if let Some(pi_state) = app.try_state::<pi::PiState>() {
-        pi::cleanup_pi(&pi_state).await;
+        step("assistant", pi::cleanup_pi(&pi_state)).await;
         info!("Pre-exit: Pi sidecar stopped");
+    }
+}
+
+/// LOCAL FORK: says which part was still running when the time was up.
+async fn bounded_pre_exit_teardown(teardown: impl std::future::Future<Output = ()>) {
+    let limit = teardown_limit(OS_SESSION_ENDING.load(Ordering::SeqCst));
+    // Pinned here, so that it still exists after the limit and its open part has a name.
+    let teardown = std::pin::pin!(teardown);
+    if tokio::time::timeout(limit, teardown).await.is_ok() {
+        info!("Pre-exit teardown completed");
+        return;
+    }
+    let limit = limit.as_secs();
+    let unfinished = stop_steps::unfinished();
+    warn!("Pre-exit teardown exceeded {limit}s, force-exiting without: {unfinished}");
+    crate::run_record::note("quit cut off", &format!("after {limit} s in: {unfinished}"));
+}
+
+/// On top of the teardown's own limit, so the deadline only matters when that one fails.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// Calls `on_deadline` after `limit`, unless the returned value is dropped before.
+///
+/// LOCAL FORK: the limit of the teardown is a timer on the async runtime. When something
+/// blocks that runtime, its timers stop too: two quits took 7 and 10 seconds instead of 5.
+/// This one has a thread of its own.
+fn arm_exit_deadline(
+    limit: Duration,
+    on_deadline: impl FnOnce() + Send + 'static,
+) -> mpsc::Sender<()> {
+    let (armed, disarmed) = mpsc::channel();
+    let deadline = std::thread::Builder::new()
+        .name("exit-deadline".into())
+        .spawn(move || {
+            if disarmed.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+                on_deadline();
+            }
+        });
+    if let Err(error) = deadline {
+        warn!("no deadline for this exit: {error}");
+    }
+    armed
+}
+
+fn end_the_process_when_overdue(app: AppHandle) -> mpsc::Sender<()> {
+    let limit = teardown_limit(OS_SESSION_ENDING.load(Ordering::SeqCst)) + EXIT_GRACE;
+    arm_exit_deadline(limit, move || {
+        last_words(
+            || {
+                let unfinished = stop_steps::unfinished();
+                crate::run_record::note("quit forced", &format!("it was stuck in: {unfinished}"));
+                crate::run_record::end(0);
+                warn!("Quit is overdue, ending the process without: {unfinished}");
+            },
+            PENDING_RESTART.load(Ordering::SeqCst).then(|| {
+                move || {
+                    let _ = start_replacement(RELAUNCH_PAUSE, || {
+                        try_app_relaunch_with_home(&app, Some(true), false)
+                    });
+                }
+            }),
+        );
+        end_process(0);
+    })
+}
+
+/// The log or the disk may be what everything hangs on, so they get a moment, not a say.
+/// A restart that is stuck must not become a quit that nobody asked for.
+fn last_words(
+    record: impl FnOnce() + Send + 'static,
+    restart: Option<impl FnOnce() + Send + 'static>,
+) {
+    fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+        let (working, done) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            work();
+            drop(working);
+        });
+        let _ = done.recv_timeout(limit);
+    }
+    within(Duration::from_millis(500), record);
+    if let Some(restart) = restart {
+        within(Duration::from_secs(5), restart);
     }
 }
 
 /// Run [`run_pre_exit_teardown`] on a dedicated thread with a hard timeout.
 pub fn run_blocking_pre_exit_teardown(app: AppHandle) {
+    let _deadline = end_the_process_when_overdue(app.clone());
     let _ = std::thread::spawn(move || {
-        tauri::async_runtime::block_on(async move {
-            match bounded_teardown(PRE_EXIT_TEARDOWN_TIMEOUT, async {
-                run_pre_exit_teardown(&app).await;
-                Ok(())
-            })
-            .await
-            {
-                TeardownOutcome::Completed => info!("Pre-exit teardown completed"),
-                TeardownOutcome::Failed(err) => {
-                    warn!("Pre-exit teardown error: {err}");
-                }
-                TeardownOutcome::TimedOut => warn!(
-                    "Pre-exit teardown exceeded {}s — force-exiting anyway",
-                    PRE_EXIT_TEARDOWN_TIMEOUT.as_secs()
-                ),
-            }
-        })
+        tauri::async_runtime::block_on(bounded_pre_exit_teardown(run_pre_exit_teardown(&app)))
     })
     .join();
 }
@@ -244,6 +349,11 @@ pub fn run_blocking_pre_exit_teardown(app: AppHandle) {
 /// Terminate immediately without running C/C++ atexit / `__cxa_finalize` handlers.
 pub fn force_process_exit(status: i32) -> ! {
     info!("Force-exiting process with status {status}");
+    crate::run_record::end(status);
+    end_process(status)
+}
+
+fn end_process(status: i32) -> ! {
     #[cfg(unix)]
     unsafe {
         extern "C" {
@@ -253,6 +363,13 @@ pub fn force_process_exit(status: i32) -> ! {
     }
     #[cfg(not(unix))]
     {
+        // LOCAL FORK: exit() stops every other thread and then runs the clean-up code of
+        // each loaded library, which waits for ever if a stopped thread held its lock.
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), status as u32);
+        }
         std::process::exit(status);
     }
 }
@@ -313,12 +430,35 @@ const RELAUNCH_HOME_VISIBLE: &str = "SCREENPIPE_RELAUNCH_HOME_VISIBLE";
 const RELAUNCH_PARENT_PID: &str = "SCREENPIPE_RELAUNCH_PARENT_PID";
 
 pub(crate) fn home_window_visible(app: &AppHandle) -> Option<bool> {
-    match app.get_webview_window("home") {
-        Some(window) => window
-            .is_visible()
-            .and_then(|visible| window.is_minimized().map(|minimized| visible && !minimized))
-            .ok(),
-        None => Some(false),
+    let owner = app.clone();
+    ask_ui_thread(
+        |question| app.run_on_main_thread(question).is_ok(),
+        Duration::from_secs(2),
+        move || match owner.get_webview_window("home") {
+            Some(window) => window
+                .is_visible()
+                .and_then(|visible| window.is_minimized().map(|minimized| visible && !minimized))
+                .ok(),
+            None => Some(false),
+        },
+    )
+}
+
+/// LOCAL FORK: only the UI thread knows its windows. A relaunch out of trouble waited for it
+/// without a limit, and so never happened when that thread was what is stuck.
+fn ask_ui_thread<T: Send + 'static>(
+    ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
+    limit: Duration,
+    read: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let (answer, answered) = mpsc::channel();
+    let asked = ask(Box::new(move || {
+        let _ = answer.send(read());
+    }));
+    if asked {
+        answered.recv_timeout(limit).ok()?
+    } else {
+        None
     }
 }
 
@@ -358,10 +498,34 @@ pub fn force_app_relaunch(app: AppHandle, status: i32) -> ! {
 }
 
 fn force_app_relaunch_with_home(app: AppHandle, status: i32, home_visible: Option<bool>) -> ! {
-    if let Err(error) = try_app_relaunch_with_home(&app, home_visible, false) {
-        warn!("safe relaunch: {error}");
-    }
+    let _ = start_replacement(RELAUNCH_PAUSE, || {
+        try_app_relaunch_with_home(&app, home_visible, false)
+    });
     force_process_exit(status);
+}
+
+const RELAUNCH_ATTEMPTS: u32 = 5;
+const RELAUNCH_PAUSE: Duration = Duration::from_secs(1);
+
+/// LOCAL FORK: a virus scan or a build can hold the program file for some seconds. Giving
+/// up at once would turn the restart into a quit that nobody asked for.
+fn start_replacement(
+    pause: Duration,
+    spawn: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        let Err(error) = spawn() else {
+            return Ok(());
+        };
+        warn!("safe relaunch, attempt {attempt}: {error}");
+        if attempt == RELAUNCH_ATTEMPTS {
+            crate::run_record::note("relaunch failed", &error);
+            return Err(error);
+        }
+        attempt += 1;
+        std::thread::sleep(pause);
+    }
 }
 
 /// Spawn the replacement without terminating the current process on failure.
@@ -486,7 +650,7 @@ pub fn request_app_relaunch(app: AppHandle, reason: &'static str, delay: Duratio
         warn!("relaunch deferred: could not preserve recording mode: {error}");
         return;
     }
-    request_prepared_relaunch_with_home(app, reason, delay, Some(true));
+    request_prepared_relaunch_with_home(app, reason, delay, Some(true), false);
 }
 
 /// Automatic recovery must not bring back a window the user closed. Explicit
@@ -497,7 +661,7 @@ pub(crate) fn request_recovery_relaunch(app: AppHandle, reason: &'static str, de
         return;
     }
     let home_visible = home_window_visible(&app);
-    request_prepared_relaunch_with_home(app, reason, delay, home_visible);
+    request_prepared_relaunch_with_home(app, reason, delay, home_visible, false);
 }
 
 /// Updater callers already persisted the session before draining the server.
@@ -507,7 +671,8 @@ pub(crate) fn request_prepared_app_relaunch(
     reason: &'static str,
     delay: Duration,
 ) {
-    request_prepared_relaunch_with_home(app, reason, delay, None);
+    // An installer may already wait for this process to end.
+    request_prepared_relaunch_with_home(app, reason, delay, None, true);
 }
 
 fn request_prepared_relaunch_with_home(
@@ -515,25 +680,43 @@ fn request_prepared_relaunch_with_home(
     reason: &'static str,
     delay: Duration,
     home_visible: Option<bool>,
+    must_end: bool,
 ) {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
 
     std::thread::spawn(move || {
         std::thread::sleep(delay);
         info!("safe relaunch requested: {reason}");
+        crate::run_record::note("relaunch requested", reason);
         crate::recording::recovery_log::append(
             &crate::db_relaunch::active_data_dir(),
             "app_relaunch_requested",
             reason,
         );
-        force_app_relaunch_with_home(app, 0, home_visible);
+        let relaunched = start_replacement(RELAUNCH_PAUSE, || {
+            try_app_relaunch_with_home(&app, home_visible, false)
+        });
+        let Some(error) = reason_to_stay(relaunched, must_end) else {
+            force_process_exit(0);
+        };
+        crate::notifications::client::send(
+            "screenpipe could not restart itself",
+            format!("Recording may have stopped. Quit screenpipe and start it again. ({error})"),
+        );
     });
 }
 
+/// LOCAL FORK: an app that is still there can say that something is wrong and be
+/// restarted. One that is gone looks as if it had closed by itself.
+pub(crate) fn reason_to_stay(relaunched: Result<(), String>, must_end: bool) -> Option<String> {
+    let error = relaunched.err().filter(|_| !must_end)?;
+    crate::db_recovery_notifications::restart_failed();
+    QUIT_REQUESTED.store(false, Ordering::SeqCst);
+    Some(error)
+}
+
 /// Guards against stacking confirmation dialogs on repeated Cmd+Q presses.
-/// macOS-only: `confirm_and_request_app_quit` and the NSAlert that clears the
-/// flag are both `cfg(target_os = "macos")`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 static QUIT_CONFIRM_SHOWING: AtomicBool = AtomicBool::new(false);
 
 /// True when the in-flight `terminate:` request comes from OS shutdown,
@@ -612,7 +795,7 @@ pub fn setup_terminate_interceptor(app_handle: AppHandle) {
                 return 1;
             };
             info!("terminate: intercepted — routing through quit confirmation");
-            confirm_and_request_app_quit(app.clone());
+            confirm_and_request_app_quit(app.clone(), "macOS (Dock, menu or script)");
             0
         }))
         .unwrap_or(1)
@@ -722,8 +905,16 @@ fn hide_app_to_tray(app: &AppHandle) {
 /// `ExitRequested`) go through here — programmatic paths (updater restart,
 /// relaunch) call [`request_full_app_quit`] / [`request_app_relaunch`] directly so
 /// they never block on a dialog.
-#[cfg(target_os = "macos")]
-pub fn confirm_and_request_app_quit(app: AppHandle) {
+///
+/// LOCAL FORK: Windows asks too. Its tray menu opens with Quit right next to the
+/// pointer, so a stray second click ended the recording without a word. `source` says
+/// where the quit came from, for the record of this run.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn confirm_and_request_app_quit(app: AppHandle, source: &'static str) {
+    crate::run_record::note(
+        "quit chosen",
+        &format!("{source}{}", crate::run_record::last_click()),
+    );
     if QUIT_TEARDOWN_STARTED.load(Ordering::SeqCst) {
         return;
     }
@@ -740,7 +931,7 @@ pub fn confirm_and_request_app_quit(app: AppHandle) {
         .unwrap_or(false);
     if !recording_active {
         info!("Quit requested with no active recording — skipping confirmation");
-        request_app_quit(app);
+        request_app_quit(app, source);
         return;
     }
 
@@ -748,33 +939,71 @@ pub fn confirm_and_request_app_quit(app: AppHandle) {
         return;
     }
 
-    // Offer "Minimize to Tray" only when there is something to minimize;
-    // with all windows already hidden it would be a dead button.
-    let show_minimize = any_window_visible(&app);
-    let message = quit_message(&app, show_minimize);
+    #[cfg(target_os = "windows")]
+    show_quit_dialog(app, source);
 
-    // Tray quit can fire while the app is inactive (or Accessory / tray-only),
-    // which would leave the alert buried behind other apps.
-    crate::space_monitor::suppress_space_monitor(500);
+    #[cfg(target_os = "macos")]
+    {
+        // Offer "Minimize to Tray" only when there is something to minimize;
+        // with all windows already hidden it would be a dead button.
+        let show_minimize = any_window_visible(&app);
+        let message = quit_message(&app, show_minimize);
 
-    let app_for_closure = app.clone();
-    let dispatched = app.run_on_main_thread(move || {
-        // A hand-rolled NSAlert, not tauri_plugin_dialog: a parentless plugin
-        // dialog routes through rfd's CFUserNotificationDisplayAlert, which
-        // ignores the app icon and renders a generic caution triangle. NSAlert
-        // uses the app icon and gives the centered, app-modal look.
-        show_quit_alert(&app_for_closure, show_minimize, &message);
-    });
-    if dispatched.is_err() {
-        QUIT_CONFIRM_SHOWING.store(false, Ordering::SeqCst);
+        // Tray quit can fire while the app is inactive (or Accessory / tray-only),
+        // which would leave the alert buried behind other apps.
+        crate::space_monitor::suppress_space_monitor(500);
+
+        let app_for_closure = app.clone();
+        let dispatched = app.run_on_main_thread(move || {
+            // A hand-rolled NSAlert, not tauri_plugin_dialog: a parentless plugin
+            // dialog routes through rfd's CFUserNotificationDisplayAlert, which
+            // ignores the app icon and renders a generic caution triangle. NSAlert
+            // uses the app icon and gives the centered, app-modal look.
+            show_quit_alert(&app_for_closure, show_minimize, &message, source);
+        });
+        if dispatched.is_err() {
+            QUIT_CONFIRM_SHOWING.store(false, Ordering::SeqCst);
+        }
     }
+}
+
+/// The question runs on its own thread, so the tray and the recording carry on behind it.
+#[cfg(target_os = "windows")]
+fn show_quit_dialog(app: AppHandle, source: &'static str) {
+    use crate::localization::ui_text;
+
+    std::thread::spawn(move || {
+        let quit = confirms_quit(&ui_text("Quit screenpipe?"), &quit_message(&app, false));
+        QUIT_CONFIRM_SHOWING.store(false, Ordering::SeqCst);
+        if quit {
+            request_app_quit(app, source);
+        } else {
+            info!("Quit cancelled by user");
+            crate::run_record::note("quit cancelled", source);
+        }
+    });
+}
+
+/// Only a click on OK is a yes: Cancel is the default button, and Esc and closing the
+/// question count as Cancel. The dialog plugin reports those as its second button and has
+/// its first one as the default, so with it either Esc or Enter would quit.
+#[cfg(target_os = "windows")]
+fn confirms_quit(title: &str, message: &str) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND,
+        MB_TOPMOST,
+    };
+
+    let style = MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST;
+    unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from(title), style) == IDOK }
 }
 
 /// Informative text for the quit dialog. Names exactly what stops (so the user
 /// is not warned about recording they turned off), then nudges toward Minimize
 /// to Tray as the keep-recording option when that button is offered. Falls back
 /// to the both-on wording when settings can't be read.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn quit_message(app: &AppHandle, show_minimize: bool) -> String {
     use crate::localization::ui_text;
 
@@ -801,7 +1030,7 @@ fn quit_message(app: &AppHandle, show_minimize: bool) -> String {
 /// the choice. Must be called on the main thread (via `run_on_main_thread`);
 /// `runModal` spins a nested modal loop until the user responds.
 #[cfg(target_os = "macos")]
-fn show_quit_alert(app: &AppHandle, show_minimize: bool, message: &str) {
+fn show_quit_alert(app: &AppHandle, show_minimize: bool, message: &str, source: &'static str) {
     use crate::localization::ui_text;
     use objc::{class, msg_send, sel, sel_impl};
     use tauri_nspanel::cocoa::base::{id, nil};
@@ -856,7 +1085,7 @@ fn show_quit_alert(app: &AppHandle, show_minimize: bool, message: &str) {
         QUIT_CONFIRM_SHOWING.store(false, Ordering::SeqCst);
 
         match response {
-            FIRST_BUTTON => request_app_quit(app.clone()),
+            FIRST_BUTTON => request_app_quit(app.clone(), source),
             SECOND_BUTTON if show_minimize => {
                 info!("Quit dialog: minimizing to tray instead");
                 hide_app_to_tray(app);
@@ -866,27 +1095,28 @@ fn show_quit_alert(app: &AppHandle, show_minimize: bool, message: &str) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn confirm_and_request_app_quit(app: AppHandle) {
-    request_app_quit(app);
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn confirm_and_request_app_quit(app: AppHandle, source: &'static str) {
+    request_app_quit(app, source);
 }
 
 /// User Quit may retain search. Programmatic exit, OS logout, and updater
 /// handoffs continue through the existing full-exit path.
-pub fn request_app_quit(app: AppHandle) {
+pub fn request_app_quit(app: AppHandle, source: &'static str) {
     if crate::search_only::keep_after_quit(&app) {
+        crate::run_record::note("quit to background search", source);
         crate::search_only::request_enter(app);
     } else {
-        request_full_app_quit_with_reason(app, "user_quit");
+        request_full_app_quit_with_reason(app, "user_quit", source);
     }
 }
 
 /// Full exit for confirmed opt-out Quit, updater handoffs, and failed teardown.
-pub(crate) fn request_full_app_quit(app: AppHandle) {
-    request_full_app_quit_with_reason(app, "app_exit");
+pub(crate) fn request_full_app_quit(app: AppHandle, source: &'static str) {
+    request_full_app_quit_with_reason(app, "app_exit", source);
 }
 
-fn request_full_app_quit_with_reason(app: AppHandle, reason: &'static str) {
+fn request_full_app_quit_with_reason(app: AppHandle, reason: &'static str, source: &'static str) {
     if crate::db_recovery_notifications::recovery_active() {
         info!("Quit ignored while protected database recovery is active");
         crate::db_recovery_notifications::notify_recovery_quit_blocked();
@@ -900,28 +1130,181 @@ fn request_full_app_quit_with_reason(app: AppHandle, reason: &'static str) {
         return;
     }
 
+    crate::run_record::note("quit started", source);
+    // Never disarmed: even a teardown that panics has to end the process.
+    std::mem::forget(end_the_process_when_overdue(app.clone()));
     tauri::async_runtime::spawn(async move {
-        info!("Quit requested — running pre-exit teardown");
-        match bounded_teardown(PRE_EXIT_TEARDOWN_TIMEOUT, async {
-            run_pre_exit_teardown_with_reason(&app, reason).await;
-            Ok(())
-        })
-        .await
-        {
-            TeardownOutcome::Completed => {}
-            TeardownOutcome::Failed(err) => warn!("Quit teardown error: {err}"),
-            TeardownOutcome::TimedOut => warn!(
-                "Quit teardown exceeded {}s — force-exiting",
-                PRE_EXIT_TEARDOWN_TIMEOUT.as_secs()
-            ),
-        }
+        info!("Quit requested by {source} — running pre-exit teardown");
+        bounded_pre_exit_teardown(run_pre_exit_teardown_with_reason(&app, reason)).await;
         force_process_exit(0);
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_cf_bundle_executable, macos_updater_relaunch_command};
+    use super::{arm_exit_deadline, extract_cf_bundle_executable, macos_updater_relaunch_command};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_exit_deadline_holds_while_the_runtime_is_blocked() {
+        let (late, deadline) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _deadline = arm_exit_deadline(Duration::from_millis(100), move || {
+                late.send(()).unwrap()
+            });
+            // Blocks this runtime, and every timer on it.
+            let fired = deadline.recv_timeout(Duration::from_secs(20));
+            assert!(fired.is_ok(), "the deadline waits for the runtime");
+        });
+
+        let (late, deadline) = std::sync::mpsc::channel();
+        drop(arm_exit_deadline(Duration::from_secs(5), move || late.send(()).unwrap()));
+        assert!(deadline.recv().is_err(), "disarmed");
+    }
+
+    /// Asks on a desktop of its own, so that nothing shows up on the screen.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_ok_quits_and_not_a_question_that_was_closed() {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::Foundation::{GENERIC_ALL, LPARAM, WPARAM};
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS, HDESK,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, PostMessageW, SendMessageW, DM_GETDEFID, IDCANCEL, IDOK, WM_CLOSE,
+            WM_COMMAND,
+        };
+
+        let title = HSTRING::from(format!("screenpipe quit test {}", std::process::id()));
+        let (device, flags) = (PCWSTR::null(), DESKTOP_CONTROL_FLAGS(0));
+        let desktop = unsafe { CreateDesktopW(&title, device, None, flags, GENERIC_ALL.0, None) };
+        let desktop = desktop.unwrap().0 as isize;
+        let answered_with = |message: u32, button: i32| {
+            let question = title.clone();
+            let quits = std::thread::spawn(move || {
+                unsafe { SetThreadDesktop(HDESK(desktop as *mut _)) }.unwrap();
+                super::confirms_quit(&question.to_string(), "Recording will stop.")
+            });
+            let question = title.clone();
+            let default = std::thread::spawn(move || unsafe {
+                SetThreadDesktop(HDESK(desktop as *mut _)).unwrap();
+                let asked = Instant::now();
+                let window = loop {
+                    match FindWindowW(PCWSTR::null(), &question) {
+                        Ok(window) => break window,
+                        Err(error) if asked.elapsed() > Duration::from_secs(20) => panic!("{error}"),
+                        Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                    }
+                };
+                let default = SendMessageW(window, DM_GETDEFID, WPARAM(0), LPARAM(0)).0 & 0xFFFF;
+                PostMessageW(window, message, WPARAM(button as usize), LPARAM(0)).unwrap();
+                default as i32
+            });
+            assert_eq!(default.join().unwrap(), IDCANCEL.0, "Enter keeps recording");
+            quits.join().unwrap()
+        };
+        assert!(!answered_with(WM_CLOSE, 0));
+        assert!(!answered_with(WM_COMMAND, IDCANCEL.0));
+        assert!(answered_with(WM_COMMAND, IDOK.0));
+    }
+
+    #[test]
+    fn a_stuck_restart_still_starts_the_app_again() {
+        let disk_that_never_answers = || loop {
+            std::thread::park();
+        };
+        let (start, started) = std::sync::mpsc::channel();
+        let overdue = Instant::now();
+        super::last_words(disk_that_never_answers, Some(move || start.send(()).unwrap()));
+        assert!(started.try_recv().is_ok());
+        assert!(overdue.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_relaunch_does_not_wait_for_a_frozen_window() {
+        let limit = Duration::from_millis(50);
+        let frozen = |question: Box<dyn FnOnce() + Send>| {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(5));
+                question();
+            });
+            true
+        };
+        assert_eq!(super::ask_ui_thread(frozen, limit, || Some(true)), None);
+        let answers = |question: Box<dyn FnOnce() + Send>| {
+            question();
+            true
+        };
+        assert_eq!(super::ask_ui_thread(answers, limit, || Some(true)), Some(true));
+        assert_eq!(super::ask_ui_thread(|_| false, limit, || Some(true)), None);
+    }
+
+    #[test]
+    fn a_failed_relaunch_is_tried_again_and_does_not_become_a_quit() {
+        let attempts = std::cell::Cell::new(0);
+        let start = |works_at: u32| {
+            attempts.set(0);
+            super::start_replacement(Duration::ZERO, || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == works_at {
+                    Ok(())
+                } else {
+                    Err("the program file is in use".into())
+                }
+            })
+        };
+        assert_eq!(start(2), Ok(()));
+        assert_eq!(attempts.get(), 2);
+
+        let failed = start(u32::MAX);
+        assert_eq!(attempts.get(), super::RELAUNCH_ATTEMPTS);
+        assert!(super::reason_to_stay(failed.clone(), false).is_some());
+        assert!(super::reason_to_stay(failed, true).is_none(), "an installer waits");
+        assert!(super::reason_to_stay(Ok(()), false).is_none());
+    }
+
+    #[test]
+    fn a_windows_shutdown_gets_less_time_than_windows_allows() {
+        let windows_loses_patience_after = Duration::from_secs(5);
+        assert!(super::teardown_limit(true) < windows_loses_patience_after);
+        assert_eq!(super::teardown_limit(false), super::PRE_EXIT_TEARDOWN_TIMEOUT);
+    }
+
+    /// Runs in a process of its own, started by the test below.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ending_child() {
+        struct CleanUp(std::path::PathBuf);
+        impl Drop for CleanUp {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "ran");
+            }
+        }
+        thread_local!(static CLEAN_UP: std::cell::RefCell<Option<CleanUp>> = const { std::cell::RefCell::new(None) });
+        if let Some(marker) = std::env::var_os("SCREENPIPE_TEST_CLEAN_UP") {
+            CLEAN_UP.set(Some(CleanUp(marker.into())));
+            super::force_process_exit(7);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ending_the_process_runs_no_clean_up_that_could_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process_exit::tests::ending_child"])
+            .env("SCREENPIPE_TEST_CLEAN_UP", &marker)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn relaunch_home_visibility_child() {

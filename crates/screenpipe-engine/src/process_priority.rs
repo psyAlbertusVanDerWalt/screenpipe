@@ -66,6 +66,61 @@ pub fn set_background_priority() {
     }
 }
 
+#[cfg(windows)]
+const IO_PRIORITY: u32 = 33;
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+extern "system" {
+    /// The only way to set the disk priority of a process. `class` is `IO_PRIORITY`.
+    fn NtSetInformationProcess(
+        process: windows::Win32::Foundation::HANDLE,
+        class: u32,
+        value: *const u32,
+        length: u32,
+    ) -> i32;
+}
+
+/// LOCAL FORK: gives the desktop app the priority of a program that a person started.
+/// Returns whether anything had to be raised.
+///
+/// Windows' Task Scheduler starts its tasks with low processor, disk and memory priority,
+/// and everything they start inherits it. Windows, tray and database then wait behind
+/// every other program as soon as the PC is busy.
+#[cfg(windows)]
+pub fn restore_interactive_priority() -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, ProcessMemoryPriority, SetPriorityClass,
+        SetProcessInformation, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+        MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS,
+    };
+
+    let memory = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: MEMORY_PRIORITY_NORMAL,
+    };
+    let disk = 2u32;
+    unsafe {
+        let process = GetCurrentProcess();
+        let class = GetPriorityClass(process);
+        if ![BELOW_NORMAL_PRIORITY_CLASS.0, IDLE_PRIORITY_CLASS.0].contains(&class) {
+            return false;
+        }
+        let _ = SetProcessInformation(
+            process,
+            ProcessMemoryPriority,
+            (&raw const memory).cast(),
+            size_of_val(&memory) as u32,
+        );
+        NtSetInformationProcess(process, IO_PRIORITY, &disk, size_of_val(&disk) as u32);
+        SetPriorityClass(process, NORMAL_PRIORITY_CLASS).is_ok()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_interactive_priority() -> bool {
+    false
+}
+
 /// Windows-only for now: macOS/Linux schedulers already treat the engine
 /// acceptably and have their own mechanisms (nice/QoS) — see #4849.
 #[cfg(not(windows))]
@@ -74,6 +129,74 @@ pub fn set_background_priority() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that change the priority of this whole process take turns.
+    #[cfg(windows)]
+    static PRIORITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    #[test]
+    fn a_start_by_the_task_scheduler_gets_its_full_priority_back() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::*;
+
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryInformationProcess(
+                process: HANDLE,
+                class: u32,
+                value: *mut u32,
+                length: u32,
+                used: *mut u32,
+            ) -> i32;
+        }
+        unsafe fn read() -> (u32, MEMORY_PRIORITY, u32) {
+            let process = GetCurrentProcess();
+            let mut memory = MEMORY_PRIORITY_INFORMATION::default();
+            GetProcessInformation(
+                process,
+                ProcessMemoryPriority,
+                (&raw mut memory).cast(),
+                size_of_val(&memory) as u32,
+            )
+            .unwrap();
+            let mut disk = 0;
+            NtQueryInformationProcess(process, IO_PRIORITY, &mut disk, 4, &mut 0);
+            (GetPriorityClass(process), memory.MemoryPriority, disk)
+        }
+        unsafe fn write((class, memory, disk): (u32, MEMORY_PRIORITY, u32)) {
+            let process = GetCurrentProcess();
+            let memory = MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: memory,
+            };
+            SetPriorityClass(process, PROCESS_CREATION_FLAGS(class)).unwrap();
+            SetProcessInformation(
+                process,
+                ProcessMemoryPriority,
+                (&raw const memory).cast(),
+                size_of_val(&memory) as u32,
+            )
+            .unwrap();
+            NtSetInformationProcess(process, IO_PRIORITY, &disk, 4);
+        }
+
+        let _turn = PRIORITY.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let original = read();
+            let scheduled = (BELOW_NORMAL_PRIORITY_CLASS.0, MEMORY_PRIORITY_LOW, 1);
+            write(scheduled);
+            let before = read();
+            let raised = restore_interactive_priority();
+            let after = read();
+            let again = restore_interactive_priority();
+            write(original);
+
+            assert_eq!(before, scheduled);
+            assert!(raised);
+            assert_eq!(after, (NORMAL_PRIORITY_CLASS.0, MEMORY_PRIORITY_NORMAL, 2));
+            assert!(!again, "nothing left to raise");
+        }
+    }
 
     #[test]
     fn keep_normal_env_truthiness() {
@@ -99,6 +222,7 @@ mod tests {
             PROCESS_CREATION_FLAGS,
         };
 
+        let _turn = PRIORITY.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::env::var("SCREENPIPE_KEEP_NORMAL_PRIORITY").ok();
         std::env::remove_var("SCREENPIPE_KEEP_NORMAL_PRIORITY");
 

@@ -12,11 +12,11 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{broadcast, oneshot, Mutex, Notify, RwLock},
-    task::JoinHandle,
+    sync::{broadcast, oneshot, watch, Mutex, Notify, RwLock},
+    task::{JoinHandle, JoinSet},
 };
 use tracing::{debug, error, info, warn};
 use whisper_rs::WhisperContext;
@@ -118,6 +118,18 @@ type RecordingHandlesMap = DashMap<AudioDevice, Arc<Mutex<JoinHandle<Result<()>>
 const MEETING_AUDIO_FRAME_BUFFER: usize = 512;
 const RECONCILIATION_IDLE_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_IMMEDIATE_RECONCILIATION_SWEEPS: usize = 4;
+/// LOCAL FORK: recordings kept in memory for the transcriber. The rest is read back from
+/// disk by the reconciliation.
+const TRANSCRIPTION_BACKLOG: usize = 16;
+/// Counted from the capture, as the reconciliation does. It takes a recording at twice this
+/// age, so that never both transcribe it, also when saving it took minutes.
+const TRANSCRIPTION_MAX_AGE_SECS: u64 =
+    super::reconciliation::RECONCILIATION_FRESHNESS_DELAY_SECS as u64 / 2;
+const ENGINE_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// LOCAL FORK: the monitor tries again after 2 to 30 seconds, for as long as the microphone
+/// is wanted. One failed try is normal while devices change.
+const UNOPENED_IS_A_FAULT: u32 = 3;
+const NO_LONGER_WANTED: Duration = Duration::from_secs(60);
 
 fn meetings_only_capture_waiting(
     capture_mode: &AudioCaptureMode,
@@ -209,6 +221,12 @@ pub struct AudioManager {
     transcription_receiver_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
     meeting_streaming_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
     recording_receiver_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+    /// LOCAL FORK: ends the audio-receiver handler once everything queued is saved.
+    stop_saving: Arc<watch::Sender<()>>,
+    /// LOCAL FORK: how many times in a row each microphone could not be opened, and when that
+    /// was last tried. While the system default is followed, such a device is in no other
+    /// list, and /health said that there is no microphone, which is no fault.
+    unopened_inputs: Arc<DashMap<AudioDevice, (u32, Instant)>>,
     pub metrics: Arc<AudioPipelineMetrics>,
     meeting_detector: Arc<RwLock<Option<Arc<MeetingDetector>>>>,
     meeting_audio_tap: MeetingAudioTap,
@@ -272,6 +290,9 @@ struct EngineAcquisition<E> {
 struct EngineBuildCoordinator {
     operation: Arc<Mutex<()>>,
     published_unobserved: Arc<AtomicBool>,
+    /// LOCAL FORK: raised when the options change. An engine built for older ones is
+    /// dropped, so that nobody has to wait for its load, which can take two minutes.
+    generation: Arc<AtomicU64>,
 }
 
 impl EngineBuildCoordinator {
@@ -279,6 +300,7 @@ impl EngineBuildCoordinator {
         Self {
             operation: Arc::new(Mutex::new(())),
             published_unobserved: Arc::new(AtomicBool::new(false)),
+            generation: Arc::default(),
         }
     }
 
@@ -307,7 +329,11 @@ where
     Factory: FnOnce() -> FactoryFuture + Send + 'static,
     FactoryFuture: std::future::Future<Output = Result<E>> + Send + 'static,
 {
+    let generation = builds.generation.load(Ordering::Acquire);
     let build_guard = builds.operation.clone().lock_owned().await;
+    if builds.generation.load(Ordering::Acquire) != generation {
+        return Err(anyhow!("the audio settings changed before the load"));
+    }
 
     let existing = slot
         .read()
@@ -328,12 +354,18 @@ where
 
     let (result_tx, result_rx) = oneshot::channel();
     let published_unobserved = builds.published_unobserved.clone();
+    let latest_generation = builds.generation.clone();
     tokio::spawn(async move {
         let outcome = match AssertUnwindSafe(factory()).catch_unwind().await {
             Ok(Ok(engine)) => {
-                *slot.write().await = Some(engine.clone());
-                published_unobserved.store(true, Ordering::Release);
-                Ok(engine)
+                let mut slot = slot.write().await;
+                if latest_generation.load(Ordering::Acquire) == generation {
+                    *slot = Some(engine.clone());
+                    published_unobserved.store(true, Ordering::Release);
+                    Ok(engine)
+                } else {
+                    Err(anyhow!("the audio settings changed during the load"))
+                }
             }
             Ok(Err(error)) => Err(error),
             Err(_) => Err(anyhow!("engine factory panicked")),
@@ -350,6 +382,47 @@ where
         engine,
         created: builds.published_unobserved.swap(false, Ordering::AcqRel),
     })
+}
+
+async fn load_transcription_engine(
+    slot: Arc<RwLock<Option<TranscriptionEngine>>>,
+    builds: EngineBuildCoordinator,
+    audio_transcription_engine: Arc<AudioTranscriptionEngine>,
+    deepgram_config: Option<crate::transcription::deepgram::DeepgramTranscriptionConfig>,
+    openai_compatible_config: Option<crate::OpenAICompatibleConfig>,
+    languages: Vec<screenpipe_core::Language>,
+    vocabulary: Vec<crate::transcription::VocabularyEntry>,
+) -> Result<EngineAcquisition<TranscriptionEngine>> {
+    let requested_for_match = audio_transcription_engine.clone();
+    get_or_create_engine(
+        slot,
+        builds,
+        move |engine| {
+            runtime_transcription_config_matches(requested_for_match.as_ref(), &engine.config())
+        },
+        move || {
+            TranscriptionEngine::new(
+                audio_transcription_engine,
+                deepgram_config,
+                openai_compatible_config,
+                languages,
+                vocabulary,
+            )
+        },
+    )
+    .await
+}
+
+/// The next recording to save, or `None` once the queue is empty and saving has to end.
+async fn next_recording(
+    queue: &flume::Receiver<AudioInput>,
+    stop: &mut watch::Receiver<()>,
+) -> Option<AudioInput> {
+    tokio::select! {
+        biased;
+        audio = queue.recv_async() => audio.ok(),
+        _ = stop.changed() => None,
+    }
 }
 
 fn runtime_transcription_config_matches(
@@ -447,6 +520,8 @@ impl AudioManager {
             transcription_sender: Arc::new(transcription_sender),
             recording_handles: Arc::new(recording_handles),
             recording_receiver_handle: Arc::new(RwLock::new(None)),
+            stop_saving: Arc::new(watch::channel(()).0),
+            unopened_inputs: Arc::default(),
             transcription_receiver_handle: Arc::new(RwLock::new(None)),
             meeting_streaming_handle: Arc::new(RwLock::new(None)),
             metrics: Arc::new(AudioPipelineMetrics::new()),
@@ -521,15 +596,16 @@ impl AudioManager {
         let mut options = options;
         super::builder::ensure_system_default_device_types(&mut options, &user_disabled).await;
 
-        // Wait for any detached model construction to finish before replacing
-        // its configuration. Holding the same gate while updating options and
-        // clearing the slot prevents an old build from publishing afterward.
-        let _engine_build_guard = self.engine_builds.operation.lock().await;
         *self.options.write().await = options;
+        // LOCAL FORK: a detached model construction that still runs must not publish
+        // afterward. It is marked as outdated and not waited for: that kept recording,
+        // the screen included, from starting again for as long as the model loads.
+        self.engine_builds.generation.fetch_add(1, Ordering::AcqRel);
         // Handler restarts can reuse a matching engine, but a full options
         // update must invalidate it: language, vocabulary, and provider
         // credentials are runtime engine state even when the enum is unchanged.
-        *self.engine.write().await = None;
+        let mut engine = self.engine.write().await;
+        *engine = None;
         self.engine_builds
             .published_unobserved
             .store(false, Ordering::Release);
@@ -626,12 +702,14 @@ impl AudioManager {
         start_device_monitor(self_arc.clone(), self.device_manager.clone()).await?;
 
         if let Some(db) = &self.db {
-            seed_speakers_from_db(db, &self.segmentation_manager).await;
-
-            // Subscribe to meeting events for calendar-assisted speaker diarization.
             let seg_mgr = self.segmentation_manager.clone();
             let db = db.clone();
             tokio::spawn(async move {
+                // LOCAL FORK: in here, because a stop waits for the end of the start, and right
+                // after the launch this query can take seconds.
+                seed_speakers_from_db(&db, &seg_mgr).await;
+
+                // Subscribe to meeting events for calendar-assisted speaker diarization.
                 run_meeting_speaker_constraint_loop(seg_mgr, db).await;
             });
         }
@@ -659,6 +737,13 @@ impl AudioManager {
             }
             let mut consecutive_full_sweeps = 0usize;
             loop {
+                // LOCAL FORK: recording now starts before the engine has loaded. A sweep
+                // without one does nothing, and the next would come so late that /health
+                // reports a stall.
+                while engine_ref.read().await.is_none() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+
                 // Contain a panic inside a sweep so it cannot kill this
                 // long-lived worker (issue #3498: a single panic used to
                 // stop the loop permanently, silently piling up pending
@@ -774,32 +859,43 @@ impl AudioManager {
             .map(|p| p.value().clone())
             .collect();
         self.recording_handles.clear();
+        // LOCAL FORK: closing a device wakes its recorder, which then queues the unfinished
+        // segment. Without this wait that segment, up to 30s per device, was lost.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            for handle in &handles {
+                while !handle.lock().await.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await;
         for handle in handles {
             handle.lock().await.abort();
         }
 
-        // Drain the channel: wait until the pipeline handler has consumed all queued chunks
-        // (or a hard timeout expires). The early persist — file write + DB insert — happens
-        // at the very start of each chunk's processing, before any deferral decision.
-        // A 5s window is enough: the persist itself takes <100ms per chunk.
+        // LOCAL FORK: the handler ends once every queued chunk is on disk and in the DB, which
+        // takes <100ms per chunk. It does not wait for the transcription, so neither does a
+        // quit; the background reconciliation sweep transcribes the rest after the next start.
         const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-        const DRAIN_POLL: Duration = Duration::from_millis(100);
-        let drain_start = std::time::Instant::now();
-        while drain_start.elapsed() < DRAIN_TIMEOUT {
-            if self.recording_receiver.is_empty() {
-                break;
-            }
-            tokio::time::sleep(DRAIN_POLL).await;
-        }
-
-        // Now it is safe to kill the consumer — any remaining chunks are already persisted
-        // to disk and the DB, so the background reconciliation sweep will transcribe them.
-        let mut recording_receiver_handle = self.recording_receiver_handle.write().await;
-        if let Some(handle) = recording_receiver_handle.take() {
-            handle.abort();
-        }
-
+        // In the order of start_internal(). Otherwise a start during the wait below holds one of
+        // the two locks and this stop the other, and neither ever ends.
         let mut transcription_receiver_handle = self.transcription_receiver_handle.write().await;
+        let mut recording_receiver_handle = self.recording_receiver_handle.write().await;
+        if let Some(mut handle) = recording_receiver_handle.take() {
+            self.stop_saving.send_replace(());
+            if tokio::time::timeout(DRAIN_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "saving the last audio took over {}s; {} more chunks wait in memory",
+                    DRAIN_TIMEOUT.as_secs(),
+                    self.recording_receiver.len()
+                );
+                handle.abort();
+            }
+        }
+
         if let Some(handle) = transcription_receiver_handle.take() {
             handle.abort();
         }
@@ -1074,12 +1170,25 @@ impl AudioManager {
 
         if let Err(e) = self.device_manager.start_device(device).await {
             let err_str = e.to_string();
+            if !err_str.contains("already running")
+                && device.device_type == crate::core::device::DeviceType::Input
+            {
+                let now = Instant::now();
+                let mut tries = self
+                    .unopened_inputs
+                    .entry(device.clone())
+                    .or_insert((0, now));
+                *tries = (tries.0 + 1, now);
+            }
 
             if err_str.contains("Failed to build input stream") {
                 return Err(anyhow!("Device {device} not found"));
             } else if !err_str.contains("already running") {
                 return Err(e);
             }
+        }
+        if device.device_type == crate::core::device::DeviceType::Input {
+            self.unopened_inputs.clear();
         }
 
         if self.status().await != AudioManagerStatus::Running
@@ -1465,24 +1574,38 @@ impl AudioManager {
         languages: Vec<screenpipe_core::Language>,
         vocabulary: Vec<crate::transcription::VocabularyEntry>,
     ) -> Result<EngineAcquisition<TranscriptionEngine>> {
-        let requested_for_match = audio_transcription_engine.clone();
-        get_or_create_engine(
+        load_transcription_engine(
             self.engine.clone(),
             self.engine_builds.clone(),
-            move |engine| {
-                runtime_transcription_config_matches(requested_for_match.as_ref(), &engine.config())
-            },
-            move || {
-                TranscriptionEngine::new(
-                    audio_transcription_engine,
-                    deepgram_config,
-                    openai_compatible_config,
-                    languages,
-                    vocabulary,
-                )
-            },
+            audio_transcription_engine,
+            deepgram_config,
+            openai_compatible_config,
+            languages,
+            vocabulary,
         )
         .await
+    }
+
+    /// LOCAL FORK: for the device monitor, which has to go on following the devices. The
+    /// load itself continues, and a later call finds its engine.
+    async fn get_or_create_engine_soon(
+        &self,
+        audio_transcription_engine: Arc<AudioTranscriptionEngine>,
+        deepgram_config: Option<crate::transcription::deepgram::DeepgramTranscriptionConfig>,
+        openai_compatible_config: Option<crate::OpenAICompatibleConfig>,
+        languages: Vec<screenpipe_core::Language>,
+        vocabulary: Vec<crate::transcription::VocabularyEntry>,
+    ) -> Result<EngineAcquisition<TranscriptionEngine>> {
+        let engine = self.get_or_create_transcription_engine(
+            audio_transcription_engine,
+            deepgram_config,
+            openai_compatible_config,
+            languages,
+            vocabulary,
+        );
+        tokio::time::timeout(Duration::from_millis(500), engine)
+            .await
+            .map_err(|_| anyhow!("the engine is still loading"))?
     }
 
     async fn start_audio_receiver_handler(&self) -> Result<JoinHandle<()>> {
@@ -1526,53 +1649,26 @@ impl AudioManager {
         // Session streams (Meeting Tap, piggyback mic) bypass the meetings-only
         // drop gate below — they exist only during a meeting by construction.
         let session_devices = self.session_devices.clone();
+        let mut stop_saving = self.stop_saving.subscribe();
+        let (engine_slot, engine_builds) = (self.engine.clone(), self.engine_builds.clone());
 
-        // Reuse the ready shared engine across handler restarts. Construction is
-        // serialized with capability refreshes so Parakeet/MLX can never be
-        // loaded twice by the two paths.
-        let acquisition = self
-            .get_or_create_transcription_engine(
-                audio_transcription_engine.clone(),
-                deepgram_config.clone(),
-                openai_compatible_config.clone(),
-                languages.clone(),
-                vocabulary.clone(),
-            )
-            .await?;
-        let engine = acquisition.engine;
-        if acquisition.created {
-            info!("transcription engine constructed for audio receiver handler");
-        } else {
-            debug!("reusing shared transcription engine for audio receiver handler");
-        }
+        // LOCAL FORK: one task saves and another transcribes. They used to be one, which
+        // started only after the engine had loaded. That lost the first minutes of every
+        // run, and a quit had to wait for the engine.
+        // Without a database nothing is on disk, and this channel ends with a stop. The queue
+        // of the recorders does not, so recordings wait there instead.
+        let backlog = db.as_ref().map_or(0, |_| TRANSCRIPTION_BACKLOG);
+        let (to_transcribe, saved) = flume::bounded(backlog);
+        let for_transcriber = (
+            db.clone(),
+            output_path.clone(),
+            metrics.clone(),
+            meeting_detector.clone(),
+        );
 
-        // Create a single session and reuse it across all segments.
-        // WhisperState is reused (whisper_full_with_state clears KV caches internally).
-        let mut session = match engine.create_session() {
-            Ok(session) => session,
-            Err(error) => {
-                warn!(%error, recovery_enabled = db.is_some(), "transcription session unavailable; audio receiver will continue");
-                TranscriptionSession::Disabled
-            }
-        };
-        info!("transcription session created (will be reused across segments)");
-
-        Ok(tokio::spawn(async move {
-            // Track whether we've deferred segments so we can trigger reconciliation
-            // when the session ends — even if the transition happens between chunks
-            // (i.e. the 45s output-speech window expires between deliveries).
-            let mut had_deferred_segments = false;
-
-            // Max deferral cap: hardcoded per engine (user override only for OpenAI-compatible).
-            // This lets meetings accumulate audio up to the engine's optimal capacity.
-            let max_deferral_secs = super::reconciliation::max_batch_duration_secs(
-                &audio_transcription_engine,
-                batch_max_duration_secs,
-            );
-            let mut deferral_started: Option<std::time::Instant> = None;
-
+        let save = async move {
             // Waiting for capture must yield the worker and remain abortable.
-            while let Ok(audio) = whisper_receiver.recv_async().await {
+            while let Some(audio) = next_recording(&whisper_receiver, &mut stop_saving).await {
                 metrics.record_chunk_received();
                 debug!("received audio from device: {:?}", audio.device.name);
 
@@ -1758,6 +1854,91 @@ impl AudioManager {
                     None
                 };
 
+                // What is on disk can wait for the reconciliation. The rest waits here.
+                let on_disk = persisted_file_path.is_some();
+                let recording = (audio, persisted_file_path);
+                let accepted = if on_disk {
+                    match to_transcribe.try_send(recording) {
+                        Err(flume::TrySendError::Full(_)) => {
+                            metrics.record_segment_deferred();
+                            true
+                        }
+                        sent => sent.is_ok(),
+                    }
+                } else {
+                    to_transcribe.send_async(recording).await.is_ok()
+                };
+                if !accepted {
+                    error!("the transcriber has crashed; its restart follows");
+                    break;
+                }
+            }
+        };
+
+        let (db, output_path, metrics, meeting_detector) = for_transcriber;
+        let mut transcriber = JoinSet::new();
+        transcriber.spawn(async move {
+            // Reuse the ready shared engine across handler restarts. Construction is
+            // serialized with capability refreshes so Parakeet/MLX can never be
+            // loaded twice by the two paths.
+            let engine = loop {
+                let acquisition = load_transcription_engine(
+                    engine_slot.clone(),
+                    engine_builds.clone(),
+                    audio_transcription_engine.clone(),
+                    deepgram_config.clone(),
+                    openai_compatible_config.clone(),
+                    languages.clone(),
+                    vocabulary.clone(),
+                )
+                .await;
+                match acquisition {
+                    Ok(EngineAcquisition { engine, created }) => {
+                        if created {
+                            info!("transcription engine constructed for audio receiver handler");
+                        } else {
+                            debug!("reusing shared transcription engine for audio receiver handler");
+                        }
+                        break engine;
+                    }
+                    Err(error) => {
+                        error!("no transcription engine; audio is saved without text: {error:#}");
+                        tokio::time::sleep(ENGINE_RETRY_DELAY).await;
+                    }
+                }
+            };
+
+            // Create a single session and reuse it across all segments.
+            // WhisperState is reused (whisper_full_with_state clears KV caches internally).
+            let mut session = match engine.create_session() {
+                Ok(session) => session,
+                Err(error) => {
+                    warn!(%error, recovery_enabled = db.is_some(), "transcription session unavailable; audio receiver will continue");
+                    TranscriptionSession::Disabled
+                }
+            };
+            info!("transcription session created (will be reused across segments)");
+
+            // Track whether we've deferred segments so we can trigger reconciliation
+            // when the session ends — even if the transition happens between chunks
+            // (i.e. the 45s output-speech window expires between deliveries).
+            let mut had_deferred_segments = false;
+
+            // Max deferral cap: hardcoded per engine (user override only for OpenAI-compatible).
+            // This lets meetings accumulate audio up to the engine's optimal capacity.
+            let max_deferral_secs = super::reconciliation::max_batch_duration_secs(
+                &audio_transcription_engine,
+                batch_max_duration_secs,
+            );
+            let mut deferral_started: Option<std::time::Instant> = None;
+
+            while let Ok((audio, persisted_file_path)) = saved.recv_async().await {
+                let age = (now_ms() / 1000).saturating_sub(audio.capture_timestamp);
+                if persisted_file_path.is_some() && age >= TRANSCRIPTION_MAX_AGE_SECS {
+                    metrics.record_segment_deferred();
+                    continue;
+                }
+
                 // Meeting live transcription has its own provider/session path.
                 // While a live session is active, do not also run the same
                 // audio through the background STT path. The durable audio
@@ -1862,6 +2043,12 @@ impl AudioManager {
                     log_audio_process_error(&e);
                 }
             }
+        });
+
+        Ok(tokio::spawn(async move {
+            // Ends with this task, however that ends.
+            let _transcriber = transcriber;
+            save.await;
         }))
     }
 
@@ -1934,17 +2121,42 @@ impl AudioManager {
     /// stream-timeout metric. Only report devices still selected for capture;
     /// stopped, user-paused and piggyback-suspended devices are not missing audio.
     pub async fn capture_failure_devices(&self) -> Vec<AudioDevice> {
+        // LOCAL FORK: only needed to leave out a microphone that was unplugged.
+        let present = if self.unopened_microphones().is_empty() {
+            Vec::new()
+        } else {
+            self.device_manager.devices().await
+        };
+        self.capture_failures_among(&present).await
+    }
+
+    async fn capture_failures_among(&self, present: &[AudioDevice]) -> Vec<AudioDevice> {
         let mut selected = self.enabled_devices().await;
         selected.extend(self.session_devices());
         let disabled = self.user_disabled_devices().await;
         let suspended = self.suspended_devices();
-        self.device_manager
-            .teardown_failed_devices()
+        let failed = self.device_manager.teardown_failed_devices();
+        let mut unopened = self.unopened_microphones();
+        unopened.retain(|device| present.contains(device) && !failed.contains(device));
+        selected.extend(unopened.iter().map(|device| device.to_string()));
+        failed
             .into_iter()
+            .chain(unopened)
             .filter(|device| {
                 let name = device.to_string();
                 selected.contains(&name) && !disabled.contains(&name) && !suspended.contains(&name)
             })
+            .collect()
+    }
+
+    fn unopened_microphones(&self) -> Vec<AudioDevice> {
+        self.unopened_inputs
+            .iter()
+            .filter(|tries| {
+                let (failed, last) = *tries.value();
+                failed >= UNOPENED_IS_A_FAULT && last.elapsed() < NO_LONGER_WANTED
+            })
+            .map(|tries| tries.key().clone())
             .collect()
     }
 
@@ -2272,7 +2484,7 @@ impl AudioManager {
 
         if should_try_transcription_refresh && engine_needs_refresh {
             match self
-                .get_or_create_transcription_engine(
+                .get_or_create_engine_soon(
                     audio_transcription_engine.clone(),
                     deepgram_config.clone(),
                     openai_compatible_config.clone(),
@@ -2308,7 +2520,7 @@ impl AudioManager {
 
             if should_try_audiopipe_refresh && engine_needs_refresh {
                 match self
-                    .get_or_create_transcription_engine(
+                    .get_or_create_engine_soon(
                         audio_transcription_engine.clone(),
                         deepgram_config.clone(),
                         openai_compatible_config.clone(),
@@ -2797,6 +3009,209 @@ mod tests {
         assert!(manager.device_manager.stream(&device).is_some());
 
         manager.stop_device_recording(&device).await.unwrap();
+    }
+
+    async fn recorder_for_test(dir: &Path) -> (Arc<DatabaseManager>, AudioManager) {
+        let db_path = dir.join("db.sqlite");
+        let db = DatabaseManager::new(db_path.to_str().unwrap(), Default::default());
+        let db = Arc::new(db.await.unwrap());
+        let options = AudioManagerOptions {
+            is_disabled: true,
+            output_path: Some(dir.to_path_buf()),
+            transcription_engine: Arc::new(AudioTranscriptionEngine::WhisperTiny),
+            audio_capture_mode: AudioCaptureMode::Always,
+            // System sound is recorded without it, and only then a stop has to wake the recorder.
+            screenpipe_aec_enabled: false,
+            ..Default::default()
+        };
+        let manager = AudioManager::new(options, db.clone()).await.unwrap();
+        (db, manager)
+    }
+
+    fn sound(capture_timestamp: u64) -> AudioInput {
+        AudioInput {
+            data: Arc::new(vec![0.25; 1_600]),
+            sample_rate: 16_000,
+            channels: 1,
+            device: Arc::new(AudioDevice::new("early mic".into(), DeviceType::Input)),
+            capture_timestamp,
+        }
+    }
+
+    async fn saved_recordings(db: &DatabaseManager) -> Vec<String> {
+        sqlx::query_scalar("SELECT file_path FROM audio_chunks")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audio_is_saved_while_the_engine_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, manager) = recorder_for_test(dir.path()).await;
+        // Whoever loads an engine holds this. Here the load never ends.
+        let _loading = manager.engine_builds.operation.clone().lock_owned().await;
+
+        let handler = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.start_audio_receiver_handler(),
+        )
+        .await
+        .expect("recording must not wait for the engine")
+        .unwrap();
+
+        // One more than what the transcriber takes while it waits for the engine, and another
+        // one that is only saved if that did not stop the saving.
+        let queued = TRANSCRIPTION_BACKLOG + 2;
+        for index in 0..queued {
+            let captured = now_ms() / 1000 + index as u64;
+            manager.send_audio_input_for_test(sound(captured)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while saved_recordings(&db).await.len() < queued {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("audio must be saved before there is an engine");
+        handler.abort();
+        db.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_database_waiting_recordings_survive_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = AudioManagerOptions {
+            is_disabled: true,
+            output_path: Some(dir.path().to_path_buf()),
+            transcription_engine: Arc::new(AudioTranscriptionEngine::WhisperTiny),
+            audio_capture_mode: AudioCaptureMode::Always,
+            ..Default::default()
+        };
+        let manager = AudioManager::new_with_optional_db(options, None).await;
+        let manager = manager.unwrap();
+        let _loading = manager.engine_builds.operation.clone().lock_owned().await;
+        let start = manager.start_audio_receiver_handler();
+        let handler = tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .expect("recording must not wait for the engine")
+            .unwrap();
+        for _ in 0..3 {
+            manager
+                .send_audio_input_for_test(sound(now_ms() / 1000))
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while manager.metrics.snapshot().chunks_received == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first recording must be taken");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handler.abort();
+        // The first one is in the hands of the task that was just ended.
+        assert_eq!(manager.recording_receiver.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_start_during_a_stop_waits_for_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, manager) = recorder_for_test(dir.path()).await;
+        {
+            let mut options = manager.options.write().await;
+            options.transcription_engine = Arc::new(AudioTranscriptionEngine::Disabled);
+            // No device is opened without a meeting.
+            options.audio_capture_mode = AudioCaptureMode::MeetingsOnly;
+        }
+        let saving_the_last_audio = tokio::spawn(tokio::time::sleep(Duration::from_millis(300)));
+        *manager.recording_receiver_handle.write().await = Some(saving_the_last_audio);
+        let start = async {
+            while manager.recording_receiver_handle.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            manager.start_internal().await
+        };
+        let both = async { tokio::join!(manager.stop_internal(), start) };
+        let (stopped, started) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("a start and a stop must not wait for each other");
+        stopped.unwrap();
+        started.unwrap();
+        assert!(manager.recording_receiver_handle.read().await.is_some());
+        manager.stop_internal().await.unwrap();
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_microphone_that_cannot_be_opened_is_reported_until_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, manager) = recorder_for_test(dir.path()).await;
+        manager.options.write().await.is_disabled = false;
+        *manager.status.write().await = AudioManagerStatus::Running;
+        let mic = AudioDevice::new("stubborn mic".into(), DeviceType::Input);
+        for _ in 0..UNOPENED_IS_A_FAULT {
+            assert_eq!(manager.unopened_microphones(), []);
+            assert!(manager.start_device(&mic).await.is_err());
+        }
+        let present = [mic.clone()];
+        assert_eq!(manager.capture_failures_among(&present).await, present);
+        let unplugged = manager.capture_failures_among(&[]).await;
+        assert_eq!(unplugged, []);
+        // Another one was chosen, so nobody tries this one any more.
+        let long_ago = Instant::now().checked_sub(NO_LONGER_WANTED).unwrap();
+        manager.unopened_inputs.get_mut(&mic).unwrap().1 = long_ago;
+        assert_eq!(manager.unopened_microphones(), []);
+        assert!(manager.start_device(&mic).await.is_err());
+        assert_eq!(manager.unopened_microphones(), [mic.clone()]);
+
+        let (stream, _samples) =
+            AudioStream::from_sender_for_test(Arc::new(mic.clone()), 16_000, 1);
+        manager
+            .device_manager
+            .install_stream_for_test(mic.clone(), stream, true);
+        manager.start_device(&mic).await.unwrap();
+        assert_eq!(manager.unopened_microphones(), []);
+        manager.stop_internal().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_unfinished_segment_is_saved_when_recording_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, manager) = recorder_for_test(dir.path()).await;
+        *manager.engine.write().await = Some(
+            crate::transcription::engine::unavailable_whisper_engine_for_test("test unavailable"),
+        );
+        let handler = manager.start_audio_receiver_handler().await.unwrap();
+        *manager.recording_receiver_handle.write().await = Some(handler);
+        *manager.status.write().await = AudioManagerStatus::Running;
+        let device = AudioDevice::new("unfinished mic".into(), DeviceType::Input);
+        let (stream, samples) =
+            AudioStream::from_sender_for_test(Arc::new(device.clone()), 16_000, 1);
+        manager
+            .device_manager
+            .install_stream_for_test(device.clone(), stream, true);
+        manager.ensure_recording_handle(&device).await.unwrap();
+        while samples.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        samples.send(vec![0.25; 8_000]).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !samples.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the recorder must take the sound");
+
+        let stopping = Instant::now();
+        manager.stop().await.unwrap();
+        let took = stopping.elapsed();
+        let paths = saved_recordings(&db).await;
+        assert_eq!(paths.len(), 1, "the unfinished segment is lost");
+        assert!(Path::new(&paths[0]).is_file());
+        assert!(took < Duration::from_secs(3), "stopping took {took:?}");
+        db.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3428,10 +3843,14 @@ mod tests {
                 })).set_delay(Duration::from_secs(1)))
                 .mount(&server).await;
             // Restart the worker against the same durable pending records.
+            // LOCAL FORK: here the engine loads later than the worker wakes up.
+            let engine = manager.engine.write().await.take();
             let worker = manager.start_reconciliation_handler(db.clone()).await;
             let cancellation = worker.abort_handle();
             *manager.reconciliation_handle.write().await = Some(worker);
             manager.reconciliation_wakeup.notify_one();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            *manager.engine.write().await = engine;
             tokio::time::timeout(Duration::from_secs(10), async {
                 while server.received_requests().await.unwrap().is_empty() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3490,6 +3909,42 @@ mod tests {
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
             db.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_stop_right_after_the_start_waits_for_no_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = screenpipe_config::DbConfig::default();
+        config.read_pool_max = 1;
+        config.read_pool_min = 1;
+        let db_path = dir.path().join("db.sqlite");
+        let db = Arc::new(
+            DatabaseManager::new(db_path.to_str().unwrap(), config)
+                .await
+                .unwrap(),
+        );
+        let manager = AudioManager::new(
+            AudioManagerOptions {
+                is_disabled: true, // No model is loaded here.
+                output_path: Some(dir.path().to_path_buf()),
+                transcription_engine: Arc::new(AudioTranscriptionEngine::Disabled),
+                // No device is opened without a meeting.
+                audio_capture_mode: AudioCaptureMode::MeetingsOnly,
+                ..Default::default()
+            },
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        let slow_query = db.pool.acquire().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            manager.start_internal().await.unwrap();
+            manager.stop_internal().await.unwrap();
+        })
+        .await
+        .expect("the start must not wait for a query");
+        drop(slow_query);
     }
 
     #[tokio::test]
@@ -3893,6 +4348,49 @@ mod tests {
 
         assert_eq!(constructed, 1);
         assert_eq!(build_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn model_lifecycle_the_device_monitor_does_not_wait_for_a_running_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, manager) = recorder_for_test(dir.path()).await;
+        let _loading = manager.engine_builds.operation.clone().lock_owned().await;
+        let engine = manager.options.read().await.transcription_engine.clone();
+        let refresh = manager.get_or_create_engine_soon(engine, None, None, vec![], vec![]);
+        let refreshed = tokio::time::timeout(Duration::from_secs(5), refresh).await;
+        assert!(refreshed.expect("the device monitor stands still").is_err());
+    }
+
+    #[tokio::test]
+    async fn model_lifecycle_a_new_start_does_not_wait_for_a_running_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, manager) = recorder_for_test(dir.path()).await;
+        let _loading = manager.engine_builds.operation.clone().lock_owned().await;
+        let options = manager.options.read().await.clone();
+        let restart = tokio::time::timeout(Duration::from_secs(5), manager.apply_options(options));
+        restart.await.expect("a new start waits").unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_lifecycle_an_engine_for_old_options_is_not_used() {
+        let slot = Arc::new(RwLock::new(None));
+        let builds = EngineBuildCoordinator::new();
+        let options_changed = builds.generation.clone();
+        let old = get_or_create_engine(
+            slot.clone(),
+            builds.clone(),
+            |_| true,
+            move || async move {
+                options_changed.fetch_add(1, Ordering::AcqRel);
+                Ok(fake_engine("old"))
+            },
+        );
+        assert!(old.await.is_err());
+        assert!(slot.read().await.is_none());
+
+        let new = get_or_create_engine(slot, builds, |_| true, || async { Ok(fake_engine("new")) });
+        let new = new.await.unwrap();
+        assert!(new.created && new.engine.config == "new");
     }
 
     #[tokio::test]
@@ -4380,10 +4878,18 @@ mod tests {
                 "shadow test mic".into(),
                 DeviceType::Input,
             )),
-            capture_timestamp: 1_700_000_123,
+            capture_timestamp: now_ms() / 1000,
         };
 
         detector.set_v2_in_meeting(true);
+        // LOCAL FORK: saved long after it was captured, as when the database was blocked. The
+        // reconciliation takes it by its age, so the text would be stored twice.
+        let late = AudioInput {
+            capture_timestamp: 1_700_000_123,
+            device: Arc::new(AudioDevice::new("late mic".into(), DeviceType::Input)),
+            ..capture.clone()
+        };
+        manager.recording_sender.send_async(late).await.unwrap();
         manager.recording_sender.send_async(capture).await.unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), async {

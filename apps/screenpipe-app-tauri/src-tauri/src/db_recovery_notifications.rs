@@ -249,6 +249,12 @@ fn start_quarantined_database_recovery_inner(
     Ok(())
 }
 
+/// LOCAL FORK: a restart to verify the database counts as a repair, and Quit is refused
+/// during one. When that restart fails, the app stays and must be able to quit.
+pub(crate) fn restart_failed() {
+    RECOVERY_ACTIVE.store(false, Ordering::SeqCst);
+}
+
 pub fn recovery_active() -> bool {
     RECOVERY_ACTIVE.load(Ordering::SeqCst)
 }
@@ -278,6 +284,14 @@ fn pref_enabled(app: &AppHandle, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_restart_does_not_refuse_quitting_for_ever() {
+        RECOVERY_ACTIVE.store(true, Ordering::SeqCst);
+        let failed = Err("the program file is in use".to_string());
+        assert!(crate::process_exit::reason_to_stay(failed, false).is_some());
+        assert!(!recovery_active());
+    }
 
     #[test]
     fn recovery_action_routes_back_to_the_app_without_technical_details() {

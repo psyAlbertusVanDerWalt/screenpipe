@@ -1213,7 +1213,10 @@ async fn execute_batch_with_gate(
             return BatchOutcome::Healthy;
         }
         Err(_) => {
-            warn!("write_queue: semaphore acquisition timed out for batch");
+            warn!(
+                "write_queue: semaphore acquisition timed out for batch; blocked {}",
+                screenpipe_sqlite_coordinator::describe_writer(write_semaphore)
+            );
             // Say what actually happened. This is NOT a pool timeout: the pool
             // was never consulted. Reporting it as one made CLI-SQ impossible
             // to tell apart from genuine starvation below.
@@ -1227,6 +1230,7 @@ async fn execute_batch_with_gate(
             return BatchOutcome::Contention;
         }
     };
+    let _note = screenpipe_sqlite_coordinator::note_writer(write_semaphore);
 
     let _admission = match admission_gate {
         Some(gate) => Some(Arc::clone(gate).lock_owned().await),

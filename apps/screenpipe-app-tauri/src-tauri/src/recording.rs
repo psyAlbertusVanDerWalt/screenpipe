@@ -545,13 +545,11 @@ pub async fn get_available_audio_devices() -> Result<Vec<AudioDeviceInfo>, Strin
         .await
         .map_err(|e| format!("Failed to list audio devices: {}", e))?;
 
-    let default_input = screenpipe_audio::core::device::default_input_device()
-        .map(|d| d.to_string())
-        .ok();
-    let default_output = screenpipe_audio::core::device::default_output_device()
+    let (default_input, default_output) = screenpipe_audio::core::device::default_devices()
         .await
-        .map(|d| d.to_string())
-        .ok();
+        .map_err(|e| format!("Failed to get the default audio devices: {}", e))?;
+    let default_input = default_input.map(|d| d.to_string()).ok();
+    let default_output = default_output.map(|d| d.to_string()).ok();
 
     let result: Vec<AudioDeviceInfo> = devices
         .iter()
@@ -1165,7 +1163,7 @@ pub(crate) async fn stop_screenpipe_inner_with_reason(state: &RecordingState, re
     Ok(())
 }
 
-async fn shutdown_server<T, F, Fut>(
+pub(crate) async fn shutdown_server<T, F, Fut>(
     slot: &Mutex<Option<T>>,
     pending: &ServerShutdown,
     data_dir: &std::path::Path,
@@ -1778,10 +1776,9 @@ async fn spawn_screenpipe_after_migration(
             state.is_starting.store(false, Ordering::SeqCst);
             state.is_starting_capture.store(false, Ordering::SeqCst);
             crate::health::set_recording_status(crate::health::RecordingStatus::Error);
-            crate::port_conflict::show_reclaim_failed(&app, port);
-            return Err(format!(
-                "local port {port} is already in use; quit the other screenpipe or app and retry"
-            ));
+            let detail = crate::server_core::port_taken_message(port).await;
+            crate::port_conflict::show_reclaim_failed(&app, port, &detail);
+            return Err(detail);
         }
     }
 
@@ -2002,6 +1999,7 @@ async fn spawn_screenpipe_after_migration(
                             crate::port_conflict::show_reclaim_failed(
                                 &app_for_port_conflict,
                                 recording_config.port,
+                                &e,
                             );
                         }
                         let recording_without_database = capture_arc.lock().await.as_ref()

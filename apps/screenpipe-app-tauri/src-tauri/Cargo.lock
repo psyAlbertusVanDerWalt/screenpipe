@@ -11120,6 +11120,7 @@ dependencies = [
  "audiopipe",
  "aws-lc-rs",
  "axum 0.6.20",
+ "backtrace",
  "base64 0.22.1",
  "block",
  "block2 0.6.2",

@@ -100,14 +100,14 @@ pub fn show_healthy_screenpipe(app: &AppHandle, port: u16) {
 
 /// Report a port owner that could not be reclaimed after graceful and forced
 /// termination attempts. Keep this native because the local control server may
-/// be the port that failed to bind.
-pub fn show_reclaim_failed(app: &AppHandle, port: u16) {
+/// be the port that failed to bind. `detail` names the owner when it is known.
+pub fn show_reclaim_failed(app: &AppHandle, port: u16, detail: &str) {
     if PORT_CONFLICT_REPORTED.swap(true, Ordering::SeqCst) {
         return;
     }
 
     app.dialog()
-        .message(crate::localization::ui_format("local port {value1} is still in use by an unhealthy process. close it, then retry screenpipe.", &[("value1", (port).to_string())]))
+        .message(format!("{}\n\n{detail}", crate::localization::ui_format("local port {value1} is still in use by an unhealthy process. close it, then retry screenpipe.", &[("value1", (port).to_string())])))
         .title(crate::localization::ui_text("screenpipe could not reclaim its local port"))
         .buttons(MessageDialogButtons::Ok)
         .show(|_| {});
@@ -391,6 +391,11 @@ async fn stop_port_owner_windows(port: u16, is_ours: fn(&str) -> bool) -> bool {
     }
 
     for pid in &pids {
+        // LOCAL FORK: that instance cannot record its own end.
+        crate::run_record::note(
+            "another instance ended",
+            &format!("pid {pid} held port {port} and did not answer"),
+        );
         let mut taskkill = tokio::process::Command::new("taskkill");
         taskkill.args(["/PID", &pid.to_string()]);
         taskkill.creation_flags(CREATE_NO_WINDOW);
@@ -407,6 +412,46 @@ async fn stop_port_owner_windows(port: u16, is_ours: fn(&str) -> bool) -> bool {
         let _ = taskkill.output().await;
     }
     !pids.is_empty() || !foreign_owner
+}
+
+/// LOCAL FORK: takes the data folder over from an instance that has not answered for a
+/// minute. It may hang since before it opened its port, so its run record names it as well.
+#[cfg(windows)]
+pub async fn replace_hung_instance(port: u16) {
+    reclaim_unhealthy_owner_windows(port).await;
+    if let Some(pid) = crate::run_record::running_pid() {
+        end_process_windows(pid, is_screenpipe_image).await;
+    }
+    let mut replaced = false;
+    for _ in 0..20 {
+        // Windows gives the gate free once the other process is completely gone.
+        replaced = crate::single_instance_gate::claim();
+        if replaced {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    crate::run_record::note_before_start(
+        "hung instance",
+        if replaced {
+            "it gave no answer for a minute and was replaced"
+        } else {
+            "it gave no answer for a minute and could not be ended"
+        },
+    );
+}
+
+/// The number may belong to another program by now, or even to this process.
+#[cfg(windows)]
+async fn end_process_windows(pid: u32, is_ours: fn(&str) -> bool) {
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    if pid == std::process::id() || !process_image_path(pid).is_some_and(|path| is_ours(&path)) {
+        return;
+    }
+    let mut taskkill = tokio::process::Command::new("taskkill");
+    taskkill.args(["/F", "/PID", &pid.to_string()]);
+    taskkill.creation_flags(CREATE_NO_WINDOW);
+    let _ = taskkill.output().await;
 }
 
 async fn wait_for_port_release(port: u16, timeout: std::time::Duration) {
@@ -719,6 +764,32 @@ mod tests {
         assert!(child.try_wait().expect("child status").is_none());
         assert!(!super::port_is_available(port).await);
         child.kill().await.expect("test listener cleanup");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_hung_instance_without_an_open_port_is_ended_by_its_number() {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut command = tokio::process::Command::new("ping.exe");
+        command
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+
+        super::end_process_windows(pid, is_screenpipe_image).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the number belongs to another program"
+        );
+        // Ping stands in for a hung Screenpipe.
+        super::end_process_windows(pid, |path| path.to_lowercase().ends_with("ping.exe")).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect("the hung instance must end")
+            .unwrap();
     }
 
     #[cfg(windows)]

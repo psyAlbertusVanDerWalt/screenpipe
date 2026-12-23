@@ -51,6 +51,7 @@ impl WhisperSharedContext {
 async fn load_whisper_context_with_cpu_fallback(
     model_path: PathBuf,
     config: Arc<AudioTranscriptionEngine>,
+    observed_status: &mut &'static str,
 ) -> Result<Option<(Arc<WhisperContext>, bool)>> {
     info!("loading whisper model with GPU acceleration...");
     let gpu_path = model_path.clone();
@@ -68,6 +69,9 @@ async fn load_whisper_context_with_cpu_fallback(
         "whisper GPU context unavailable ({}); retrying on CPU",
         gpu_failure
     );
+    // LOCAL FORK: unless the CPU succeeds. Reported as "disabled", it looked as if the
+    // user had switched transcription off, and nothing said that there is a fault.
+    *observed_status = "load_failed";
 
     let cpu_params = create_whisper_context_parameters_with_gpu(config, false)?;
     match tokio::task::spawn_blocking(move || {
@@ -423,6 +427,7 @@ impl TranscriptionEngine {
                                 "qwen3-asr model unavailable at runtime ({}); audio capture will continue and transcription can recover after model refresh/restart",
                                 e
                             );
+                            *observed_status = "load_failed";
                             Ok(Self::Disabled)
                         }
                     }
@@ -538,6 +543,7 @@ impl TranscriptionEngine {
                             warn!(
                                 "parakeet initialization failed ({e}); transcription disabled while audio recording continues for reconciliation"
                             );
+                            *observed_status = "load_failed";
                             Ok(Self::Disabled)
                         }
                         #[cfg(not(all(target_os = "windows", feature = "directml")))]
@@ -665,8 +671,12 @@ impl TranscriptionEngine {
                 *observed_path = Some(quantized_path.clone());
                 info!("whisper model available: {:?}", quantized_path);
 
-                let Some((context, gpu_active)) =
-                    load_whisper_context_with_cpu_fallback(quantized_path, config.clone()).await?
+                let Some((context, gpu_active)) = load_whisper_context_with_cpu_fallback(
+                    quantized_path,
+                    config.clone(),
+                    observed_status,
+                )
+                .await?
                 else {
                     return Ok(Self::Disabled);
                 };
@@ -1473,14 +1483,17 @@ mod merge_keyterms_tests {
         let model = dir.path().join("corrupt-whisper.bin");
         std::fs::write(&model, b"not a whisper model").expect("fixture");
 
+        let mut status = "disabled";
         let context = load_whisper_context_with_cpu_fallback(
             model,
             Arc::new(AudioTranscriptionEngine::WhisperTiny),
+            &mut status,
         )
         .await
         .expect("model failure must degrade to disabled transcription");
 
         assert!(context.is_none());
+        assert_eq!(status, "load_failed");
     }
 
     #[tokio::test]

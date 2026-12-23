@@ -32,7 +32,7 @@ Run this SQL query to find all frames where the user was interacting with an AI 
 ```sql
 SELECT DISTINCT f.id, f.timestamp, f.app_name, f.window_name
 FROM frames f
-WHERE f.timestamp > datetime('now', '-1 hour')
+WHERE f.timestamp > strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '-1 hour')
 AND (
   -- Web-based AI chats (detected by window title or URL patterns)
   f.window_name LIKE '%ChatGPT%'
